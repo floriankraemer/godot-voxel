@@ -159,7 +159,7 @@ millisecond (source comment).
 | --- | --- | --- |
 | `BuildMesh` | `ArrayMesh BuildMesh(VoxelGrid grid, VoxelPalette palette, float voxelSize, Vector3 originVoxels = default)` | A new mesh of a grid, with the shared material. |
 | `RebuildMesh` | `void RebuildMesh(ArrayMesh mesh, VoxelGrid grid, VoxelPalette palette, float voxelSize, Vector3 originVoxels = default)` | Replaces the contents of an existing mesh. Nodes that show it update. Use it after a carve. |
-| `FillMesh` | `void FillMesh(ArrayMesh mesh, MeshData data, Vector3 offsetMeters = default)` | Fills a mesh from a `MeshData`. Uses the world voxel size for the shader. |
+| `FillMesh` | `void FillMesh(ArrayMesh mesh, MeshData data, Vector3 offsetMeters = default)` | Fills a mesh from a `MeshData`. Uses `data.VoxelSize` (set by the mesher) for the shader, or 0.08 m when it is 0. |
 | `FillMesh` | `void FillMesh(ArrayMesh mesh, MeshData data, Vector3 offsetMeters, float voxelSize)` | As above, with the voxel edge the shader should use. |
 | `SharedMaterial` | `ShaderMaterial SharedMaterial { get; }` | The shared material. |
 
@@ -192,8 +192,8 @@ Notes:
 
 ### Which voxel size to pass
 
-`FillMesh` without a size assumes the world voxel size, 0.08 m. For character parts pass 0.04 m (the
-`CharacterVoxelSize` constant), so that the per-voxel brightness cell matches the voxels. `BuildMesh` and `RebuildMesh`
+`FillMesh` without a size uses `MeshData.VoxelSize`, which `GreedyMesher.Build` sets to the voxel size it was given.
+It falls back to 0.08 m only for data that carries no size (0). Pass a size explicitly to override it. `BuildMesh` and `RebuildMesh`
 always take the size you give them.
 
 ## The `MeshData` layout

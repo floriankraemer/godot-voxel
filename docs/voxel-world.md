@@ -9,8 +9,8 @@ it. It is the main node of the library. This page covers it in depth. For the te
 ## Scene contract
 
 - **Placement.** Place the node at the origin with identity rotation and scale 1. Then voxel `(x, y, z)` has its low
-  corner at world `(x, y, z) * VoxelSize`. The conversion methods honour the node's transform in any case, but the
-  chunk colliders do not follow a node that moves after they are built. See [Moving the node](#moving-the-node).
+  corner at world `(x, y, z) * VoxelSize`. The conversion methods honour the node's transform in any case, and the
+  picture and colliders follow the node when it moves. See [Moving the node](#moving-the-node).
 - **No child nodes for the terrain.** Rendering uses the `RenderingServer` directly: one server instance per render
   region and one `PhysicsServer3D` static body per non-empty chunk. Nothing appears in the scene tree below the node.
 - **Collision attachment.** Each chunk body sits on `CollisionLayer` (default layer 1) and has the `VoxelWorld` attached
@@ -265,8 +265,8 @@ world.Carved += (Aabb bounds, int removed) =>
 
 Notes:
 
-- The `Carved` box runs from the world position of the lowest changed corner to the world position of the highest
-  one. For a node with rotation, this is only the box between two transformed corners. It may not contain the whole change.
+- The `Carved` box is the changed voxel box (sphere and detached islands) transformed into world space as a whole,
+  so it encloses the change for a rotated or scaled node too.
 - `Carved` is not raised for raw writes through `Volume`.
 - Handlers run on the main thread, inside the carve call.
 
@@ -320,13 +320,16 @@ Every member of `VoxelWorld` is **main-thread only**.
 
 ## Moving the node
 
-The chunk colliders are created with the node's transform at the time each chunk is built. Moving the node afterwards
-does not move colliders that already exist. The renderer follows the node's transform. The two can therefore disagree.
+Every frame, in `_Process`, the world compares its global transform with the last one. When it changed, it moves all
+render regions (before the next draw) and all chunk bodies to the new transform. A moved, rotated or scaled world
+therefore looks and collides in the right place from the next frame on.
 
-Rules that avoid this:
+Notes:
 
-- Place the node before `Load`.
-- Do not move, rotate or scale the node while it shows a volume. If you must, call `Load` again.
+- Chunk bodies are static and are teleported, not moved with velocity. Bodies resting on the world are not carried along.
+- Between the move and the world's next `_Process`, physics still sees the old place.
+- Moving costs one server call per region and per chunk body on the frame of the move. Avoid moving a large world every
+  frame.
 
 ## Lifecycle
 

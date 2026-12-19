@@ -59,6 +59,9 @@ public sealed class MeshData
     /// <summary>True when the build produced no visible faces (the chunk is empty or fully enclosed).</summary>
     public bool IsEmpty => IndexCount == 0;
 
+    /// <summary>Voxel edge in metres the data was built with (set by the mesher); 0 when unknown.</summary>
+    public float VoxelSize;
+
     /// <summary>Sets all counts to zero and keeps the arrays.</summary>
     public void Clear()
     {

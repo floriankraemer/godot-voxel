@@ -183,6 +183,13 @@ internal sealed class ChunkRenderer
         _dirty.Enqueue(r);
     }
 
+    /// <summary>Moves every region instance to follow the owning node (applied before the next draw). Cheap when the
+    /// transform did not change.</summary>
+    public void SetWorldTransform(Transform3D worldXf)
+    {
+        if (worldXf != _xf) { _xf = worldXf; _xfChanged = true; }
+    }
+
     /// <summary>Re-uploads dirty regions, oldest first, within the frame budget. Runs on the main thread after every
     /// node's _Process and before the frame is drawn. Does nothing (and allocates nothing) when no region is dirty.</summary>
     private void OnFramePreDraw()

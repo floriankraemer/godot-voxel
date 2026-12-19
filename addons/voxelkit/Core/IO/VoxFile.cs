@@ -158,6 +158,7 @@ public static class VoxFile
         pos = Header(w, pos, "RGBA", 1024, 0);
         for (int i = 1; i <= 255; i++)
         {
+            if (!p.IsDefined((byte)i)) continue; // undefined ids stay zero in the file
             ref readonly VoxelMaterial m = ref p[(byte)i];
             int o = pos + (i - 1) * 4;
             buf[o] = m.R; buf[o + 1] = m.G; buf[o + 2] = m.B; buf[o + 3] = m.A;

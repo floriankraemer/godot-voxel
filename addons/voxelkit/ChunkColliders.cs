@@ -164,13 +164,14 @@ internal sealed class ChunkColliders
             PhysicsServer3D.BodyAttachObjectInstanceId(e.Body, _objectId);
             PhysicsServer3D.ShapeSetData(e.Shape, data);
             PhysicsServer3D.BodyAddShape(e.Body, e.Shape);
-            PhysicsServer3D.BodySetState(e.Body, PhysicsServer3D.BodyState.Transform,
-                Variant.From(ChunkRenderer.ChunkTransform(chunk, worldXf, _voxelSize)));
         }
         else
         {
             PhysicsServer3D.ShapeSetData(e.Shape, data);
         }
+        PhysicsServer3D.BodySetState(e.Body, PhysicsServer3D.BodyState.Transform,
+            Variant.From(ChunkRenderer.ChunkTransform(chunk, worldXf, _voxelSize)));
+        _xf = worldXf;
 
         e.Faces = faces;
         _chunks[chunk] = e;
@@ -186,6 +187,18 @@ internal sealed class ChunkColliders
     /// <summary>
     /// Appends the world-space triangles of every chunk whose bounds intersect <paramref name="worldBounds"/>.
     /// </summary>
+    /// <summary>Moves every chunk body to follow the owning node. Cheap when the transform did not change.</summary>
+    public void SetWorldTransform(Transform3D worldXf)
+    {
+        if (worldXf == _xf) return;
+        _xf = worldXf;
+        foreach (var (chunk, e) in _chunks)
+            PhysicsServer3D.BodySetState(e.Body, PhysicsServer3D.BodyState.Transform,
+                Variant.From(ChunkRenderer.ChunkTransform(chunk, worldXf, _voxelSize)));
+    }
+
+    private Transform3D _xf = Transform3D.Identity;
+
     public void CollectFaces(Aabb worldBounds, Transform3D worldXf, List<Vector3> output)
     {
         float edge = VoxelVolume.ChunkSize * _voxelSize;

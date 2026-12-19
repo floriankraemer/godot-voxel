@@ -59,9 +59,10 @@ read-only and may be read from any thread.
 
 ### Undefined ids
 
-Ids you never set are not an error. They read as a zero-initialised `VoxelMaterial`: `Rgba` 0 (black with alpha 0),
-roughness 0, metallic 0, emission 0, class `MatClass.Empty`, hardness 0. A voxel with an undefined id therefore
-renders black and is removed by any carve. Define every id you write into a volume.
+Ids you never set are not an error. They read as `VoxelPalette.Undefined`: bright magenta (`0xFF00FFFF`), roughness 1,
+class `MatClass.Stone`, hardness 0. The colour makes a forgotten id easy to spot; the hardness means any carve removes
+it. `palette.IsDefined(id)` tells you whether an id was given a material with `Add` or `Set` (id 0 counts as defined).
+Define every id you write into a volume.
 
 ### `VoxelMaterial`
 
@@ -89,7 +90,7 @@ The palette colour is sRGB. The shader converts it to linear space.
 
 | Value | Use |
 | --- | --- |
-| `Empty` | Used only for undefined ids and id 0. |
+| `Empty` | Used only for id 0. |
 | `Stone`, `Concrete`, `Metal`, `Wood`, `Flesh`, `Bone`, `Glass`, `Plant` | Material families. Used for impact sounds and particle choice in the game layer. VoxelKit itself stores the value but does not act on most of them. |
 | `Bedrock` | Anchors. An island that touches a bedrock voxel stays in place. See [destruction-and-debris.md](destruction-and-debris.md#islands). |
 

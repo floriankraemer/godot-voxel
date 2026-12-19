@@ -205,6 +205,10 @@ public partial class VoxelWorld : Node3D
         var xf = Xf;
         var camChunk = CameraInChunkUnits();
 
+        // 0. follow the node if it moved since the last frame.
+        renderer.SetWorldTransform(xf);
+        colliders.SetWorldTransform(xf);
+
         // 1. dirty chunks to the scheduler, prioritised by distance to the camera.
         while (_volume.TryDequeueDirty(out var dirty))
             sched.Request(dirty, PriorityOf(dirty, camChunk));
@@ -526,8 +530,10 @@ public partial class VoxelWorld : Node3D
                 velocity * DebrisDetachedShare);
         }
 
-        var min = VoxelCornerToWorld(lo);
-        var bounds = new Aabb(min, Vector3.Zero).Expand(VoxelCornerToWorld(hi + Int3.One));
+        // Local box transformed as a whole, so the bounds enclose the change for a rotated node as well.
+        var local = new Aabb(new Vector3(lo.X, lo.Y, lo.Z) * _voxelSize,
+            new Vector3(hi.X + 1 - lo.X, hi.Y + 1 - lo.Y, hi.Z + 1 - lo.Z) * _voxelSize);
+        var bounds = xf * local;
         Carved?.Invoke(bounds, removed);
         return res;
     }

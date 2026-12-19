@@ -63,18 +63,18 @@ Check in this order:
 4. **Is the world loaded?** Check `IsLoaded` and `LoadProgress`. Meshing takes a few frames, and a large world can take
    longer.
 5. **Are the voxels there?** Print `volume.NonEmptyChunks().Count()`. Zero means the volume is empty. Also check the
-   material ids: an id with no palette entry has a zero-initialised material, which renders black with alpha 0.
+   material ids: an id with no palette entry renders magenta (`VoxelPalette.Undefined`).
 6. **Is the camera inside the volume?** Walls can hide everything. Move the camera or use the world's bounds
    (`GetWorldBounds()`).
 7. **Is the camera far clip too small?** The demo sets `Far = 400`. The default is larger, but a very large world may need
    more.
 
-### Voxels appear black
+### Voxels appear magenta or black
 
-**Cause.** The material id has no palette entry, or its `Rgba` is 0. An undefined id reads as black with alpha 0.
+**Cause.** Magenta: the material id has no palette entry (`VoxelPalette.Undefined`). Black: the entry's `Rgba` is 0.
 
-**Fix.** Define every id that you write into a volume, with `Add` or `Set`. Check the byte order: `Pack(r, g, b)` takes
-red first.
+**Fix.** Define every id that you write into a volume, with `Add` or `Set`; `palette.IsDefined(id)` checks it. Check
+the byte order: `Pack(r, g, b)` takes red first.
 
 ### Shader parameter changes have no effect on the world
 
@@ -90,13 +90,14 @@ from `Conversions.SharedMaterial` once, when it is created.
 
 **Fix.** Set them before `Load`, or call `Load` again after changing them. The demo calls `Load` again when Tab is pressed.
 
-### The world moved and the physics is in the wrong place
+### The world moved and the physics lags for a frame
 
-**Cause.** Chunk colliders take the node's transform when they are built. Moving the node later does not move existing
-colliders. The picture follows the node, so the two disagree.
+**Cause.** The world moves its render regions and chunk bodies to the node's transform once per frame, in `_Process`.
+Physics that runs between the move and the next `_Process` still sees the old place.
 
-**Fix.** Place the node before `Load`. Do not move, rotate or scale it while it shows a volume. If you must move it, call
-`Load` again.
+**Fix.** Move the world rarely and not during fast gameplay, or move it in `_Process` before the world's own
+`_Process` (it runs with `ProcessPriority` 100). Static chunk bodies are teleported, so things resting on a moving world
+are not carried along.
 
 ### Frames stutter during loading or after edits
 
@@ -190,13 +191,6 @@ Check:
 **Cause.** `world.Debris` is not set. Detached pieces are then removed from the volume without debris.
 
 **Fix.** Create a `DebrisSystem`, set `world.Debris` and `debris.World`, and add both to the scene.
-
-### The `Carved` box looks wrong on a rotated node
-
-**Cause.** The event's box is built from the two corners of the changed area, transformed by the node. For a rotated
-node it can miss part of the change.
-
-**Fix.** Use the node at identity rotation. Otherwise, use `GetWorldBounds()` for the whole volume.
 
 ### Undefined materials are removed by any carve
 

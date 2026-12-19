@@ -98,10 +98,12 @@ public static class Conversions
     /// <summary>
     /// Replaces the contents of <paramref name="mesh"/> with the render part of a <see cref="MeshData"/> (one surface
     /// with <see cref="SharedMaterial"/>, or no surface when the data is empty). <paramref name="offsetMeters"/> is
-    /// added to every vertex. Does not keep a reference to <paramref name="data"/>.
+    /// added to every vertex. The shader's voxel edge is <see cref="MeshData.VoxelSize"/> (set by the mesher), or
+    /// <see cref="VoxelKit.Constants.WorldVoxelSize"/> when the data does not carry one. Does not keep a reference to
+    /// <paramref name="data"/>.
     /// </summary>
     public static void FillMesh(ArrayMesh mesh, MeshData data, GVector3 offsetMeters = default)
-        => FillMesh(mesh, data, offsetMeters, VoxelKit.Constants.WorldVoxelSize);
+        => FillMesh(mesh, data, offsetMeters, data.VoxelSize > 0f ? data.VoxelSize : VoxelKit.Constants.WorldVoxelSize);
 
     /// <summary>
     /// As <see cref="FillMesh(ArrayMesh, MeshData, GVector3)"/>, and tells the shader the voxel edge of the data so the

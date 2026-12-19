@@ -468,6 +468,7 @@ internal sealed unsafe class MesherContext
     internal void Emit(VoxelPalette pal, float voxelSize, MeshData o, bool withCollision, int ox, int oy, int oz, bool bakeAo = true)
     {
         uint* copy = stackalloc uint[Tile];
+        o.VoxelSize = voxelSize;
         fixed (VoxelMaterial* mats = pal.Materials)
         {
             for (int d = 0; d < 6; d++)

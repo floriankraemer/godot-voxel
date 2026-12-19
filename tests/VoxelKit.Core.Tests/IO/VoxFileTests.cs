@@ -81,7 +81,7 @@ public class VoxFileTests
         Assert.True(g.Data.SequenceEqual(grid.Data));
         Assert.Equal(g.SolidCount, grid.SolidCount);
         for (int i = 1; i <= 255; i++)
-            Assert.Equal(pal[(byte)i].Rgba, palette[(byte)i].Rgba);
+            Assert.Equal(pal.IsDefined((byte)i) ? pal[(byte)i].Rgba : 0u, palette[(byte)i].Rgba); // undefined ids are written as 0
     }
 
     [Fact]

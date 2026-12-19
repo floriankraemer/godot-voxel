@@ -22,6 +22,15 @@ public class GreedyMesherTests
     }
 
     [Fact]
+    public void Output_RemembersTheVoxelSize()
+    {
+        var g = new VoxelGrid(2, 2, 2);
+        g.Set(0, 0, 0, TestData.Soft);
+        Assert.Equal(0.04f, MeshCheck.Build(g, Pal, voxelSize: 0.04f).VoxelSize);
+        Assert.Equal(0.08f, MeshCheck.Build(g, Pal, voxelSize: 0.08f).VoxelSize);
+    }
+
+    [Fact]
     public void SingleVoxel_PositionsFillTheVoxelBoxScaledByVoxelSize()
     {
         var g = new VoxelGrid(4, 4, 4);

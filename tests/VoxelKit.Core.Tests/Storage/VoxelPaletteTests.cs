@@ -36,12 +36,17 @@ public class VoxelPaletteTests
     }
 
     [Fact]
-    public void Id0AndUndefinedIds_ReturnDefaultMaterial()
+    public void Id0IsEmpty_AndUndefinedIdsAreVisible()
     {
         var p = TestData.Palette();
         Assert.Equal(default(VoxelMaterial), p[0]);
-        Assert.Equal(default(VoxelMaterial), p[200]);
+        Assert.Equal(VoxelPalette.Undefined, p[200]);
         Assert.Equal(256, p.Materials.Length);
+        Assert.True(p.IsDefined(0));
+        Assert.True(p.IsDefined(1));
+        Assert.False(p.IsDefined(200));
+        p.Set(200, new VoxelMaterial(0x102030FF, 1f, 0f, 0f, MatClass.Stone, 5));
+        Assert.True(p.IsDefined(200));
     }
 
     [Fact]
