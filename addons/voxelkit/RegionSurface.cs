@@ -1,0 +1,518 @@
+using System.Runtime.InteropServices;
+using Godot;
+using GVector3 = Godot.Vector3;
+using NVector3 = System.Numerics.Vector3;
+
+namespace VoxelKit.Engine;
+
+/// <summary>
+/// Compact CPU copy of one chunk's render mesh, kept so that the region it belongs to can be re-uploaded without
+/// meshing again. About 11 bytes per vertex (a world with 1.9 M render vertices keeps about 21 MB).
+/// Positions are whole voxels (the greedy mesher only emits voxel corners), normals are one of the six axes, and the
+/// three material parameters per vertex come from a small per-chunk table.
+/// </summary>
+internal sealed class ChunkMeshCopy
+{
+    /// <summary>Low corner of the chunk in voxels, relative to the low corner of its region.</summary>
+    public readonly int Ox, Oy, Oz;
+    public int VertexCount, IndexCount;
+    /// <summary>x | y &lt;&lt; 8 | z &lt;&lt; 16 | axis &lt;&lt; 24; x, y, z in voxels (0..32); axis 0..5 = +X, -X, +Y, -Y, +Z, -Z.</summary>
+    public uint[] PosNrm = [];
+    /// <summary>As <see cref="MeshData.Colors"/>: bytes R, G, B, AO.</summary>
+    public uint[] Colors = [];
+    /// <summary>Index into <see cref="MatTable"/> per vertex.</summary>
+    public ushort[] Mat = [];
+    /// <summary>(emission, roughness, metallic) per distinct material of the chunk.</summary>
+    public NVector3[] MatTable = new NVector3[4];
+    public int MatCount;
+    /// <summary>Chunk-local triangle indices.</summary>
+    public int[] Indices = [];
+    /// <summary>Bounds of the vertices in voxels, chunk-local.</summary>
+    public int MinX, MinY, MinZ, MaxX, MaxY, MaxZ;
+    /// <summary>Shader-AO mode: the chunk's padded solidity (<see cref="MeshData.Occupancy"/>); null otherwise.</summary>
+    public byte[]? Occupancy;
+
+    private static bool _warned;
+
+    public ChunkMeshCopy(int ox, int oy, int oz) { Ox = ox; Oy = oy; Oz = oz; }
+
+    /// <summary>Replaces the copy with the render part of <paramref name="d"/>. Reuses the arrays when they are big enough.</summary>
+    public void CopyFrom(MeshData d, float voxelSize)
+    {
+        int n = d.VertexCount, ni = d.IndexCount;
+        if (PosNrm.Length < n)
+        {
+            int cap = PosNrm.Length == 0 ? n : n + n / 4;
+            PosNrm = new uint[cap];
+            Colors = new uint[cap];
+            Mat = new ushort[cap];
+        }
+        if (Indices.Length < ni) Indices = new int[Indices.Length == 0 ? ni : ni + ni / 4];
+        VertexCount = n;
+        IndexCount = ni;
+        MatCount = 0;
+
+        float inv = 1f / voxelSize;
+        int minX = int.MaxValue, minY = int.MaxValue, minZ = int.MaxValue, maxX = int.MinValue, maxY = int.MinValue, maxZ = int.MinValue;
+        var pos = d.Positions;
+        var nrm = d.Normals;
+        var par = d.Params;
+        var met = d.Metallic;
+        var pn = PosNrm;
+        var mat = Mat;
+        float lastE = float.NaN, lastR = float.NaN, lastM = float.NaN;
+        int lastIdx = 0;
+        bool bad = false;
+        for (int i = 0; i < n; i++)
+        {
+            NVector3 p = pos[i];
+            int x = (int)MathF.Round(p.X * inv), y = (int)MathF.Round(p.Y * inv), z = (int)MathF.Round(p.Z * inv);
+            if ((uint)x > 255 || (uint)y > 255 || (uint)z > 255 || MathF.Abs(x * voxelSize - p.X) > 1e-4f
+                || MathF.Abs(y * voxelSize - p.Y) > 1e-4f || MathF.Abs(z * voxelSize - p.Z) > 1e-4f)
+            {
+                bad = true;
+                x = Math.Clamp(x, 0, 255); y = Math.Clamp(y, 0, 255); z = Math.Clamp(z, 0, 255);
+            }
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+            if (z < minZ) minZ = z;
+            if (z > maxZ) maxZ = z;
+
+            NVector3 q = nrm[i];
+            uint axis = q.X > 0.5f ? 0u : q.X < -0.5f ? 1u : q.Y > 0.5f ? 2u : q.Y < -0.5f ? 3u : q.Z > 0.5f ? 4u : 5u;
+            pn[i] = (uint)x | (uint)y << 8 | (uint)z << 16 | axis << 24;
+
+            float e = par[i].X, r = par[i].Y, m = met[i];
+            if (e != lastE || r != lastR || m != lastM)
+            {
+                lastIdx = FindOrAdd(e, r, m);
+                lastE = e; lastR = r; lastM = m;
+            }
+            mat[i] = (ushort)lastIdx;
+        }
+        d.Colors.AsSpan(0, n).CopyTo(Colors);
+        d.Indices.AsSpan(0, ni).CopyTo(Indices);
+        if (d.HasOccupancy && d.Occupancy != null)
+        {
+            Occupancy ??= new byte[MeshData.OccupancyBytes];
+            d.Occupancy.AsSpan(0, MeshData.OccupancyBytes).CopyTo(Occupancy);
+        }
+        else Occupancy = null;
+        MinX = minX; MinY = minY; MinZ = minZ; MaxX = maxX; MaxY = maxY; MaxZ = maxZ;
+        if (bad && !_warned)
+        {
+            _warned = true;
+            GD.PushWarning("ChunkRenderer: a chunk mesh has vertices off the voxel grid; they were snapped to it.");
+        }
+    }
+
+    private int FindOrAdd(float e, float r, float m)
+    {
+        var t = MatTable;
+        for (int i = 0; i < MatCount; i++)
+            if (t[i].X == e && t[i].Y == r && t[i].Z == m) return i;
+        if (MatCount == t.Length) Array.Resize(ref MatTable, t.Length * 2);
+        MatTable[MatCount] = new NVector3(e, r, m);
+        return MatCount++;
+    }
+}
+
+/// <summary>
+/// Writes the vertex, attribute and index buffers of a region straight in the rendering server's own surface format
+/// (what <c>RenderingServer.mesh_add_surface</c> takes), so a region re-upload costs one pass over its vertices and
+/// no format conversion in the engine. The format is not hard-coded: <see cref="Calibrate"/> uploads a test mesh through
+/// the normal array path once, reads the server's bytes back and derives strides, offsets, the six normal codes and
+/// the colour byte mapping from them, then checks that its own encoding of the test mesh is byte-identical. If anything
+/// differs, <see cref="FastPath"/> stays false and the renderer uses the array path (<see cref="BuildArrays"/>), which
+/// is what the chunk renderer always did. Main thread only.
+/// </summary>
+internal static class RegionSurface
+{
+    public static bool Calibrated { get; private set; }
+    public static bool FastPath { get; private set; }
+
+    private static Godot.Collections.Dictionary? _template;
+    private static RenderingServer.ArrayFormat _format;
+    private static int _posStride, _nrmStride, _attrStride, _colOff, _uvOff, _uv2Off;
+    private static long _nrmOffA, _nrmOffB; // normal stream offset = A * vertexCount + B
+    private static int _index16Max;          // largest vertex count that still gets 16-bit indices
+    private static readonly uint[] NormalCodes = new uint[6 * 2];
+    private static int _nrmWords;
+    private static readonly uint[] ColorLut = new uint[256];
+    private static bool _colorIdentity;
+    private static int _verifyLeft = 3;
+
+    private static readonly float[] ByteToUnit = MakeByteTable();
+
+    private static float[] MakeByteTable()
+    {
+        var t = new float[256];
+        for (int i = 0; i < 256; i++) t[i] = i / 255f; // same as Conversions.MakeSurfaceArrays
+        return t;
+    }
+
+    private static readonly GVector3[] AxisNormals =
+    [
+        new(1, 0, 0), new(-1, 0, 0), new(0, 1, 0), new(0, -1, 0), new(0, 0, 1), new(0, 0, -1),
+    ];
+
+    // ------------------------------------------------------------------ array path (reference and fallback)
+
+    /// <summary>Godot surface arrays of a region, laid out exactly as <c>Conversions.MakeSurfaceArrays</c> does.</summary>
+    public static Godot.Collections.Array BuildArrays(List<ChunkMeshCopy> chunks, int vc, int ic, float vs)
+    {
+        var verts = new GVector3[vc];
+        var normals = new GVector3[vc];
+        var colors = new Color[vc];
+        var uv = new Vector2[vc];
+        var uv2 = new Vector2[vc];
+        var idx = new int[ic];
+        var lut = ByteToUnit;
+        int bv = 0, bi = 0;
+        foreach (var c in chunks)
+        {
+            int n = c.VertexCount;
+            for (int i = 0; i < n; i++)
+            {
+                uint p = c.PosNrm[i];
+                verts[bv + i] = new GVector3((float)((int)(p & 255) + c.Ox) * vs, (float)((int)((p >> 8) & 255) + c.Oy) * vs,
+                    (float)((int)((p >> 16) & 255) + c.Oz) * vs);
+                normals[bv + i] = AxisNormals[p >> 24];
+                uint col = c.Colors[i];
+                colors[bv + i] = new Color(lut[col & 255], lut[(col >> 8) & 255], lut[(col >> 16) & 255], lut[col >> 24]);
+                NVector3 m = c.MatTable[c.Mat[i]];
+                uv[bv + i] = new Vector2(m.X, m.Y);
+                uv2[bv + i] = new Vector2(m.Z, vs);
+            }
+            for (int i = 0; i < c.IndexCount; i++) idx[bi + i] = c.Indices[i] + bv;
+            bv += n;
+            bi += c.IndexCount;
+        }
+        var arrays = new Godot.Collections.Array();
+        arrays.Resize((int)Mesh.ArrayType.Max);
+        arrays[(int)Mesh.ArrayType.Vertex] = Variant.From(verts);
+        arrays[(int)Mesh.ArrayType.Normal] = Variant.From(normals);
+        arrays[(int)Mesh.ArrayType.Color] = Variant.From(colors);
+        arrays[(int)Mesh.ArrayType.TexUV] = Variant.From(uv);
+        arrays[(int)Mesh.ArrayType.TexUV2] = Variant.From(uv2);
+        arrays[(int)Mesh.ArrayType.Index] = Variant.From(idx);
+        return arrays;
+    }
+
+    /// <summary>Bounds of a region's vertices in region-local metres.</summary>
+    public static Aabb Bounds(List<ChunkMeshCopy> chunks, float vs)
+    {
+        int minX = int.MaxValue, minY = int.MaxValue, minZ = int.MaxValue, maxX = int.MinValue, maxY = int.MinValue, maxZ = int.MinValue;
+        foreach (var c in chunks)
+        {
+            minX = Math.Min(minX, c.MinX + c.Ox); maxX = Math.Max(maxX, c.MaxX + c.Ox);
+            minY = Math.Min(minY, c.MinY + c.Oy); maxY = Math.Max(maxY, c.MaxY + c.Oy);
+            minZ = Math.Min(minZ, c.MinZ + c.Oz); maxZ = Math.Max(maxZ, c.MaxZ + c.Oz);
+        }
+        var lo = new GVector3((float)minX * vs, (float)minY * vs, (float)minZ * vs);
+        var hi = new GVector3((float)maxX * vs, (float)maxY * vs, (float)maxZ * vs);
+        return new Aabb(lo, hi - lo);
+    }
+
+    // ------------------------------------------------------------------ fast path
+
+    /// <summary>One region encoding; <see cref="Run"/> writes chunk k's slice of the three buffers.</summary>
+    private sealed class EncodeJob
+    {
+        public List<ChunkMeshCopy> Chunks = null!;
+        public byte[] Vb = null!, Ab = null!, Ib = null!;
+        public int[] BaseV = null!, BaseI = null!;
+        public bool Wide;
+        public int NBase;
+        public float Vs;
+
+        public void Run(int k)
+        {
+            var c = Chunks[k];
+            int bv = BaseV[k], bi = BaseI[k];
+            float vs = Vs;
+            var vf = MemoryMarshal.Cast<byte, float>(Vb.AsSpan());
+            var vu = MemoryMarshal.Cast<byte, uint>(Vb.AsSpan());
+            var af = MemoryMarshal.Cast<byte, float>(Ab.AsSpan());
+            var au = MemoryMarshal.Cast<byte, uint>(Ab.AsSpan());
+            int pw = _posStride / 4, nw = _nrmStride / 4, aw = _attrStride / 4;
+            int cOff = _colOff / 4, uOff = _uvOff / 4, u2Off = _uv2Off / 4;
+            var codes = NormalCodes;
+            int words = _nrmWords;
+            var lut = ColorLut;
+            bool ident = _colorIdentity;
+
+            int n = c.VertexCount;
+            var pn = c.PosNrm;
+            var cols = c.Colors;
+            var mat = c.Mat;
+            var table = c.MatTable;
+            int ox = c.Ox, oy = c.Oy, oz = c.Oz;
+            int pi = bv * pw, ni = NBase + bv * nw, ai = bv * aw;
+            for (int i = 0; i < n; i++, pi += pw, ni += nw, ai += aw)
+            {
+                uint p = pn[i];
+                vf[pi] = (float)((int)(p & 255) + ox) * vs;
+                vf[pi + 1] = (float)((int)((p >> 8) & 255) + oy) * vs;
+                vf[pi + 2] = (float)((int)((p >> 16) & 255) + oz) * vs;
+                int a = (int)(p >> 24) * 2;
+                vu[ni] = codes[a];
+                if (words == 2) vu[ni + 1] = codes[a + 1];
+                uint col = cols[i];
+                au[ai + cOff] = ident ? col : lut[col & 255] | lut[(col >> 8) & 255] << 8 | lut[(col >> 16) & 255] << 16 | lut[col >> 24] << 24;
+                NVector3 m = table[mat[i]];
+                af[ai + uOff] = m.X;
+                af[ai + uOff + 1] = m.Y;
+                af[ai + u2Off] = m.Z;
+                af[ai + u2Off + 1] = vs;
+            }
+            int ci = c.IndexCount;
+            var src = c.Indices;
+            if (Wide)
+            {
+                var dst = MemoryMarshal.Cast<byte, int>(Ib.AsSpan());
+                for (int i = 0; i < ci; i++) dst[bi + i] = src[i] + bv;
+            }
+            else
+            {
+                var dst = MemoryMarshal.Cast<byte, ushort>(Ib.AsSpan());
+                for (int i = 0; i < ci; i++) dst[bi + i] = (ushort)(src[i] + bv);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The surface dictionary of a region for <c>RenderingServer.MeshAddSurface</c>. Only valid when
+    /// <see cref="FastPath"/> is true. Allocates the three byte buffers it hands to the server (once per rebuild).
+    /// </summary>
+    public static Godot.Collections.Dictionary Encode(List<ChunkMeshCopy> chunks, int vc, int ic, float vs)
+    {
+        long nrmOff = _nrmOffA * vc + _nrmOffB;
+        int vbytes = (int)Math.Max(nrmOff + (long)vc * _nrmStride, (long)vc * _posStride);
+        var job = new EncodeJob
+        {
+            Chunks = chunks,
+            Vb = new byte[vbytes],
+            Ab = new byte[vc * _attrStride],
+            Wide = vc > _index16Max,
+            NBase = (int)(nrmOff / 4),
+            Vs = vs,
+            BaseV = new int[chunks.Count],
+            BaseI = new int[chunks.Count],
+        };
+        job.Ib = new byte[ic * (job.Wide ? 4 : 2)];
+        int bv = 0, bi = 0;
+        for (int k = 0; k < chunks.Count; k++)
+        {
+            job.BaseV[k] = bv;
+            job.BaseI[k] = bi;
+            bv += chunks[k].VertexCount;
+            bi += chunks[k].IndexCount;
+        }
+        // One pass over the vertices of every chunk (about 50 ns per vertex in the unoptimized dev build). Encoding the
+        // chunks of a region in parallel was measured and was slower for single edits (thread-pool wake-up).
+        for (int k = 0; k < chunks.Count; k++) job.Run(k);
+
+        var d = _template!.Duplicate();
+        var vb = job.Vb;
+        var ab = job.Ab;
+        var ib = job.Ib;
+        d["vertex_data"] = vb;
+        d["attribute_data"] = ab;
+        d["vertex_count"] = vc;
+        d["index_data"] = ib;
+        d["index_count"] = ic;
+        d["aabb"] = Bounds(chunks, vs);
+        return d;
+    }
+
+    /// <summary>
+    /// While verifications are left: uploads the region through the array path into a scratch mesh, reads it back
+    /// and compares it with <paramref name="fast"/>. A mismatch switches the fast path off for good. Reading back
+    /// waits for the render thread, so this runs for the first few rebuilds only.
+    /// </summary>
+    public static void VerifyIfDue(List<ChunkMeshCopy> chunks, int vc, int ic, float vs, Godot.Collections.Dictionary fast)
+    {
+        if (_verifyLeft <= 0 || !FastPath) return;
+        _verifyLeft--;
+        var reference = ReadBack(BuildArrays(chunks, vc, ic, vs));
+        string? diff = Compare(reference, fast);
+        if (diff != null)
+        {
+            FastPath = false;
+            GD.PushWarning($"ChunkRenderer: the direct region encoding differs from the engine's ({diff}); using the array path.");
+        }
+    }
+
+    /// <summary>Learns the server's surface format from a test mesh. Idempotent.</summary>
+    public static void Calibrate(float vs)
+    {
+        if (Calibrated) return;
+        Calibrated = true;
+        try
+        {
+            FastPath = TryCalibrate(vs, out string why);
+            if (!FastPath) GD.PushWarning($"ChunkRenderer: direct region encoding unavailable ({why}); using the array path.");
+        }
+        catch (Exception ex)
+        {
+            FastPath = false;
+            GD.PushWarning("ChunkRenderer: direct region encoding calibration failed; using the array path. " + ex.Message);
+        }
+    }
+
+    private static bool TryCalibrate(float vs, out string why)
+    {
+        // Two test chunks of 72 vertices each (three quads per axis); the second sits one chunk further along X so
+        // that the chunk offset and the index rebase are exercised. Colours run through all 256 byte values.
+        var chunks = new List<ChunkMeshCopy> { MakeTestChunk(0, 0), MakeTestChunk(1, 72) };
+        int vc = 144, ic = 216;
+        var reference = ReadBack(BuildArrays(chunks, vc, ic, vs));
+
+        _format = (RenderingServer.ArrayFormat)reference["format"].AsInt64();
+        _posStride = (int)RenderingServer.MeshSurfaceGetFormatVertexStride(_format, vc);
+        _nrmStride = (int)RenderingServer.MeshSurfaceGetFormatNormalTangentStride(_format, vc);
+        _attrStride = (int)RenderingServer.MeshSurfaceGetFormatAttributeStride(_format, vc);
+        long posOff = RenderingServer.MeshSurfaceGetFormatOffset(_format, vc, (int)RenderingServer.ArrayType.Vertex);
+        long n1 = RenderingServer.MeshSurfaceGetFormatOffset(_format, vc, (int)RenderingServer.ArrayType.Normal);
+        long n2 = RenderingServer.MeshSurfaceGetFormatOffset(_format, 1000, (int)RenderingServer.ArrayType.Normal);
+        long n3 = RenderingServer.MeshSurfaceGetFormatOffset(_format, 65537, (int)RenderingServer.ArrayType.Normal);
+        _colOff = (int)RenderingServer.MeshSurfaceGetFormatOffset(_format, vc, (int)RenderingServer.ArrayType.Color);
+        _uvOff = (int)RenderingServer.MeshSurfaceGetFormatOffset(_format, vc, (int)RenderingServer.ArrayType.TexUV);
+        _uv2Off = (int)RenderingServer.MeshSurfaceGetFormatOffset(_format, vc, (int)RenderingServer.ArrayType.TexUV2);
+        _nrmOffA = (n2 - n1) / (1000 - vc);
+        _nrmOffB = n1 - _nrmOffA * vc;
+        if (_nrmOffA * 65537 + _nrmOffB != n3) { why = "normal stream offset is not linear in the vertex count"; return false; }
+        if (posOff != 0) { why = $"position offset {posOff}"; return false; }
+        if (_posStride % 4 != 0 || _nrmStride % 4 != 0 || _attrStride % 4 != 0 || _nrmOffB % 4 != 0 || _nrmOffA % 4 != 0
+            || _colOff % 4 != 0 || _uvOff % 4 != 0 || _uv2Off % 4 != 0)
+        { why = "unaligned layout"; return false; }
+        if (_nrmStride != 4 && _nrmStride != 8) { why = $"normal stride {_nrmStride}"; return false; }
+        if (_uvOff - _colOff != 4 || _uv2Off - _uvOff != 8 || _attrStride < _uv2Off + 8) { why = $"attribute layout col {_colOff} uv {_uvOff} uv2 {_uv2Off} stride {_attrStride}"; return false; }
+        _nrmWords = _nrmStride / 4;
+
+        int idx65535 = (int)RenderingServer.MeshSurfaceGetFormatIndexStride(_format, 65535);
+        int idx65536 = (int)RenderingServer.MeshSurfaceGetFormatIndexStride(_format, 65536);
+        int idx65537 = (int)RenderingServer.MeshSurfaceGetFormatIndexStride(_format, 65537);
+        int idxSmall = (int)RenderingServer.MeshSurfaceGetFormatIndexStride(_format, vc);
+        if (idxSmall != 2 || idx65537 != 4) { why = $"index strides {idxSmall}/{idx65537}"; return false; }
+        _index16Max = idx65536 == 2 ? 65536 : idx65535 == 2 ? 65535 : 0;
+        if (_index16Max == 0) { why = "index stride rule"; return false; }
+
+        // normal codes and the colour byte mapping, read from the engine's own bytes
+        byte[] vdata = reference["vertex_data"].AsByteArray();
+        byte[] adata = reference["attribute_data"].AsByteArray();
+        var vu = MemoryMarshal.Cast<byte, uint>(vdata.AsSpan());
+        int bv = 0;
+        foreach (var c in chunks)
+        {
+            for (int i = 0; i < c.VertexCount; i++)
+            {
+                int a = (int)(c.PosNrm[i] >> 24);
+                int w = (int)((_nrmOffB + _nrmOffA * vc) / 4) + (bv + i) * _nrmWords;
+                NormalCodes[a * 2] = vu[w];
+                if (_nrmWords == 2) NormalCodes[a * 2 + 1] = vu[w + 1];
+            }
+            bv += c.VertexCount;
+        }
+        _colorIdentity = true;
+        bv = 0;
+        foreach (var c in chunks)
+        {
+            for (int i = 0; i < c.VertexCount; i++)
+            {
+                uint src = c.Colors[i];
+                int at = (bv + i) * _attrStride + _colOff;
+                for (int k = 0; k < 4; k++)
+                {
+                    uint s = (src >> (8 * k)) & 255;
+                    ColorLut[s] = adata[at + k];
+                    if (adata[at + k] != s) _colorIdentity = false;
+                }
+            }
+            bv += c.VertexCount;
+        }
+
+        _template = reference.Duplicate();
+        FastPath = true;
+        string? diff = Compare(reference, Encode(chunks, vc, ic, vs));
+        if (diff != null) { FastPath = false; why = diff; return false; }
+        why = "";
+        return true;
+    }
+
+    private static ChunkMeshCopy MakeTestChunk(int chunkX, int colorBase)
+    {
+        var c = new ChunkMeshCopy(chunkX * VoxelVolume.ChunkSize, 0, 0);
+        int n = 72;
+        c.VertexCount = n;
+        c.IndexCount = 108;
+        c.PosNrm = new uint[n];
+        c.Colors = new uint[n];
+        c.Mat = new ushort[n];
+        c.Indices = new int[108];
+        c.MatTable = [new NVector3(0f, 0.85f, 0f), new NVector3(1.5f, 0.3f, 0.9f), new NVector3(0.25f, 0.55f, 0.1f)];
+        c.MatCount = 3;
+        int v = 0, k = 0;
+        for (int axis = 0; axis < 6; axis++)
+        {
+            for (int q = 0; q < 3; q++)
+            {
+                int bx = 3 + q * 7 + axis, by = 2 + axis * 4, bz = 30 - q * 9;
+                for (int corner = 0; corner < 4; corner++)
+                {
+                    int x = bx + (corner & 1) * 2, y = by + (corner >> 1), z = bz - corner;
+                    c.PosNrm[v + corner] = (uint)x | (uint)y << 8 | (uint)z << 16 | (uint)axis << 24;
+                    int ci = colorBase + v + corner; // colour bytes 4*ci .. 4*ci+3 (mod 256): covers all 256 values over 64 vertices
+                    c.Colors[v + corner] = (uint)((4 * ci) & 255) | (uint)((4 * ci + 1) & 255) << 8 | (uint)((4 * ci + 2) & 255) << 16 | (uint)((4 * ci + 3) & 255) << 24;
+                    c.Mat[v + corner] = (ushort)((q + axis) % 3);
+                }
+                c.Indices[k++] = v; c.Indices[k++] = v + 1; c.Indices[k++] = v + 2;
+                c.Indices[k++] = v + 2; c.Indices[k++] = v + 1; c.Indices[k++] = v + 3;
+                v += 4;
+            }
+        }
+        c.MinX = 0; c.MinY = 0; c.MinZ = 0; c.MaxX = 32; c.MaxY = 32; c.MaxZ = 32;
+        // exact bounds, as CopyFrom computes them
+        c.MinX = c.MinY = c.MinZ = int.MaxValue; c.MaxX = c.MaxY = c.MaxZ = int.MinValue;
+        for (int i = 0; i < n; i++)
+        {
+            int x = (int)(c.PosNrm[i] & 255), y = (int)((c.PosNrm[i] >> 8) & 255), z = (int)((c.PosNrm[i] >> 16) & 255);
+            c.MinX = Math.Min(c.MinX, x); c.MaxX = Math.Max(c.MaxX, x);
+            c.MinY = Math.Min(c.MinY, y); c.MaxY = Math.Max(c.MaxY, y);
+            c.MinZ = Math.Min(c.MinZ, z); c.MaxZ = Math.Max(c.MaxZ, z);
+        }
+        return c;
+    }
+
+    /// <summary>Uploads arrays into a scratch mesh and returns the server's surface dictionary (waits for the render thread).</summary>
+    private static Godot.Collections.Dictionary ReadBack(Godot.Collections.Array arrays)
+    {
+        Rid mesh = RenderingServer.MeshCreate();
+        try
+        {
+            RenderingServer.MeshAddSurfaceFromArrays(mesh, RenderingServer.PrimitiveType.Triangles, arrays);
+            return RenderingServer.MeshGetSurface(mesh, 0);
+        }
+        finally { RenderingServer.FreeRid(mesh); }
+    }
+
+    private static string? Compare(Godot.Collections.Dictionary a, Godot.Collections.Dictionary b)
+    {
+        if (a["format"].AsInt64() != b["format"].AsInt64()) return $"format {a["format"]} vs {b["format"]}";
+        if (a["vertex_count"].AsInt32() != b["vertex_count"].AsInt32()) return "vertex count";
+        if (a["index_count"].AsInt32() != b["index_count"].AsInt32()) return "index count";
+        foreach (string key in new[] { "vertex_data", "attribute_data", "index_data" })
+        {
+            byte[] x = a[key].AsByteArray(), y = b[key].AsByteArray();
+            if (x.Length != y.Length) return $"{key} length {x.Length} vs {y.Length}";
+            for (int i = 0; i < x.Length; i++)
+                if (x[i] != y[i]) return $"{key} byte {i}: {x[i]} vs {y[i]}";
+        }
+        Aabb ba = a["aabb"].AsAabb(), bb = b["aabb"].AsAabb();
+        if (!ba.Position.IsEqualApprox(bb.Position) || !ba.Size.IsEqualApprox(bb.Size)) return $"aabb {ba} vs {bb}";
+        return null;
+    }
+}

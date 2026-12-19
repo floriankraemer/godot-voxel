@@ -1,0 +1,223 @@
+# Performance
+
+This page lists the budgets and knobs that control VoxelKit's cost per frame, the counters that measure them, the
+benchmark program, the memory figures given in the source, and practical tips.
+
+All times are wall-clock times of the main thread unless a section says otherwise. Mesh workers run on other threads.
+
+## Frame budgets and knobs
+
+### World node
+
+| Setting | Default | Effect on cost |
+| --- | --- | --- |
+| `ApplyBudgetMs` | 4 ms | Main-thread time per frame for applying finished meshes and re-uploading render regions, after the initial pass. At least one mesh is applied per frame whatever the budget. Lower it for a smoother frame and a slower picture. |
+| `MaxCollidersPerFrame` | 2 | Chunk colliders rebuilt per frame after the initial pass, nearest the camera first. Each collider is a concave shape, which can be costly. |
+| `RenderRegionShift` | 1 | Chunks per region edge as a power of two. Larger regions give fewer draw calls and bigger re-uploads after an edit. |
+| `ShaderAo` | true | Shader AO costs fragment time and video memory. It gives fewer quads, so less mesh work. See [rendering.md](rendering.md#ambient-occlusion). |
+| `MeshWorkers` | 0 (cores - 2, at least 1) | Mesh threads. More threads mesh faster and take more memory for scratch arrays. Leave some cores for the main thread and the game. |
+| `IslandMaxVoxels` | 20 000 | Upper bound for one island fill. A bigger value means more search work per carve when a large piece is cut loose. |
+
+During the initial pass (until `IsLoaded` is true), the world uses larger budgets so that loading finishes sooner:
+
+| Budget | Initial pass | Steady state |
+| --- | --- | --- |
+| Mesh apply | 12 ms per frame | `ApplyBudgetMs` |
+| Colliders | up to 14 ms after the mesh step starts, no count limit | `MaxCollidersPerFrame` per frame |
+| Region re-upload | 8 ms per frame | `ApplyBudgetMs` less the mesh-apply time |
+
+These are constants in the source. The loading screen is expected to be up during this phase.
+
+### Debris
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `MaxCrumbs` | 4096 | Crumbs alive at once. Each crumb is updated every frame on the CPU while in flight. Resting crumbs cost nothing until they fade. |
+| `CrumbSpawnBudgetPerFrame` | 1200 | Crumbs spawned in one frame. The rest of a burst is dropped. |
+| `CrumbRestSeconds` | 6 s | How long resting crumbs stay before fading. |
+| `MaxBodies` | 24 | Rigid debris bodies alive at once. Each is a physics body with box colliders. |
+| `BodySeconds` | 12 s | Lifetime of a body. |
+| `MinBodyVoxels` | 12 | Smaller pieces become crumbs, which are cheaper. |
+
+### Scheduler limits (core)
+
+| Constant | Value | Effect |
+| --- | --- | --- |
+| `MeshScheduler.ReadyMeshLimit` | 64 | Workers pause while this many results wait. |
+| `MeshScheduler.ReadyByteLimit` | 48 MB | Workers pause while the waiting results hold this many bytes. |
+| `MeshScheduler.PoolByteBudget` | 64 MB | Idle buffers kept for reuse. |
+
+## `VoxelKitStats`
+
+`VoxelKitStats` (namespace `VoxelKit.Engine`) holds performance counters for the world. It is off by default.
+
+```csharp
+VoxelKitStats.Enabled = true;   // start collecting
+// ... play for a while ...
+VoxelKitStats.Enabled = false;
+GD.Print($"{VoxelKitStats.Applies} meshes applied, {VoxelKitStats.Ms(VoxelKitStats.ApplyTicks):0.0} ms in apply");
+VoxelKitStats.Reset();          // clear the counters, keep Enabled
+```
+
+While `Enabled` is false, every probe is one static boolean test and nothing else. When it is true, the renderer also
+prints one line (`REGIONS | load done: ...`) when the initial load phase ends. That line covers rebuild counts and times.
+
+### Members
+
+| Member | Type | Meaning |
+| --- | --- | --- |
+| `Enabled` | `bool` | Collect counters. Default false. |
+| `Applies` | `long` | Finished meshes taken and applied. |
+| `ApplyTicks` | `long` | Ticks in mesh application in total (array copy plus server calls, and the region re-upload). |
+| `ArraysTicks` | `long` | Ticks building the Godot surface arrays. Part of `ApplyTicks`. |
+| `MeshServerTicks` | `long` | Ticks in the region re-upload (server calls). Part of `ApplyTicks`. |
+| `FacesTicks` | `long` | Ticks copying collision faces. |
+| `Vertices`, `Indices` | `long` | Render vertices and indices applied. |
+| `CollisionVertices` | `long` | Collision triangle vertices applied. |
+| `Colliders`, `ColliderTicks` | `long` | Colliders built, and the ticks spent building them. |
+| `ColliderPickTicks` | `long` | Ticks choosing the nearest pending collider. |
+| `WorldProcessTicks` | `long` | Ticks in the whole world `_Process`. |
+| `WorldFrames` | `long` | Calls of the world `_Process` while enabled. |
+| `BudgetHits` | `long` | Frames in which the apply budget ran out before the queue was empty. |
+| `StarvedFrames` | `long` | Frames during the initial pass in which no finished mesh was available although work was pending. |
+
+Helpers:
+
+| Method | Meaning |
+| --- | --- |
+| `Ms(long ticks)` | Converts Stopwatch ticks to milliseconds. |
+| `Reset()` | Clears every counter. Leaves `Enabled` alone. |
+| `Now()` | Stopwatch ticks now, or 0 when disabled. |
+| `Since(long start)` | Ticks since `start`, or 0 when `start` is 0. |
+
+Reading the numbers:
+
+- `BudgetHits` close to `WorldFrames` means the apply budget is the bottleneck. Raise `ApplyBudgetMs`, or lower the rate
+  of edits.
+- `StarvedFrames` large during loading means the mesh workers are slower than the main thread can consume. More
+  `MeshWorkers` helps only up to the number of free cores.
+- `ColliderTicks` growing with `Colliders` shows the concave shape cost. Lower `MaxCollidersPerFrame` to spread it out.
+
+## The benchmark
+
+`tools/VoxelKit.Bench` is a console program that measures the core and the scene build. It needs no Godot.
+
+```
+dotnet run -c Release --project tools/VoxelKit.Bench -- --quick
+dotnet run -c Release --project tools/VoxelKit.Bench -- --json <path>
+```
+
+| Argument | Meaning |
+| --- | --- |
+| `--quick` | Fewer repetitions. |
+| `--json <path>` | Also writes the numbers as JSON. |
+| `--help` | Prints the usage. |
+
+The exit code is 0 when every row passes. It is 1 when any row fails or is skipped. Always run in `Release`. The program
+warns when a debugger is attached.
+
+### What is measured
+
+The benchmark builds a deterministic procedural scene: 12 x 4 x 12 chunks, that is 384 x 128 x 384 voxels, or about
+30.7 x 10.2 x 30.7 m at 0.08 m. It has a noise terrain on a bedrock floor, with buildings, towers, arches, pipes and
+boulders. The scene is built once and then used by all rows.
+
+Rows and their budgets (constants in `Budgets` in `Program.cs`):
+
+| Row | Budget | Kind |
+| --- | --- | --- |
+| Scene build, cold | 20 s | max |
+| Scene voxels (solid), chunks, memory | none | info |
+| Mesh throughput, all cores | 400 chunks per second | min |
+| Mesh single-thread median and p95 | none | info |
+| Mesh total vertices and triangles | none | info |
+| Cache save and load, memory | load 3 s | max for load |
+| Cache save and file, file size | load file 3 s | max for load |
+| Carve 1 m + remesh, median | 2 frames at 120 fps (about 16.7 ms) | max |
+| Carve 1 m + remesh, max, chunks remeshed | none | info |
+| Island detach after pillar cut, median | 2 frames at 120 fps | max |
+| Island count | none | info |
+
+The carve rows use a radius of 12.5 voxels (1 m) and a removal power that the notes describe. See the note below.
+
+The budgets are targets for one machine profile, not fixed requirements. Change them in `Budgets` to match your frame
+budget.
+
+### Reading a result
+
+```
+VoxelKit bench (quick), <processor count> cores, <runtime>
+
+...
+N pass, M fail, K skipped, L info
+RESULT: PASS | NOT PASSED
+```
+
+Each row shows its value, its budget, and a note. Use `--json` to compare runs.
+
+## Memory figures
+
+From the source comments and from the field types:
+
+| What | Figure |
+| --- | --- |
+| Expanded volume chunk | 32 768 bytes of voxels, plus about 22 bytes of bookkeeping. |
+| Uniform volume chunk | No voxel array. |
+| `VoxelGrid` | `sx * sy * sz` bytes. |
+| Mesh buffers in the scheduler pool | At most 64 MB of idle buffers (`PoolByteBudget`). |
+| Results waiting to be applied | At most about 48 MB before workers pause (`ReadyByteLimit`). |
+| Scheduler copy of one chunk while meshing | About 40 KB (source comment in `MeshScheduler`). |
+| Mesher scratch per thread | About 70 KB, allocated once (source comment in `GreedyMesher`). |
+| CPU copy of a render mesh | About 11 bytes per vertex. A world with 1.9 M render vertices keeps about 21 MB. |
+| CPU occupancy of a chunk (shader AO) | 5 780 bytes. |
+| Video memory of one shader-AO region of 2 x 2 x 2 chunks | About 46 KB. |
+| Volume cache file | A 32-byte header, then a Deflate stream of runs or raw chunks. Size depends on the content. |
+
+The benchmark reports the scene's approximate memory as an info row.
+
+## Tips
+
+Building:
+
+- **Fill with boxes, not voxels.** `FillBox` and `Stamps.Box` turn whole chunks uniform. Per-voxel loops expand every
+  chunk they touch, which costs 32 KB each.
+- **Call `Compact()` after a build** that wrote voxel by voxel. It releases chunks that ended up holding one id.
+- **Cache generated worlds** with `VolumeCache`. Loading a cache is much faster than rebuilding (the benchmark asks for
+  under 3 seconds).
+- **Build off the main thread when you can.** The voxel writer must be one thread at a time, but a generator can run on
+  any thread before the volume is handed to the world.
+
+Editing:
+
+- **Batch edits.** Several carves in one frame produce one remesh per dirty chunk, not one per carve. The scheduler
+  folds repeated requests for the same chunk.
+- **Keep carve radii moderate.** A carve touches the voxels inside its shape and dirties the chunks they belong to.
+  Large spheres dirty many chunks.
+- **Use `Carved` to schedule expensive work.** Rebake navigation after the picture settles, not in the handler itself.
+- **Use `RaycastVoxels` for per-frame queries.** It walks only the cells along the ray. Avoid `GetCollisionFaces` in
+  per-frame code. It allocates a new array.
+
+Rendering:
+
+- **Choose the AO mode for your scene.** Shader AO gives fewer quads and costs video memory and fragment time. Baked AO
+  costs more quads on flat surfaces.
+- **Choose a region size.** The default of 2 x 2 x 2 chunks suits most scenes. Smaller regions re-upload less per edit.
+  Larger regions draw in fewer calls.
+- **Set `ShaderAo` and `RenderRegionShift` before `Load`.** They are read when a pass starts.
+
+Debris:
+
+- **Keep the debris caps.** Crumbs cost CPU time while they fly. Bodies cost physics time.
+- **Use `MinBodyVoxels`** to turn small pieces into crumbs. A body with a few voxels is wasteful.
+
+Frame time:
+
+- **Watch `PendingChunks`.** Under constant edits it should return to zero between bursts.
+- **Look at `BudgetHits` and `StarvedFrames`** with `VoxelKitStats` before you change anything else.
+
+## Notes
+
+- The benchmark's carve rows remove voxels with power 254 (the `CarveAndRequest` helper). Sample points are chosen
+  among voxels carvable at `BenchScene.CarvePower` (160). See [meshing-core.md](meshing-core.md) for the scheduler itself.
+- The numbers in the source comments were not re-measured for this documentation. Run the benchmark on your target
+  machine.

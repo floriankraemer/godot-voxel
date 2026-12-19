@@ -1,0 +1,16 @@
+<Project Sdk="Godot.NET.Sdk/4.8.0-rc.2">
+  <!-- The demo Godot project. It compiles addons/voxelkit (Godot side and Core) and demo/ into one assembly,
+       exactly as a game that copies the add-on would. The plain .NET projects below are excluded. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>VoxelKitDemo</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="src/**;tests/**;tools/**;artifacts/**;.godot/**" />
+    <None Remove="src/**;tests/**;tools/**;artifacts/**;.godot/**" />
+  </ItemGroup>
+</Project>

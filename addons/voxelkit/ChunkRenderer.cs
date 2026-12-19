@@ -1,0 +1,355 @@
+using System.Diagnostics;
+using Godot;
+
+namespace VoxelKit.Engine;
+
+/// <summary>
+/// Internal helper of <see cref="VoxelWorld"/>: shows the chunk meshes it is given through the RenderingServer. No nodes.
+///
+/// Chunks are drawn in <b>regions</b> of <see cref="RegionSize"/>³ chunks: one server mesh and one instance per
+/// non-empty region instead of one per chunk, which divides the draw calls of the world (every pass, shadow passes
+/// included) by about the number of chunks per region. Each chunk keeps a compact CPU copy of its mesh
+/// (<see cref="ChunkMeshCopy"/>); <see cref="Apply"/> and <see cref="Remove"/> only update that copy and mark the
+/// region dirty. Dirty regions are re-uploaded once per frame, just before drawing
+/// (<see cref="RenderingServer.FramePreDraw"/>), so a chunk applied in a frame is visible in that same frame, as before.
+/// The rebuild writes the server's surface format directly (<see cref="RegionSurface"/>), one pass over the region's
+/// vertices. Vertex positions are region-local and stay on the voxel grid (offsets are whole chunks).
+///
+/// Shader-AO mode (<c>shaderAo</c> in the constructor, see <see cref="VoxelWorld.ShaderAo"/>): the meshes carry no baked
+/// AO, so each region also gets a small R8 texture with the padded solidity of each of its chunks
+/// (<see cref="MeshData.Occupancy"/>) and its own material with the <c>voxel_shader_ao</c> shader, which computes the
+/// same corner AO per fragment and interpolates it bilinearly. Texture layout for R chunks per region edge: width
+/// 5R * 34R, height 34R; the chunk in slot (sx, sy, sz) puts padded voxel (px, py, pz) into texel
+/// ((sz * 34 + pz) * 5R + sx * 5 + px / 8, sy * 34 + py), bit px % 8. About 46 KB of video memory per region of 2³ chunks;
+/// the CPU keeps 5.8 KB per chunk (<see cref="ChunkMeshCopy.Occupancy"/>).
+/// </summary>
+internal sealed class ChunkRenderer
+{
+    /// <summary>Chunks per region edge as a power of two (0 to 3): 1 = 2×2×2 chunks. 0 draws every chunk on its own.
+    /// See <see cref="VoxelWorld.RenderRegionShift"/>.</summary>
+    public readonly int RegionShift;
+
+    /// <summary>Chunks per region edge.</summary>
+    public int RegionSize => 1 << RegionShift;
+
+    /// <summary>Main-thread budget for region re-uploads in play, shared with the time spent in <see cref="Apply"/> in
+    /// the same frame (<see cref="VoxelWorld.ApplyBudgetMs"/>). At least one region is rebuilt per frame whatever the
+    /// budget.</summary>
+    public double PlayBudgetMs { get; set; } = 4.0;
+    /// <summary>Budget while the initial pass is running (results arrive in bulk; the loading screen is up).</summary>
+    private const double LoadBudgetMs = 8.0;
+    /// <summary>The load phase ends when nothing was dirty for this many frames in a row.</summary>
+    private const int LoadQuietFrames = 10;
+
+    private sealed class Region
+    {
+        public readonly Int3 Key;
+        public readonly List<ChunkMeshCopy> Chunks = new(4);
+        public Rid Mesh, Instance;
+        /// <summary>Shader-AO mode only: occupancy texture and the region's material.</summary>
+        public Rid AoTexture, AoMaterial;
+        public bool Queued;
+        public Region(Int3 key) => Key = key;
+    }
+
+    private readonly Dictionary<Int3, ChunkMeshCopy> _chunks = new();
+    private readonly Dictionary<Int3, Region> _regions = new();
+    private readonly Queue<Region> _dirty = new();
+    private readonly Rid _scenario;
+    private readonly Rid _material;
+    private readonly bool _shaderAo;
+    private readonly float _voxelSize;
+    private readonly Callable _preDraw;
+    private Transform3D _xf = Transform3D.Identity;
+    private bool _xfChanged;
+    private bool _loading = true;
+    private int _quietFrames;
+    private long _applyTicksThisFrame;
+    private bool _disposed;
+
+    private const string AoShaderPath = "res://addons/voxelkit/shaders/voxel_shader_ao.gdshader";
+    private static Shader? _aoShader;
+    /// <summary>Shader-AO mode: CPU source of one region's occupancy texture, shared (the image copies it).</summary>
+    private static byte[]? _aoScratch;
+    /// <summary>Uniforms copied from <see cref="Conversions.SharedMaterial"/> when a region material is created.</summary>
+    private static readonly StringName[] SharedParams = { "variation", "ao_albedo" };
+
+    /// <param name="shaderAo">The meshes come without baked AO and with occupancy (a scheduler in shader-AO mode).</param>
+    /// <param name="regionShift">Chunks per region edge as a power of two, clamped to 0..3.</param>
+    public ChunkRenderer(Rid scenario, float voxelSize, bool shaderAo = false, int regionShift = 1)
+    {
+        _scenario = scenario;
+        _voxelSize = voxelSize;
+        _shaderAo = shaderAo;
+        RegionShift = Math.Clamp(regionShift, 0, 3);
+        _material = Conversions.SharedMaterial.GetRid();
+        if (shaderAo && (_aoShader == null || !GodotObject.IsInstanceValid(_aoShader))) _aoShader = GD.Load<Shader>(AoShaderPath);
+        _preDraw = Callable.From(OnFramePreDraw);
+        RenderingServer.Singleton.Connect(RenderingServer.SignalName.FramePreDraw, _preDraw);
+    }
+
+    /// <summary>Chunks that currently have a visible mesh.</summary>
+    public int Count => _chunks.Count;
+
+    /// <summary>Server instances in use (one per non-empty region).</summary>
+    public int RegionCount => _regions.Count;
+
+    /// <summary>
+    /// Replaces the picture of a chunk. An empty <paramref name="data"/> removes it. <paramref name="worldXf"/> is the
+    /// transform of the owning node; the chunk's own offset is added here. Does not keep <paramref name="data"/>.
+    /// The change reaches the server before this frame is drawn.
+    /// </summary>
+    public void Apply(Int3 chunk, MeshData data, Transform3D worldXf)
+    {
+        if (data.IsEmpty)
+        {
+            Remove(chunk);
+            return;
+        }
+
+        long t0 = Stopwatch.GetTimestamp();
+        long statT0 = VoxelKitStats.Now(); // stats (0 when disabled)
+        if (worldXf != _xf) { _xf = worldXf; _xfChanged = true; }
+        if (!_chunks.TryGetValue(chunk, out var copy))
+        {
+            var key = RegionOf(chunk);
+            if (!_regions.TryGetValue(key, out var region))
+            {
+                region = new Region(key);
+                _regions[key] = region;
+            }
+            int cs = VoxelVolume.ChunkSize;
+            copy = new ChunkMeshCopy((chunk.X - key.X * RegionSize) * cs, (chunk.Y - key.Y * RegionSize) * cs, (chunk.Z - key.Z * RegionSize) * cs);
+            _chunks[chunk] = copy;
+            region.Chunks.Add(copy);
+            MarkDirty(region);
+        }
+        else
+        {
+            MarkDirty(_regions[RegionOf(chunk)]);
+        }
+        copy.CopyFrom(data, _voxelSize);
+        _applyTicksThisFrame += Stopwatch.GetTimestamp() - t0;
+        if (statT0 != 0)
+        {
+            // Stats counters. "arrays" is the compact CPU copy made here and "server" is the
+            // region re-upload, counted in OnFramePreDraw (see there); ApplyTicks holds both.
+            VoxelKitStats.Applies++;
+            long dt = VoxelKitStats.Since(statT0);
+            VoxelKitStats.ArraysTicks += dt;
+            VoxelKitStats.ApplyTicks += dt;
+            VoxelKitStats.Vertices += data.VertexCount;
+            VoxelKitStats.Indices += data.IndexCount;
+        }
+    }
+
+    /// <summary>Removes the picture of a chunk, if any (from this frame's drawing on).</summary>
+    public void Remove(Int3 chunk)
+    {
+        if (!_chunks.Remove(chunk, out var copy)) return;
+        var region = _regions[RegionOf(chunk)];
+        region.Chunks.Remove(copy);
+        MarkDirty(region);
+    }
+
+    /// <summary>Frees every server object.</summary>
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        if (RenderingServer.Singleton.IsConnected(RenderingServer.SignalName.FramePreDraw, _preDraw))
+            RenderingServer.Singleton.Disconnect(RenderingServer.SignalName.FramePreDraw, _preDraw);
+        foreach (var r in _regions.Values) FreeRids(r);
+        _regions.Clear();
+        _chunks.Clear();
+        _dirty.Clear();
+    }
+
+    /// <summary>Transform of a chunk's local space (origin at its low corner) given the world node's transform.</summary>
+    public static Transform3D ChunkTransform(Int3 chunk, Transform3D worldXf, float voxelSize)
+    {
+        float edge = VoxelVolume.ChunkSize * voxelSize;
+        return worldXf * new Transform3D(Basis.Identity, new Vector3(chunk.X * edge, chunk.Y * edge, chunk.Z * edge));
+    }
+
+    // ------------------------------------------------------------------ regions
+
+    private Int3 RegionOf(Int3 chunk) => new(chunk.X >> RegionShift, chunk.Y >> RegionShift, chunk.Z >> RegionShift);
+
+    private void MarkDirty(Region r)
+    {
+        if (r.Queued) return;
+        r.Queued = true;
+        _dirty.Enqueue(r);
+    }
+
+    /// <summary>Re-uploads dirty regions, oldest first, within the frame budget. Runs on the main thread after every
+    /// node's _Process and before the frame is drawn. Does nothing (and allocates nothing) when no region is dirty.</summary>
+    private void OnFramePreDraw()
+    {
+        if (_disposed) return;
+        if (_xfChanged)
+        {
+            _xfChanged = false;
+            foreach (var r in _regions.Values)
+                if (r.Instance.IsValid) RenderingServer.InstanceSetTransform(r.Instance, RegionTransform(r));
+        }
+        if (_dirty.Count == 0)
+        {
+            _applyTicksThisFrame = 0;
+            if (_loading && ++_quietFrames >= LoadQuietFrames) { _loading = false; RegionStats.EndLoad(this); }
+            return;
+        }
+        _quietFrames = 0;
+        if (!RegionSurface.Calibrated) RegionSurface.Calibrate(_voxelSize);
+
+        long start = Stopwatch.GetTimestamp();
+        double budgetMs = _loading ? LoadBudgetMs : PlayBudgetMs - _applyTicksThisFrame * 1000.0 / Stopwatch.Frequency;
+        _applyTicksThisFrame = 0;
+        int rebuilt = 0;
+        while (_dirty.Count > 0)
+        {
+            var r = _dirty.Dequeue();
+            r.Queued = false;
+            Rebuild(r);
+            rebuilt++;
+            if (Stopwatch.GetElapsedTime(start).TotalMilliseconds >= budgetMs) break;
+        }
+        long ticks = Stopwatch.GetTimestamp() - start;
+        RegionStats.Frame(rebuilt, ticks, _loading);
+        if (VoxelKitStats.Enabled)
+        {
+            // Stats counters: the region re-upload is the server part of applying meshes.
+            VoxelKitStats.MeshServerTicks += ticks;
+            VoxelKitStats.ApplyTicks += ticks;
+        }
+    }
+
+    private void Rebuild(Region r)
+    {
+        int vc = 0, ic = 0;
+        foreach (var c in r.Chunks) { vc += c.VertexCount; ic += c.IndexCount; }
+        if (vc == 0 || ic == 0)
+        {
+            FreeRids(r);
+            _regions.Remove(r.Key);
+            return;
+        }
+
+        bool fresh = !r.Mesh.IsValid;
+        if (fresh) r.Mesh = RenderingServer.MeshCreate();
+        else RenderingServer.MeshClear(r.Mesh);
+
+        if (RegionSurface.FastPath)
+        {
+            long te = Stopwatch.GetTimestamp();
+            var surface = RegionSurface.Encode(r.Chunks, vc, ic, _voxelSize);
+            RegionStats.EncodeTicks += Stopwatch.GetTimestamp() - te;
+            RegionSurface.VerifyIfDue(r.Chunks, vc, ic, _voxelSize, surface);
+            if (RegionSurface.FastPath) RenderingServer.MeshAddSurface(r.Mesh, surface);
+            else RenderingServer.MeshAddSurfaceFromArrays(r.Mesh, RenderingServer.PrimitiveType.Triangles, RegionSurface.BuildArrays(r.Chunks, vc, ic, _voxelSize));
+        }
+        else
+        {
+            RenderingServer.MeshAddSurfaceFromArrays(r.Mesh, RenderingServer.PrimitiveType.Triangles, RegionSurface.BuildArrays(r.Chunks, vc, ic, _voxelSize));
+        }
+        if (_shaderAo)
+        {
+            UpdateAo(r);
+            RenderingServer.MeshSurfaceSetMaterial(r.Mesh, 0, r.AoMaterial);
+        }
+        else RenderingServer.MeshSurfaceSetMaterial(r.Mesh, 0, _material);
+
+        if (fresh)
+        {
+            r.Instance = RenderingServer.InstanceCreate2(r.Mesh, _scenario);
+            RenderingServer.InstanceSetTransform(r.Instance, RegionTransform(r));
+        }
+        RegionStats.Rebuilt(vc);
+    }
+
+    private Transform3D RegionTransform(Region r)
+        => ChunkTransform(new Int3(r.Key.X * RegionSize, r.Key.Y * RegionSize, r.Key.Z * RegionSize), _xf, _voxelSize);
+
+    private static void FreeRids(Region r)
+    {
+        if (r.Instance.IsValid) RenderingServer.FreeRid(r.Instance);
+        if (r.Mesh.IsValid) RenderingServer.FreeRid(r.Mesh);
+        if (r.AoMaterial.IsValid) RenderingServer.FreeRid(r.AoMaterial);
+        if (r.AoTexture.IsValid) RenderingServer.FreeRid(r.AoTexture);
+        r.Instance = default;
+        r.Mesh = default;
+        r.AoMaterial = default;
+        r.AoTexture = default;
+    }
+
+    /// <summary>Shader-AO mode: writes the occupancy of every chunk of the region into its texture (layout in the
+    /// class summary) and creates the texture and the region's material on first use.</summary>
+    private void UpdateAo(Region r)
+    {
+        const int pad = MeshData.OccupancyPad, rb = MeshData.OccupancyRowBytes, cs = VoxelVolume.ChunkSize;
+        int n = RegionSize;
+        int width = rb * n * pad * n, height = pad * n;
+        if (_aoScratch == null || _aoScratch.Length != width * height) _aoScratch = new byte[width * height];
+        var buf = _aoScratch;
+        Array.Clear(buf);
+        foreach (var c in r.Chunks)
+        {
+            byte[]? occ = c.Occupancy;
+            if (occ == null) continue;
+            int sx = c.Ox / cs, sy = c.Oy / cs, sz = c.Oz / cs;
+            for (int pz = 0; pz < pad; pz++)
+            {
+                int col = (sz * pad + pz) * rb * n + sx * rb;
+                for (int py = 0; py < pad; py++)
+                    occ.AsSpan((pz * pad + py) * rb, rb).CopyTo(buf.AsSpan((sy * pad + py) * width + col, rb));
+            }
+        }
+
+        var image = Image.CreateFromData(width, height, false, Image.Format.R8, buf);
+        if (!r.AoTexture.IsValid)
+        {
+            r.AoTexture = RenderingServer.Texture2DCreate(image);
+            r.AoMaterial = RenderingServer.MaterialCreate();
+            RenderingServer.MaterialSetShader(r.AoMaterial, _aoShader!.GetRid());
+            RenderingServer.MaterialSetParam(r.AoMaterial, "ao_occupancy", r.AoTexture);
+            // Same look as every other voxel mesh: take the shared material's tuning uniforms (set when created).
+            var shared = Conversions.SharedMaterial;
+            foreach (var name in SharedParams)
+            {
+                var value = shared.GetShaderParameter(name);
+                if (value.VariantType != Variant.Type.Nil) RenderingServer.MaterialSetParam(r.AoMaterial, name, value);
+            }
+        }
+        else RenderingServer.Texture2DUpdate(r.AoTexture, image, 0);
+    }
+
+    // ------------------------------------------------------------------ measurement
+
+    /// <summary>Region re-upload counters, printed once when the load phase ends while
+    /// <see cref="VoxelKitStats.Enabled"/> is on. Each counter is a plain add; nothing allocates.</summary>
+    private static class RegionStats
+    {
+        private static long _rebuilds, _verts, _ticks, _frames, _maxTicks;
+        public static long EncodeTicks;
+
+        public static void Rebuilt(int vc) { _rebuilds++; _verts += vc; }
+
+        public static void Frame(int rebuilt, long ticks, bool loading)
+        {
+            _ticks += ticks;
+            _frames++;
+            if (ticks > _maxTicks) _maxTicks = ticks;
+        }
+
+        public static void EndLoad(ChunkRenderer r)
+        {
+            if (VoxelKitStats.Enabled)
+            {
+                double ms = _ticks * 1000.0 / Stopwatch.Frequency;
+                GD.Print($"  REGIONS | load done: {r._chunks.Count} chunks in {r._regions.Count} regions of {r.RegionSize}^3 | rebuilds {_rebuilds} ({_verts} vertices) in {_frames} frames, {ms:0} ms total, {(_rebuilds > 0 ? ms / _rebuilds : 0):0.000} ms each (encoding {EncodeTicks * 1000.0 / Stopwatch.Frequency:0} ms of it), max {_maxTicks * 1000.0 / Stopwatch.Frequency:0.00} ms in one frame | direct encoding {RegionSurface.FastPath}");
+            }
+            _rebuilds = _verts = _ticks = _frames = _maxTicks = EncodeTicks = 0;
+        }
+    }
+}

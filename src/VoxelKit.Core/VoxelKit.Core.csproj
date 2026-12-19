@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Plain .NET build of the engine-independent core (no Godot reference), for the tests, the bench and any
+       non-Godot tool. The sources live in the add-on folder, so a Godot project that copies addons/voxelkit compiles
+       them straight into its own assembly. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>VoxelKit</RootNamespace>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../addons/voxelkit/Core/**/*.cs" LinkBase="Core" />
+  </ItemGroup>
+  <!-- The core carries the hot paths (meshing, edits): compile it optimised in Debug as well. Symbols stay on. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Debug'">
+    <Optimize>true</Optimize>
+    <DebugType>portable</DebugType>
+    <DebugSymbols>true</DebugSymbols>
+  </PropertyGroup>
+</Project>

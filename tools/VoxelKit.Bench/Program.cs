@@ -1,0 +1,536 @@
+using System.Diagnostics;
+using System.Numerics;
+
+namespace VoxelKit.Bench;
+
+/// <summary>Thrown by a row that cannot run because an earlier row did not produce its input.</summary>
+internal sealed class SkipException(string message) : Exception(message);
+
+/// <summary>Targets the rows are checked against. Tune them to your own frame budget.</summary>
+internal static class Budgets
+{
+    public const double SceneBuildSeconds = 20.0;
+    public const int MeshChunksPerSecond = 400;
+    public const double CacheLoadSeconds = 3.0;
+    public const int TargetFps = 120;
+    /// <summary>Frames from a carve to the remeshed result.</summary>
+    public const int CarveVisibleFrames = 2;
+    public const int IslandMaxVoxels = 20000;
+}
+
+internal static class Program
+{
+    private static bool _quick;
+    private static VoxelPalette _pal = null!;
+    private static VoxelVolume? _vol;
+    private static Int3[] _chunks = [];
+    private static readonly List<BenchRow> Rows = [];
+
+    private static int Main(string[] args)
+    {
+        string? jsonPath = null;
+        for (int i = 0; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--quick": _quick = true; break;
+                case "--json":
+                    if (i + 1 >= args.Length) return Usage("--json needs a path");
+                    jsonPath = args[++i];
+                    break;
+                case "-h":
+                case "--help": Usage(null); return 0;
+                default: return Usage("unknown argument " + args[i]);
+            }
+        }
+
+        Console.WriteLine($"VoxelKit bench ({(_quick ? "quick" : "full")}), {Environment.ProcessorCount} cores, {System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription}");
+        if (Debugger.IsAttached) Console.WriteLine("warning: debugger attached, numbers are not representative");
+        Console.WriteLine();
+
+        _pal = BenchScene.CreatePalette();
+
+        Section(["Scene build, cold", "Scene voxels (solid)", "Scene chunks non-empty", "Scene chunks non-uniform", "Scene memory (approx)"], SceneBuild);
+        Section(["Mesh throughput, all cores", "Mesh single-thread median", "Mesh single-thread p95", "Mesh total vertices", "Mesh total triangles"], Meshing);
+        Section(["Cache save, memory", "Cache load, memory", "Cache save, file", "Cache load, file", "Cache file size"], Cache);
+        Section(["Carve 1 m + remesh, median", "Carve 1 m + remesh, max", "Carve chunks remeshed (mean)"], Carve);
+        Section(["Island detach after pillar cut", "Island count"], IslandDetach);
+
+        Report.PrintTable(Rows, Console.Out);
+        var (pass, fail, skipped, info) = Report.Count(Rows);
+        Console.WriteLine();
+        Console.WriteLine($"{pass} pass, {fail} fail, {skipped} skipped, {info} info");
+
+        // Skipped rows are unverified, so they keep the gate closed as well.
+        bool allPassed = fail == 0 && skipped == 0;
+        Console.WriteLine(allPassed ? "RESULT: PASS" : "RESULT: NOT PASSED");
+
+        if (jsonPath != null)
+        {
+            try
+            {
+                Report.WriteJson(jsonPath, Rows, _quick, allPassed);
+                Console.WriteLine("JSON written to " + jsonPath);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine("could not write JSON: " + ex.Message);
+                return 1;
+            }
+        }
+        return allPassed ? 0 : 1;
+    }
+
+    private static int Usage(string? error)
+    {
+        if (error != null) Console.Error.WriteLine("error: " + error);
+        Console.WriteLine("usage: VoxelKit.Bench [--quick] [--json <path>]");
+        Console.WriteLine("  --quick        fewer repetitions");
+        Console.WriteLine("  --json <path>  also write the numbers as JSON");
+        Console.WriteLine("exit code 0 when every row passes, 1 when any row fails or is skipped");
+        return error != null ? 1 : 0;
+    }
+
+    /// <summary>
+    /// Runs one group of rows. Rows are added to the table as the body emits them; rows it never got to are marked
+    /// SKIPPED (not implemented yet, or an earlier input is missing) or FAIL (any other exception).
+    /// </summary>
+    private static void Section(string[] names, Action<List<BenchRow>> body)
+    {
+        var emitted = new List<BenchRow>();
+        string? skipReason = null;
+        string? failReason = null;
+        try
+        {
+            body(emitted);
+        }
+        catch (NotImplementedException ex)
+        {
+            skipReason = "not implemented yet" + Where(ex);
+        }
+        catch (SkipException ex)
+        {
+            skipReason = ex.Message;
+        }
+        catch (Exception ex)
+        {
+            failReason = ex.GetType().Name + ": " + ex.Message + Where(ex);
+        }
+
+        Rows.AddRange(emitted);
+        foreach (string n in names)
+        {
+            bool have = false;
+            foreach (var r in emitted) if (r.Name == n) { have = true; break; }
+            if (have) continue;
+            Rows.Add(skipReason != null ? BenchRow.Skipped(n, skipReason)
+                   : failReason != null ? BenchRow.Failed(n, failReason)
+                   : BenchRow.Skipped(n, "not produced"));
+        }
+    }
+
+    private static string Where(Exception ex)
+    {
+        string? st = ex.StackTrace;
+        if (st == null) return "";
+        int nl = st.IndexOf('\n');
+        string first = (nl < 0 ? st : st[..nl]).Trim();
+        int inIdx = first.IndexOf(" in ", StringComparison.Ordinal);
+        if (inIdx > 0) first = first[..inIdx];
+        return " (" + first + ")";
+    }
+
+    // ---------------------------------------------------------------- statistics
+
+    private static double Median(List<double> v)
+    {
+        var a = v.ToArray();
+        Array.Sort(a);
+        int n = a.Length;
+        return n == 0 ? 0 : (n % 2 == 1 ? a[n / 2] : 0.5 * (a[n / 2 - 1] + a[n / 2]));
+    }
+
+    private static double Percentile(double[] sorted, double p)
+    {
+        if (sorted.Length == 0) return 0;
+        int idx = (int)Math.Ceiling(p * sorted.Length) - 1;
+        return sorted[Math.Clamp(idx, 0, sorted.Length - 1)];
+    }
+
+    private static double Ms(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
+
+    private static VoxelVolume RequireVolume()
+        => _vol ?? throw new SkipException("scene volume not available (scene build row did not finish)");
+
+    private static void WaitSpin(ref SpinWait spin, Stopwatch guard, double timeoutSeconds, string what)
+    {
+        if (guard.Elapsed.TotalSeconds > timeoutSeconds) throw new TimeoutException(what + " did not finish within " + timeoutSeconds + " s");
+        spin.SpinOnce(-1);
+    }
+
+    // ---------------------------------------------------------------- scene build
+
+    private static void SceneBuild(List<BenchRow> rows)
+    {
+        int reps = _quick ? 1 : 3;
+        var times = new List<double>();
+        long managedDelta = 0;
+        VoxelVolume? last = null;
+        for (int i = 0; i < reps; i++)
+        {
+            last = null;
+            _vol = null;
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            long before = i == 0 ? GC.GetTotalMemory(true) : 0;
+
+            var sw = Stopwatch.StartNew();
+            var v = BenchScene.CreateVolume();
+            BenchScene.Build(v);
+            sw.Stop();
+            times.Add(sw.Elapsed.TotalSeconds);
+
+            if (i == 0) managedDelta = GC.GetTotalMemory(true) - before;
+            last = v;
+        }
+
+        last!.ClearDirty();
+        _vol = last;
+        _chunks = last.NonEmptyChunks().ToArray();
+
+        double med = Median(times);
+        string note = reps == 1
+            ? "1 run (cold, includes JIT)"
+            : $"{reps} runs, first (cold) {times[0]:0.##} s, min {times.Min():0.##} s, max {times.Max():0.##} s";
+        rows.Add(BenchRow.Measure("Scene build, cold", "s", med, Budgets.SceneBuildSeconds, BudgetKind.Max, note));
+
+        long solid = 0;
+        int nonUniform = 0;
+        var buf = new byte[VoxelVolume.ChunkVolume];
+        foreach (var c in _chunks)
+        {
+            if (last.IsChunkUniform(c, out byte id))
+            {
+                if (id != 0) solid += VoxelVolume.ChunkVolume;
+            }
+            else
+            {
+                nonUniform++;
+                last.ReadChunk(c, buf);
+                int n = 0;
+                foreach (byte b in buf) if (b != 0) n++;
+                solid += n;
+            }
+        }
+        long approxBytes = (long)nonUniform * VoxelVolume.ChunkVolume;
+        rows.Add(BenchRow.Info("Scene voxels (solid)", "", solid));
+        rows.Add(BenchRow.Info("Scene chunks non-empty", "", _chunks.Length,
+            $"of {last.SizeInChunks.X * last.SizeInChunks.Y * last.SizeInChunks.Z:N0} total"));
+        rows.Add(BenchRow.Info("Scene chunks non-uniform", "", nonUniform));
+        rows.Add(BenchRow.Info("Scene memory (approx)", "MiB", approxBytes / 1048576.0,
+            $"non-uniform chunks x 32 KiB; managed heap delta {managedDelta / 1048576.0:0.#} MiB"));
+    }
+
+    // ---------------------------------------------------------------- meshing
+
+    private static void Meshing(List<BenchRow> rows)
+    {
+        var vol = RequireVolume();
+        if (_chunks.Length == 0) throw new SkipException("scene has no non-empty chunks");
+
+        // All cores: warm up on a prefix, then time full passes.
+        int workers = Environment.ProcessorCount;
+        int reps = _quick ? 1 : 3;
+        if (!_quick) MeshPass(vol, _chunks.AsSpan(0, Math.Min(_chunks.Length, 128)).ToArray(), workers, out _, out _);
+
+        var rates = new List<double>();
+        long verts = 0, tris = 0;
+        for (int i = 0; i < reps; i++)
+        {
+            double secs = MeshPass(vol, _chunks, workers, out long v, out long t);
+            rates.Add(_chunks.Length / secs);
+            if (i == 0) { verts = v; tris = t; }
+        }
+        rows.Add(BenchRow.Measure("Mesh throughput, all cores", "chunks/s", Median(rates), Budgets.MeshChunksPerSecond, BudgetKind.Min,
+            $"{_chunks.Length:N0} chunks, {workers} workers, {reps} run(s), min {rates.Min():0} max {rates.Max():0}"));
+        rows.Add(BenchRow.Info("Mesh total vertices", "", verts, "whole scene, with collision"));
+        rows.Add(BenchRow.Info("Mesh total triangles", "", tris, "render triangles"));
+
+        // Single thread: GreedyMesher.Build per chunk on an even sample of the non-empty chunks.
+        int cap = _quick ? 300 : 1500;
+        int stride = Math.Max(1, _chunks.Length / cap);
+        var sample = new List<Int3>();
+        for (int i = 0; i < _chunks.Length; i += stride) sample.Add(_chunks[i]);
+
+        var md = new MeshData();
+        var size = new Int3(VoxelVolume.ChunkSize, VoxelVolume.ChunkSize, VoxelVolume.ChunkSize);
+        int warm = Math.Min(sample.Count, _quick ? 20 : 60);
+        for (int i = 0; i < warm; i++)
+            GreedyMesher.Build(vol, sample[i] * VoxelVolume.ChunkSize, size, _pal, BenchScene.VoxelSize, md, true);
+
+        int passes = _quick ? 1 : 3;
+        var per = new double[sample.Count * passes];
+        int k = 0;
+        for (int p = 0; p < passes; p++)
+        {
+            foreach (var c in sample)
+            {
+                long t0 = Stopwatch.GetTimestamp();
+                GreedyMesher.Build(vol, c * VoxelVolume.ChunkSize, size, _pal, BenchScene.VoxelSize, md, true);
+                per[k++] = Ms(Stopwatch.GetTimestamp() - t0);
+            }
+        }
+        Array.Sort(per);
+        string n2 = $"{sample.Count} chunks x {passes} pass(es)";
+        rows.Add(BenchRow.Info("Mesh single-thread median", "ms/chunk", Percentile(per, 0.5), n2));
+        rows.Add(BenchRow.Info("Mesh single-thread p95", "ms/chunk", Percentile(per, 0.95), n2));
+    }
+
+    /// <summary>Meshes every given chunk through a fresh <see cref="MeshScheduler"/> and returns the wall time in seconds.</summary>
+    private static double MeshPass(VoxelVolume vol, Int3[] chunks, int workers, out long vertices, out long triangles)
+    {
+        long verts = 0, tris = 0;
+        using var sched = new MeshScheduler(vol, _pal, BenchScene.VoxelSize, workers);
+        var guard = Stopwatch.StartNew();
+        var sw = Stopwatch.StartNew();
+        foreach (var c in chunks) sched.Request(c, 0);
+        int got = 0;
+        var spin = new SpinWait();
+        while (got < chunks.Length)
+        {
+            if (sched.TryTakeResult(out _, out var data))
+            {
+                got++;
+                verts += data.VertexCount;
+                tris += data.IndexCount / 3;
+                sched.Return(data);
+                spin.Reset();
+            }
+            else
+            {
+                WaitSpin(ref spin, guard, 300, "mesh pass");
+            }
+        }
+        sw.Stop();
+        vertices = verts;
+        triangles = tris;
+        return sw.Elapsed.TotalSeconds;
+    }
+
+    // ---------------------------------------------------------------- cache
+
+    private static void Cache(List<BenchRow> rows)
+    {
+        var vol = RequireVolume();
+        ulong hash = BenchScene.ContentHash();
+        int reps = _quick ? 1 : 3;
+        int expectedChunks = _chunks.Length;
+
+        // Memory stream.
+        var saveMem = new List<double>();
+        var loadMem = new List<double>();
+        var ms = new MemoryStream(64 * 1024 * 1024);
+        for (int i = -(_quick ? 0 : 1); i < reps; i++)
+        {
+            ms.SetLength(0);
+            var sw = Stopwatch.StartNew();
+            VolumeCache.Save(ms, vol, hash);
+            sw.Stop();
+            double s = sw.Elapsed.TotalSeconds;
+
+            ms.Position = 0;
+            sw.Restart();
+            var loaded = VolumeCache.Load(ms, hash);
+            sw.Stop();
+            double l = sw.Elapsed.TotalSeconds;
+            if (loaded == null) throw new InvalidOperationException("VolumeCache.Load returned null for a freshly saved stream");
+            if (i == 0 || (_quick && i == 0)) CheckLoaded(loaded, expectedChunks, "memory");
+            if (i >= 0) { saveMem.Add(s); loadMem.Add(l); }
+        }
+        long size = ms.Length;
+        rows.Add(BenchRow.Info("Cache save, memory", "s", Median(saveMem), $"{reps} run(s)"));
+        rows.Add(BenchRow.Measure("Cache load, memory", "s", Median(loadMem), Budgets.CacheLoadSeconds, BudgetKind.Max, $"{reps} run(s)"));
+
+        // Temp file.
+        string path = Path.Combine(Path.GetTempPath(), "voxelkit-bench-" + Environment.ProcessId + ".vcache");
+        try
+        {
+            var saveFile = new List<double>();
+            var loadFile = new List<double>();
+            for (int i = -(_quick ? 0 : 1); i < reps; i++)
+            {
+                var sw = Stopwatch.StartNew();
+                using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 16))
+                    VolumeCache.Save(fs, vol, hash);
+                sw.Stop();
+                double s = sw.Elapsed.TotalSeconds;
+
+                sw.Restart();
+                VoxelVolume? loaded;
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, FileOptions.SequentialScan))
+                    loaded = VolumeCache.Load(fs, hash);
+                sw.Stop();
+                double l = sw.Elapsed.TotalSeconds;
+                if (loaded == null) throw new InvalidOperationException("VolumeCache.Load returned null for a freshly saved file");
+                if (i <= 0) CheckLoaded(loaded, expectedChunks, "file");
+                if (i >= 0) { saveFile.Add(s); loadFile.Add(l); }
+            }
+            long fileSize = new FileInfo(path).Length;
+            rows.Add(BenchRow.Info("Cache save, file", "s", Median(saveFile), $"{reps} run(s)"));
+            rows.Add(BenchRow.Measure("Cache load, file", "s", Median(loadFile), Budgets.CacheLoadSeconds, BudgetKind.Max,
+                $"{reps} run(s), OS file cache is warm"));
+            rows.Add(BenchRow.Info("Cache file size", "MiB", fileSize / 1048576.0, $"memory stream {size / 1048576.0:0.##} MiB"));
+        }
+        finally
+        {
+            try { File.Delete(path); } catch (IOException) { }
+        }
+    }
+
+    private static void CheckLoaded(VoxelVolume loaded, int expectedChunks, string what)
+    {
+        int n = 0;
+        foreach (var _ in loaded.NonEmptyChunks()) n++;
+        if (n != expectedChunks)
+            throw new InvalidOperationException($"cache ({what}) round trip changed the non-empty chunk count: {expectedChunks} -> {n}");
+        if (loaded.DirtyCount != 0)
+            throw new InvalidOperationException($"cache ({what}) load returned a volume with {loaded.DirtyCount} dirty chunks, expected 0");
+    }
+
+    // ---------------------------------------------------------------- carve + remesh
+
+    private static void Carve(List<BenchRow> rows)
+    {
+        var vol = RequireVolume();
+        double budgetMs = Budgets.CarveVisibleFrames * 1000.0 / Budgets.TargetFps;
+        int warm = _quick ? 1 : 2;
+        int measured = _quick ? 3 : 8;
+        float radius = 1.0f / BenchScene.VoxelSize; // 1 m in voxels (12.5)
+
+        // Distinct surface points: carvable solid voxels with an empty neighbour, away from the boundary, above bedrock.
+        const byte power = BenchScene.CarvePower;
+        var rng = new Random(1234);
+        var points = new List<Vector3>();
+        int attempts = 0;
+        int minY = BenchScene.BedrockLayers + 4;
+        while (points.Count < warm + measured && attempts++ < 5000)
+        {
+            int x = rng.Next((int)(vol.Size.X * 0.2), (int)(vol.Size.X * 0.8));
+            int z = rng.Next((int)(vol.Size.Z * 0.2), (int)(vol.Size.Z * 0.8));
+            int y = -1;
+            for (int yy = vol.Size.Y - 2; yy > minY; yy--)
+            {
+                byte id = vol.Get(x, yy, z);
+                if (id == 0 || !_pal.CanCarve(id, power)) continue;
+                if (vol.Get(x + 1, yy, z) == 0 || vol.Get(x - 1, yy, z) == 0 || vol.Get(x, yy + 1, z) == 0 ||
+                    vol.Get(x, yy - 1, z) == 0 || vol.Get(x, yy, z + 1) == 0 || vol.Get(x, yy, z - 1) == 0)
+                { y = yy; break; }
+            }
+            if (y < 0) continue;
+            // Keep clear of other points so every carve removes fresh voxels.
+            var p = new Vector3(x + 0.5f, y + 0.5f, z + 0.5f);
+            bool near = false;
+            foreach (var q in points) if (Vector3.Distance(p, q) < radius * 3) { near = true; break; }
+            if (!near) points.Add(p);
+        }
+        if (points.Count < warm + 1) throw new InvalidOperationException("could not find surface points in the scene");
+
+        vol.ClearDirty();
+        using var sched = new MeshScheduler(vol, _pal, BenchScene.VoxelSize, Environment.ProcessorCount);
+        var times = new List<double>();
+        long remeshed = 0;
+        int sampled = 0, useless = 0;
+        for (int i = 0; i < points.Count; i++)
+        {
+            var guard = Stopwatch.StartNew();
+            long t0 = Stopwatch.GetTimestamp();
+            var res = vol.CarveAndRequest(sched, _pal, points[i], radius, out int requested, guard);
+            long t1 = Stopwatch.GetTimestamp();
+            if (i < warm) continue;
+            sampled++;
+            if (!res) { useless++; continue; }
+            times.Add(Ms(t1 - t0));
+            remeshed += requested;
+        }
+        int usable = sampled - useless;
+        string usableNote = $"{usable} of {sampled} sampled points usable ({useless} removed nothing)";
+        if (times.Count == 0 || usable * 2 < sampled)
+            throw new InvalidOperationException("fewer than half of the sampled carve points removed voxels: " + usableNote);
+
+        double med = Median(times);
+        rows.Add(BenchRow.Measure("Carve 1 m + remesh, median", "ms", med, budgetMs, BudgetKind.Max,
+            $"{usableNote}; r=12.5 voxels, power 254; budget = {Budgets.CarveVisibleFrames} frames at {Budgets.TargetFps} fps"));
+        rows.Add(BenchRow.Info("Carve 1 m + remesh, max", "ms", times.Max(), "time from carve call until every remesh result is back"));
+        rows.Add(BenchRow.Info("Carve chunks remeshed (mean)", "", (double)remeshed / times.Count));
+    }
+
+    /// <summary>Carves a sphere, queues every dirty chunk and waits until all results are back. Returns false when nothing was removed.</summary>
+    private static bool CarveAndRequest(this VoxelVolume vol, MeshScheduler sched, VoxelPalette pal, Vector3 center, float radius, out int requested, Stopwatch guard)
+    {
+        var edit = VoxelEdit.CarveSphere(vol, pal, center, radius, 254);
+        requested = 0;
+        while (vol.TryDequeueDirty(out var c))
+        {
+            sched.Request(c, 0);
+            requested++;
+        }
+        var spin = new SpinWait();
+        while (sched.Pending > 0)
+        {
+            if (sched.TryTakeResult(out _, out var data))
+            {
+                sched.Return(data);
+                spin.Reset();
+            }
+            else
+            {
+                WaitSpin(ref spin, guard, 60, "remesh after carve");
+            }
+        }
+        return edit.Any;
+    }
+
+    // ---------------------------------------------------------------- island detach
+
+    private static void IslandDetach(List<BenchRow> rows)
+    {
+        // Self-contained scene (independent of the bench scene): 3x3x3 chunks, a 4-voxel floor and a 12 x 40 x 12
+        // voxel pillar (about 1 m x 3.2 m). A capsule cuts the pillar at its base; the part above floats.
+        double budgetMs = Budgets.CarveVisibleFrames * 1000.0 / Budgets.TargetFps;
+        int reps = _quick ? 3 : 11;
+        var detach = new List<double>();
+        var cut = new List<double>();
+        int islandCount = 0;
+        long islandVoxels = 0;
+        for (int i = -1; i < reps; i++)
+        {
+            var v = new VoxelVolume(new Int3(3, 3, 3));
+            v.FillBox(new Int3(0, 0, 0), new Int3(96, 4, 96), BenchScene.ConcreteA);
+            v.FillBox(new Int3(42, 4, 42), new Int3(54, 44, 54), BenchScene.ConcreteB);
+            v.ClearDirty();
+
+            long t0 = Stopwatch.GetTimestamp();
+            var edit = VoxelEdit.CarveCapsule(v, _pal, new Vector3(42, 6, 48), new Vector3(54, 6, 48), 8f, 254);
+            long t1 = Stopwatch.GetTimestamp();
+            if (!edit.Any) throw new InvalidOperationException("pillar cut removed no voxels");
+            var islands = Islands.DetachFloating(v, _pal, edit.Min, edit.Max, Budgets.IslandMaxVoxels);
+            long t2 = Stopwatch.GetTimestamp();
+
+            if (islands.Count == 0) throw new InvalidOperationException("no island detached after cutting the pillar at its base");
+            if (i < 0) continue; // warm-up
+            detach.Add(Ms(t2 - t1));
+            cut.Add(Ms(t1 - t0));
+            islandCount = islands.Count;
+            islandVoxels = 0;
+            foreach (var isl in islands)
+            {
+                var g = isl.Grid.Size;
+                islandVoxels += g.Volume;
+            }
+        }
+
+        rows.Add(BenchRow.Measure("Island detach after pillar cut", "ms", Median(detach), budgetMs, BudgetKind.Max,
+            $"{reps} run(s); carve itself {Median(cut):0.###} ms; budget = {Budgets.CarveVisibleFrames} frames at {Budgets.TargetFps} fps"));
+        rows.Add(BenchRow.Info("Island count", "", islandCount, $"grid volume of detached part {islandVoxels:N0} voxels"));
+    }
+}

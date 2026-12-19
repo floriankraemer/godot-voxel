@@ -1,0 +1,240 @@
+# Rendering
+
+This page covers how voxels become triangles and pixels: greedy meshing, ambient occlusion (baked and in the shader),
+render regions, the shared material and its uniforms, standalone meshes for models, and the layout of `MeshData`.
+
+For the world node's rendering settings (`ShaderAo`, `RenderRegionShift`), see [voxel-world.md](voxel-world.md#properties).
+
+## Greedy meshing
+
+`GreedyMesher` (namespace `VoxelKit`) turns a box of voxels into quads. It works in the core and needs no Godot. The
+mesh is:
+
+- **Faces only where solid meets empty.** Internal faces are never emitted.
+- **Merged.** Adjacent faces that have the same material and the same ambient occlusion (AO) become one quad. This
+  greatly reduces the triangle count compared with one quad per voxel face.
+- **Per tile.** The box is cut into tiles of at most 32 voxels per edge. Quads do not merge across tile boundaries.
+  For a world chunk the tile is the chunk itself.
+- **Read with a one-voxel border.** The mesher reads one voxel outside the box, for face culling and AO. Voxels outside
+  the source count as empty, so the outer shell of a grid is always meshed.
+- **Triangles wound clockwise from outside** (Godot's front face).
+
+Quad diagonals are flipped by AO, which avoids an anisotropy artefact.
+
+The collision mesh is a second merge. It ignores material and AO, so it is smaller. It is built only when asked
+(`withCollision: true`). Worlds always ask for it. Standalone meshes do not.
+
+## Ambient occlusion
+
+Ambient occlusion darkens creases and corners. VoxelKit has two ways to do it. You choose one per world with
+`VoxelWorld.ShaderAo`. Bodies, debris and models always use the baked method.
+
+### Baked AO
+
+Each face corner gets a level 0 to 3. The level comes from three voxels that touch the corner in the layer in front of
+the face: two sides and the diagonal.
+
+- If both sides are solid, the level is 0 (darkest).
+- Otherwise the level is `3 - (side1 + side2 + corner)`.
+
+The level is stored in the alpha byte of the per-vertex colour, as 102, 153, 204 or 255 (`GreedyMesher.AoLevelToByte`).
+The alpha divided by 255 is the factor. The shader mixes it into the albedo with `ao_albedo` and into Godot's AO channel.
+
+Trade-off: quads merge only where their AO matches. A flat wall with many corners gets many more quads than with shader
+AO. Baked AO is the mode for models and bodies, where the render cost does not matter.
+
+### Shader AO
+
+In shader AO mode, the mesher does not bake AO. Every vertex gets AO 255 (open), so faces merge by material alone. The
+mesh therefore has fewer quads. The shader computes the same corner rule per fragment:
+
+- Each render region has a small R8 texture with the solidity of every voxel of its chunks, with a one-voxel border
+  (`MeshData.Occupancy`).
+- The fragment shader reads the solidity of the voxels around the face, applies the same rule, and interpolates bilinearly
+  across the face.
+- Each region has its own material with the `voxel_shader_ao` shader.
+
+The source comment in `VoxelWorld.ShaderAo` reports 15 to 45 percent fewer quads on typical built scenes. That figure
+was not re-measured for this documentation. Use the benchmark or your own scene to check it.
+
+Costs:
+
+- About 46 KB of video memory per region of 2 x 2 x 2 chunks (source comment in `ChunkRenderer`).
+- The CPU keeps 5 780 bytes of occupancy per chunk (34 x 34 x 5 bytes).
+- A region's texture is rewritten whenever the region is rebuilt.
+
+### Choosing a mode
+
+| Question | Baked AO (`ShaderAo = false`) | Shader AO (`ShaderAo = true`, the default) |
+| --- | --- | --- |
+| Quads | More, where corners differ. | Fewer. Faces merge by material. |
+| Per-fragment cost | Low. | Higher: a few texture reads per fragment. |
+| Memory | Lower. | About 46 KB of video memory per region, plus CPU occupancy. |
+| Interpolation | Per corner, across the quad. | Bilinear across each face, from voxel solidity. |
+| Which objects | World, bodies, debris, models. | World only. |
+
+Set the mode before `Load`. It is read when a pass starts.
+
+## Render regions
+
+A world is not drawn chunk by chunk. Chunks are grouped into **regions** of `2^RenderRegionShift` chunks per edge.
+
+- Default `RenderRegionShift = 1`: regions of 2 x 2 x 2 chunks.
+- `0`: every chunk is its own region. More draw calls, smallest re-uploads.
+- `3`: regions of up to 8 x 8 x 8 chunks. Fewer draw calls, larger re-uploads after an edit.
+
+Each non-empty region has one server mesh and one server instance, created with `RenderingServer`. No scene nodes are
+created.
+
+How updates work:
+
+1. A finished mesh from the scheduler is copied into a compact CPU copy of its chunk (about 11 bytes per vertex).
+2. The region is marked dirty. Dirty regions are queued.
+3. Just before the frame is drawn (`RenderingServer.FramePreDraw`), dirty regions are rebuilt. The budget is shared with
+   mesh application. At least one region is rebuilt per frame.
+4. The rebuild writes the server's surface format directly. If the format check fails, it falls back to the normal array
+   path. This is internal and needs no setting.
+
+A chunk applied in a frame is visible in that same frame.
+
+Vertex positions are relative to the region's origin. They stay on the voxel grid because region offsets are whole chunks.
+
+## The shared material and its uniforms
+
+Every voxel mesh uses one material, `Conversions.SharedMaterial`:
+
+- A `ShaderMaterial` with `res://addons/voxelkit/shaders/voxel.gdshader`.
+- Created on first use and shared. Its `ResourceName` is `VoxelKitShared`.
+- Used by standalone meshes, bodies and debris, and by world chunks in baked AO mode.
+
+Do not replace it. You may set its shader parameters:
+
+```csharp
+Conversions.SharedMaterial.SetShaderParameter("variation", 0.10f);
+Conversions.SharedMaterial.SetShaderParameter("ao_albedo", 0.35f);
+```
+
+### Uniforms
+
+| Uniform | Type | Default | Range | Meaning |
+| --- | --- | --- | --- | --- |
+| `variation` | `float` | `0.06` | 0 to 0.3 | Strength of the per-voxel brightness variation. 0.05 is plus or minus 2.5 percent. |
+| `ao_albedo` | `float` | `0.25` | 0 to 1 | How much of the AO also darkens the albedo. The rest goes through the AO channel, which only affects ambient light. |
+| `ao_occupancy` | `sampler2D` | (set per region) | — | Shader-AO mode only. Set by the renderer on each region's own material. |
+
+In shader-AO mode each render region of the world gets its **own** material (it needs its own `ao_occupancy`
+texture). When the renderer creates such a material, it copies `variation` and `ao_albedo` from `SharedMaterial`. Set
+these uniforms before the world loads. A change made later reaches only regions created after it.
+
+### Vertex streams
+
+The shader reads these vertex attributes (from `Conversions.MakeSurfaceArrays`):
+
+| Attribute | Content |
+| --- | --- |
+| `COLOR.rgb` | Albedo, sRGB, 0 to 1. The shader converts it to linear space. |
+| `COLOR.a` | Baked AO. 1 is open. Ignored in shader-AO mode. |
+| `UV.x` | Emission strength. |
+| `UV.y` | Roughness. Clamped to at least 0.04. |
+| `UV2.x` | Metallic. Clamped to 0 to 1. |
+| `UV2.y` | Voxel edge in metres. Sets the size of the per-voxel brightness cell. |
+
+### Fragment behaviour
+
+Per fragment, the shader:
+
+- Finds the voxel the fragment belongs to (half a voxel inside the face) and derives a hash from it. The hash varies the
+  brightness by `variation`, and tints it slightly, so neighbouring voxels differ a little.
+- Mixes the baked or shader AO into the albedo by `ao_albedo`, and sets `AO` (with `AO_LIGHT_AFFECT` 0.4).
+- Sets `ROUGHNESS` from `UV.y` (clamped), `METALLIC` from `UV2.x`, `SPECULAR` 0.5.
+- Sets `EMISSION` to the albedo times the emission strength.
+
+## Standalone meshes
+
+`Conversions` (namespace `VoxelKit.Engine`) builds Godot meshes from voxels. Use it for models, held items, props and
+anything you show without a `VoxelWorld`. It runs on the main thread. A part of a few thousand voxels takes about a
+millisecond (source comment).
+
+| Method | Signature | Use |
+| --- | --- | --- |
+| `BuildMesh` | `ArrayMesh BuildMesh(VoxelGrid grid, VoxelPalette palette, float voxelSize, Vector3 originVoxels = default)` | A new mesh of a grid, with the shared material. |
+| `RebuildMesh` | `void RebuildMesh(ArrayMesh mesh, VoxelGrid grid, VoxelPalette palette, float voxelSize, Vector3 originVoxels = default)` | Replaces the contents of an existing mesh. Nodes that show it update. Use it after a carve. |
+| `FillMesh` | `void FillMesh(ArrayMesh mesh, MeshData data, Vector3 offsetMeters = default)` | Fills a mesh from a `MeshData`. Uses the world voxel size for the shader. |
+| `FillMesh` | `void FillMesh(ArrayMesh mesh, MeshData data, Vector3 offsetMeters, float voxelSize)` | As above, with the voxel edge the shader should use. |
+| `SharedMaterial` | `ShaderMaterial SharedMaterial { get; }` | The shared material. |
+
+`originVoxels` is a point in voxels, and may be fractional. That grid point ends up at the mesh origin. Pass a model
+part's joint as the origin so the part rotates about the joint. Without it, the grid's low corner is the origin.
+
+```csharp
+using Godot;
+using VoxelKit;
+using VoxelKit.Engine;
+
+// A held item, 0.04 m voxels, pivoting about its handle at voxel (2, 0, 2).
+var mesh = Conversions.BuildMesh(grid, palette, VoxelKit.Constants.CharacterVoxelSize, new Vector3(2f, 0f, 2f));
+var instance = new MeshInstance3D { Mesh = mesh };
+AddChild(instance);
+
+// After a carve on the grid, refresh the same mesh:
+Conversions.RebuildMesh(mesh, grid, palette, VoxelKit.Constants.CharacterVoxelSize, new Vector3(2f, 0f, 2f));
+```
+
+Notes:
+
+- `BuildMesh` and `RebuildMesh` mesh the whole grid with baked AO and without collision.
+- An empty grid gives a mesh with no surfaces. `FillMesh` clears the mesh and adds nothing.
+- `FillMesh` does not keep a reference to the `MeshData`.
+- `Conversions.ToColor(uint rgba)` converts a palette colour to a Godot `Color`. `ColorOf(palette, id)` gives the
+  albedo of a material, for particles and UI.
+- `Conversions.ToGodot` and `ToNumerics` convert between `System.Numerics` and Godot vectors and quaternions.
+  `ToGodot(Int3)` and `ToGodotI(Int3)` convert integer coordinates. `ToInt3(Vector3I)` converts back.
+
+### Which voxel size to pass
+
+`FillMesh` without a size assumes the world voxel size, 0.08 m. For character parts pass 0.04 m (the
+`CharacterVoxelSize` constant), so that the per-voxel brightness cell matches the voxels. `BuildMesh` and `RebuildMesh`
+always take the size you give them.
+
+## The `MeshData` layout
+
+`MeshData` (namespace `VoxelKit`) is what the mesher produces. The data is in arrays of which only the counts are valid.
+Always use `VertexCount`, `IndexCount` and `CollisionVertexCount`, never `Length`.
+
+| Field | Type | Content |
+| --- | --- | --- |
+| `Positions` | `System.Numerics.Vector3[]` | Vertex positions in metres, relative to the low corner of the meshed box. Voxel `v` has its low corner at `v * voxelSize`. |
+| `Normals` | `Vector3[]` | Unit face normals, one per vertex. |
+| `Colors` | `uint[]` | Per vertex, bytes in memory R, G, B, AO. The value is `R \| G << 8 \| B << 16 \| AO << 24`. AO 255 is open. This is **not** the palette's `0xRRGGBBAA` order. |
+| `Params` | `Vector2[]` | Per vertex: `X` = emission strength, `Y` = roughness. |
+| `Metallic` | `float[]` | Per vertex metallic, 0 to 1. |
+| `Indices` | `int[]` | Triangle list into the vertex arrays. Clockwise from outside. |
+| `CollisionTris` | `Vector3[]` | Collision triangles, three vertices each, merged without regard to material. Filled only when collision was requested. |
+| `Occupancy` | `byte[]?` | Shader-AO mode only. Padded solidity, 34 x 34 rows of 5 bytes. Bit `(px & 7)` of byte `(pz * 34 + py) * 5 + (px >> 3)`, with padded coordinates `p = local + 1`. |
+| `HasOccupancy` | `bool` | True when `Occupancy` belongs to this result. |
+| `VertexCount`, `IndexCount`, `CollisionVertexCount` | `int` | Valid entries. `IndexCount` is a multiple of 3. |
+| `IsEmpty` | `bool` | True when `IndexCount` is 0. |
+
+Methods: `Clear()` (counts to zero, arrays kept), `EnsureVertexCapacity(int)`, `EnsureIndexCapacity(int)`,
+`EnsureCollisionCapacity(int)`.
+
+Constants: `OccupancyPad` = 34, `OccupancyRowBytes` = 5, `OccupancyBytes` = 34 x 34 x 5 = 5 780.
+
+The Godot surface layout that `Conversions` builds from it: `Vertex` from `Positions`, `Normal`, `Color` (RGB albedo,
+alpha = AO), `TexUV` (emission, roughness), `TexUV2` (metallic, voxel edge), and `Index`.
+
+Ownership: an instance taken from `MeshScheduler.TryTakeResult` belongs to the caller until it is given back with
+`MeshScheduler.Return`. A `MeshData` you create yourself is yours.
+
+## Notes
+
+- Shader-AO region materials copy `SharedMaterial`'s uniforms once, when they are created (see above). Set the
+  uniforms before calling `Load`.
+- Crumbs from debris are drawn with a Godot `StandardMaterial3D`, not the voxel shader. See
+  [destruction-and-debris.md](destruction-and-debris.md#crumb-behaviour).
+- The region format check and its fallback are internal. They need no setting. `RegionSurface` is an internal class.
+
+## Next steps
+
+- [performance.md](performance.md): what these costs add up to, and the knobs.
+- [meshing-core.md](meshing-core.md): using the mesher directly, without Godot.
