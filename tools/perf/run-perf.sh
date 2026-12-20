@@ -4,6 +4,7 @@
 # OPT=1 builds the demo assembly optimized (what an exported game runs; `dotnet build --no-incremental -p:Optimize=true`,
 # because MSBuild does not rebuild an up-to-date project when only a property changed) and rebuilds the Debug assembly
 # afterwards, so the editor and the other gates see Debug again. Report both builds from now on.
+# BUILD_ARGS="-p:VoxelKitCoreAssembly=true" builds the Debug demo with Core as its own (optimised) assembly, as a game can (docs/performance.md); rebuild without it afterwards.
 # NOBUILD=1 skips the build (build optimized once with `dotnet build VoxelKitDemo.csproj --no-incremental -p:Optimize=true`, run, rebuild Debug).
 # The run fails (exit 2) when the direct region encoding fell back to the array path ("array path N" with N > 0 or a
 # "using the array path" warning), because that silently costs 30 % of the node time.
@@ -17,7 +18,7 @@ elif [ "${OPT:-0}" = 1 ]; then
   dotnet build VoxelKitDemo.csproj --no-incremental -p:Optimize=true -v q --nologo || exit 1
   echo "PERF | build: optimized (Optimize=true)"
 else
-  dotnet build VoxelKitDemo.csproj -v q --nologo || exit 1
+  dotnet build VoxelKitDemo.csproj -v q --nologo ${BUILD_ARGS:-} || exit 1
 fi
 OUT="$(mktemp)"
 rc=0

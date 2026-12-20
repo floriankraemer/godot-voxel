@@ -44,6 +44,9 @@ default.
 
 - Chunk copies and collider face buffers rent their arrays from a size-class pool (main-thread allocation of a 30 s streaming flight 140 to 63 MB, no collections after warm-up).
 
+- Documented ways to run the add-on optimized from the editor (docs/performance.md "Running from the editor"): `Optimize` in the Debug configuration, or `src/VoxelKit.Core` referenced as its own assembly
+  (the demo: `-p:VoxelKitCoreAssembly=true`; streaming node time in a Debug build 5.4 to 3.9 ms). `tools/perf/run-perf.sh`: `OPT=1`, `NOBUILD=1`, `BUILD_ARGS`.
+
 ### New, opt-in (off by default)
 - `ResidencyManager.DisplayBudget` / `VoxelTerrain.FrameBudgetMs` (default off): releases swaps, new chunks and replacement meshes in units under a vertex budget per update. Measured as not worth it
   (docs/streaming.md).

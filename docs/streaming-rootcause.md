@@ -433,7 +433,7 @@ In this order; each step is measured with the stream harness in both builds, and
 4. **Swap units and one frame budget** (cause 4) **DONE except as a default**: incremental layout diff and deferred evictions are in and on (-23 % / -49 % residency update avg / p99 in Debug); the swap-unit budget exists (`DisplayBudget`, `FrameBudgetMs`) but did not pay (docs/streaming.md "Incremental layout diff, deferred evictions, frame budget"), so it is off, with deferred evictions and an incremental layout diff (cause 5). This
    is what bounds p99 and max.
 5. **Array pooling by size class** (cause 7) **DONE** (`SizeClassPool<T>`: allocation per flight 180 to 102 MB, 0 collections after warm-up), to remove the collections that set every max frame.
-6. **Optimized add-on code for editor runs** (cause 2 b), if games are expected to hit the targets when run from the
+6. **Optimized add-on code for editor runs** (cause 2 b) **DONE** (Core as its own optimized assembly: Debug node 5.4 to 3.9 ms; `Optimize` in the game's Debug config; more `AggressiveOptimization` measured no gain; docs/performance.md "Running from the editor"), if games are expected to hit the targets when run from the
    editor.
 7. **Worker-side final encoding and partial occupancy fill** (cause 6), only if rebuilds still matter after 2 to 4.
 8. Delete the `Exp*` switches used here as their fixes land.

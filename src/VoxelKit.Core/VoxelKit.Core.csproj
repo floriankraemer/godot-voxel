@@ -15,6 +15,7 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="VoxelKit.Core.Tests" />
+    <InternalsVisibleTo Include="VoxelKitDemo" />
   </ItemGroup>
   <!-- The core carries the hot paths (meshing, edits): compile it optimised in Debug as well. Symbols stay on. -->
   <PropertyGroup Condition="'$(Configuration)' == 'Debug'">
