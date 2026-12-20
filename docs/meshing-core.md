@@ -18,6 +18,10 @@ Two ways:
 
 The core needs `AllowUnsafeBlocks` because `GreedyMesher` uses pointers internally.
 
+The core is engine-independent by rule: no file under `addons/voxelkit/Core/` may use Godot types. It uses
+`System.Numerics` and plain arrays, so it also runs in plain .NET and could back an adapter for another .NET engine.
+`tests/VoxelKit.Core.Tests/ArchitectureTests.cs` enforces this; engine glue belongs in `addons/voxelkit/*.cs`.
+
 ```xml
 <PropertyGroup>
   <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
