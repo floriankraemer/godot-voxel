@@ -7,6 +7,10 @@ Performance work, phase 1. See [docs/research.md](docs/research.md) for the back
 change below is either internal (same meshes, same pixels, same collision) or behind a new setting that is off by
 default.
 
+### Fixed
+- `VoxelWorld` now honours `Visible` (its own or a parent's): hiding the node hides the world's chunks. Before, they stayed
+  drawn because they are RenderingServer instances, not child nodes. New `VoxelWorld.Layers` sets their render layers.
+
 ### Faster, same output
 - Render meshes are packed on the mesh worker threads instead of the main thread (chunk copy about 0.26 to 0.02 ms per
   1 m carve).
