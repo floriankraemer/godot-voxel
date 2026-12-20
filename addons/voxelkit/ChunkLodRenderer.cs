@@ -65,11 +65,46 @@ internal sealed class ChunkLodRenderer : IDisposable
         if (!_visible) r.SetVisible(false);
         if (_layerMask != 1) r.SetLayerMask(_layerMask);
         if (!_castShadows[lod]) r.SetCastShadows(false);
+        if (lod == 0) { r.HotChunks = _hotChunks; r.CullTest = _cullTest; }
+        r.PlayBudgetMs = _playBudgetMs;
         for (int i = 0; i < _batch; i++) r.BeginBatch();
         return _levels[lod] = r;
     }
 
     private int _batch;
+    private bool _hotChunks = true;
+    private double _playBudgetMs = 4.0;
+    private Func<Int3, bool>? _cullTest;
+
+    /// <summary>Hot chunks on level 0 (see <see cref="VoxelWorld.HotChunks"/>); coarse levels never use them. Default true.</summary>
+    public bool HotChunks
+    {
+        get => _hotChunks;
+        set { _hotChunks = value; if (_levels[0] != null) _levels[0]!.HotChunks = value; }
+    }
+
+    /// <summary>Main-thread milliseconds per frame for non-atomic region uploads (<see cref="ChunkRenderer.PlayBudgetMs"/>) on every level. Default 4.</summary>
+    public double PlayBudgetMs
+    {
+        get => _playBudgetMs;
+        set { _playBudgetMs = value; foreach (var l in _levels) if (l != null) l.PlayBudgetMs = value; }
+    }
+
+    /// <summary>Cave culling of level 0: visibility by absolute chunk coordinate (null = off). Call <see cref="ApplyCulling"/> after the test's answers change.</summary>
+    public void SetCullTest(Func<Int3, bool>? test)
+    {
+        _cullTest = test;
+        if (_levels[0] != null) _levels[0]!.CullTest = test;
+    }
+
+    /// <summary>Applies the level-0 culling test to every level-0 instance.</summary>
+    public void ApplyCulling() => _levels[0]?.ApplyCulling();
+
+    /// <summary>Level-0 instances drawn / alive after culling.</summary>
+    public (int Drawn, int Total) CullCounts() => _levels[0]?.CullCounts() ?? (0, 0);
+
+    /// <summary>True when no level has anything left to upload.</summary>
+    public bool IsIdle { get { foreach (var l in _levels) if (l != null && !l.IsIdle) return false; return true; } }
 
     /// <summary>Shows (or replaces) a chunk of level <paramref name="lod"/>. An empty mesh hides it. The mesh is copied; it
     /// may be reused by the caller afterwards.</summary>

@@ -133,6 +133,26 @@ public class SparseVolumeTests
     }
 
     [Fact]
+    public void ResidentBounds_FollowsInstallsAndEvictions_LikeAFullScan()
+    {
+        var sv = new SparseVolume();
+        var rng = new Random(5);
+        var live = new HashSet<Int3>();
+        for (int i = 0; i < 4000; i++)
+        {
+            var c = new Int3(rng.Next(-6, 7), rng.Next(-3, 4), rng.Next(-6, 7));
+            if (live.Contains(c) && rng.Next(3) != 0) { sv.EvictChunk(c); live.Remove(c); }
+            else if (!live.Contains(c)) { sv.InstallUniform(c, 1); live.Add(c); }
+            if (i % 7 != 0) continue;
+            bool any = sv.ResidentBounds(out var mn, out var mx);
+            Assert.Equal(live.Count > 0, any);
+            if (!any) continue;
+            Assert.Equal(new Int3(live.Min(v => v.X), live.Min(v => v.Y), live.Min(v => v.Z)), mn);
+            Assert.Equal(new Int3(live.Max(v => v.X), live.Max(v => v.Y), live.Max(v => v.Z)), mx);
+        }
+    }
+
+    [Fact]
     public void EvictReinstall_VersionsStayMonotonic_EvenWhenSideTableOverflows()
     {
         var sv = new SparseVolume { MaxEvictedVersions = 3 };

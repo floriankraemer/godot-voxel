@@ -157,6 +157,12 @@ public sealed class ResidencyOptions
     /// <summary>Compute each LOD-0 chunk's face connectivity while meshing (see <see cref="ResidencyManager.Connectivity"/>, for
     /// <see cref="CaveCullerWindow"/>). Costs one flood fill per mesh. Default false.</summary>
     public bool Connectivity { get; init; }
+    /// <summary>Mesh without baked AO and attach the occupancy data the shader-AO render path needs (see <see cref="MeshScheduler"/>). Default false: baked AO, as before.</summary>
+    public bool ShaderAo { get; init; }
+    /// <summary>Also build the packed render form on the mesh workers (<see cref="MeshScheduler.PackRender"/>) so the renderer's chunk copy is cheap. Default false.</summary>
+    public bool PackRender { get; init; }
+    /// <summary>Collision sub-cells per chunk edge, 1 (default), 2 or 4 (<see cref="MeshScheduler.CollisionSplit"/>). The mesher builds collision triangles for every level; only a game that uses them (level 0) reads them.</summary>
+    public int CollisionSplit { get; init; } = 1;
 
     /// <summary>Test hook: return false to hold a finished mesh back (it is offered again next Update).</summary>
     internal Func<int, Int3, bool>? AcceptMeshHook { get; init; }
@@ -443,7 +449,7 @@ public sealed class ResidencyManager : IDisposable
             _recs[n] = new Dictionary<Int3, Rec>(footprint * 2);
         }
         _src = new LodChunkSource(_vols, _pool);
-        _sched = new MeshScheduler(_src, palette, _o.VoxelSize, _o.MeshWorkers);
+        _sched = new MeshScheduler(_src, palette, _o.VoxelSize, _o.MeshWorkers, _o.ShaderAo) { PackRender = _o.PackRender, CollisionSplit = _o.CollisionSplit };
         _exec = _o.Executor ?? new GenerationWorkers(_o.GenerationWorkers);
         _ownsExec = _o.Executor == null;
         _pal = palette;

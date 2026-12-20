@@ -41,6 +41,13 @@ public partial class DebrisSystem : Node3D
     /// crumbs fall through. Set by whoever creates both nodes.</summary>
     public VoxelWorld? World { get; set; }
 
+    /// <summary>The streaming terrain crumbs collide with, instead of <see cref="World"/> (through <see cref="VoxelTerrain.IsSolidAt(Vector3)"/>:
+    /// resident level-0 chunks only). Ignored when <see cref="World"/> is set.</summary>
+    public VoxelTerrain? Terrain { get; set; }
+
+    private static bool SolidAt(VoxelWorld? w, VoxelTerrain? t, Vector3 p, in Transform3D inv) =>
+        w != null ? w.IsSolidAt(p, inv) : t!.IsSolidAt(p, inv);
+
     // ---- tuning (private) ----
     private const float Gravity = 9.8f;
     private const float Bounce = 0.35f;
@@ -385,8 +392,9 @@ public partial class DebrisSystem : Node3D
     private void UpdateCrumbs(float dt)
     {
         VoxelWorld? world = World;
+        VoxelTerrain? terrain = world == null ? Terrain : null;
         // One engine transform lookup per frame instead of one per probe; the node cannot move mid-loop.
-        Transform3D inv = world != null ? world.WorldToGridTransform() : Transform3D.Identity;
+        Transform3D inv = world != null ? world.WorldToGridTransform() : terrain != null ? terrain.WorldToGridTransform() : Transform3D.Identity;
         float rest = CrumbRestSeconds;
         for (int i = 0; i < _high; i++)
         {
@@ -420,17 +428,17 @@ public partial class DebrisSystem : Node3D
             Vector3 v = c.Vel;
             for (int s = 0; s < steps; s++)
             {
-                if (world == null)
+                if (world == null && terrain == null)
                 {
                     p += v * h;
                     continue;
                 }
                 float nx = p.X + v.X * h;
-                if (world.IsSolidAt(new Vector3(nx, p.Y, p.Z), inv)) v.X *= -Bounce; else p.X = nx;
+                if (SolidAt(world, terrain, new Vector3(nx, p.Y, p.Z), inv)) v.X *= -Bounce; else p.X = nx;
 
                 float ny = p.Y + v.Y * h;
                 float probeY = ny + (v.Y < 0f ? -half : half);
-                if (world.IsSolidAt(new Vector3(p.X, probeY, p.Z), inv))
+                if (SolidAt(world, terrain, new Vector3(p.X, probeY, p.Z), inv))
                 {
                     if (v.Y < 0f) floor = true;
                     v.Y *= -Bounce;
@@ -440,7 +448,7 @@ public partial class DebrisSystem : Node3D
                 else p.Y = ny;
 
                 float nz = p.Z + v.Z * h;
-                if (world.IsSolidAt(new Vector3(p.X, p.Y, nz), inv)) v.Z *= -Bounce; else p.Z = nz;
+                if (SolidAt(world, terrain, new Vector3(p.X, p.Y, nz), inv)) v.Z *= -Bounce; else p.Z = nz;
             }
             c.Pos = p;
             c.Vel = v;

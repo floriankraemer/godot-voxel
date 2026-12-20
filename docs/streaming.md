@@ -283,7 +283,7 @@ Resident chunks at 300 m/s stay about 19 000. A stationary `Update` is about 1 u
 
 Everything `VoxelWorld` does near the camera works on the streamed LOD-0 store. All of it is main thread, additive, and off unless used.
 
-**Unbounded edits.** `IVoxelBounds { Int3 Min; Int3 MaxExclusive }` (optional, next to `IVoxelAccess`) tells `VoxelEdit` and `Stamps` which box to clip to. `VoxelVolume` reports `0 .. Size`, so its results are byte-identical to before (tested with random shapes against the old path). `SparseVolume` reports the box of its resident chunks (one pass over the chunk table per call), so edits work at negative and far coordinates and a write into a chunk that is not resident is a no-op (nothing is removed there, the result's box covers only what changed). A target without the interface is clipped to `0 .. Size` as before.
+**Unbounded edits.** `IVoxelBounds { Int3 Min; Int3 MaxExclusive }` (optional, next to `IVoxelAccess`) tells `VoxelEdit` and `Stamps` which box to clip to. `VoxelVolume` reports `0 .. Size`, so its results are byte-identical to before (tested with random shapes against the old path). `SparseVolume` reports the box of its resident chunks (cached: installs grow it, and a pass over the chunk table runs only on the first query after an eviction took a chunk off a face of the box, so repeated edit calls cost O(1)), so edits work at negative and far coordinates and a write into a chunk that is not resident is a no-op (nothing is removed there, the result's box covers only what changed). A target without the interface is clipped to `0 .. Size` as before.
 
 **Through the manager.** `res.CarveSphere(centerVoxels, radius, power)`, `res.CarveCapsule(a, b, radius, power)` and `res.ApplyEdit(v => ...)` (any `VoxelEdit`/`Stamps` call) run on `Volume(0)` and mark the chunks of the changed box edited. After writing through `Volume(0)` yourself call `res.MarkEdited(minVoxel, maxVoxelInclusive)` (or the older `NotifyEdited(chunk)`, which now marks the chunk too). Marked chunks are remeshed through the normal budgeted dirty path, and their LOD ancestors are re-derived (`LodDownsample`) on a worker.
 
@@ -298,3 +298,55 @@ Everything `VoxelWorld` does near the camera works on the streamed LOD-0 store. 
 - *Failure.* A failed save (disk full) is reported once on stderr and the edit stays only in memory; a corrupt record loads as missing. `res.PendingIo` counts jobs in flight and `Settled` includes them.
 
 **Cave culling window.** `CaveCullerWindow(sizeInChunks, connectivity)` runs `CaveCuller` over a window of LOD-0 chunks centred on the viewer (or on an origin you give), asking `connectivity(chunk)` for each chunk instead of keeping a grid for the whole world. The search is the fixed-grid one on the window, so on the same data and window the visible sets are identical (tested); chunks outside the window are visible. Providers: `res.Connectivity` (turn on `ResidencyOptions.Connectivity`; unmeshed, empty or non-resident chunks are `AllConnected`, i.e. conservative; `res.ConnectivityRevision` changes when a chunk's connectivity does) or `new CaveCullerWindow(size, chunkSource)` which computes it from the voxels and caches per chunk version. `CaveCuller` itself is unchanged.
+
+
+## Limits of the packed keys
+
+The mesh scheduler, the coarse-level cache in the region store and the manager's level views address a chunk of level `lod` by the key
+`(x, y + lod * 2^24, z)`. Level-0 chunk `y` must therefore stay within +-2^23 chunks (about +-21 000 km at 8 cm voxels; the horizontal axes
+are plain ints). Level `n` coordinates are in level-`n` chunks, so they are smaller still. Nothing checks this at run time.
+
+## The `VoxelTerrain` node
+
+`VoxelTerrain` (Godot side, `addons/voxelkit/VoxelTerrain.cs`) wires the pieces above into a scene node: `ResidencyManager` for the
+streaming and the display set, `ChunkLodRenderer` (one `ChunkRenderer` per level, regions of 2x2x2 chunks on level 0 and 4x4x4 above)
+for drawing, `ChunkColliders` for level 0, `CaveCullerWindow` for optional cave culling and `ChunkRegionStore` at `SavePath` for
+edits. The API is in [voxel-terrain.md](voxel-terrain.md). Per frame it measures the focus velocity, calls `Update`, applies the
+display events (atomically once the first fill is done, so a coarse-to-fine swap is one frame), queues the level-0 collision of
+every shown level-0 mesh (and removes it when the chunk is hidden), builds colliders nearest first and re-runs the cave search
+when the camera enters another chunk or connectivity changed (at most every 0.1 s).
+
+Defaults the node picks for a 60 Hz game (it passes its own `ResidencyOptions` unless you give one): 128 generator jobs in flight
+and 256 installs per update (the manager's 16 and 32 are fine for a loop that runs thousands of updates per second but cap a
+60 fps game at 960 and 1920 chunks per second), generator workers = cores / 4 (2 to 6), `UpdateBudgetMs` 1.5.
+`ResidencyOptions` gained `ShaderAo`, `PackRender` and `CollisionSplit`, which feed the mesh scheduler (defaults as before).
+
+### Harness
+
+`sh tools/perf/run-perf.sh 1 --scene=stream --speed=50 --seconds=30` (also `--ao=0`, `--occlusion=1`, `--compact=1`, `--trace`,
+`--screenshot=path`, `--selftest`) flies a camera 6 m above the demo heightmap along `(speed, 0, 0.3 speed)` after the initial detail is
+loaded and prints frame ms (avg, p99, max), main-thread ms of the residency update, event application and collider building,
+resident and displayed chunks per level, holes (every 15 frames, 216 ground points on rings from 10 m to 4 km are looked up in the
+display set; a hole is a point the layout wants that no level displays) and GC counts. `--selftest` checks raycast, carve, physics
+ray, and that an edit survives `Stop()` / `Start()`. Measured on the dev machine (16 cores, minimized window capped at about 60 fps,
+default settings, 8 cm voxels, 9 levels, hills of 130 m):
+
+| | 50 m/s | 300 m/s |
+|---|---|---|
+| initial detail (16 384 chunks, 294 colliders) | 1.7 s | 1.8 s |
+| frame ms avg / p99 / max | 16.97 / 23.4 / 37.2 | 17.29 / 30.0 / 40.8 |
+| frames over 33 ms (of about 1750) | 1 | 6 |
+| main thread, whole node avg / p99 / max ms | 2.78 / 6.4 / 18.8 | 2.42 / 7.0 / 19.1 |
+| residency update avg / p99 ms | 1.40 / 3.7 | 2.31 / 6.2 |
+| colliders avg / p99 ms | 1.19 / 2.9 | 0.0 |
+| level 0 resident at the end (of 2048) | 1250 | 0 |
+| holes | 0 of 25 413 | 0 of 24 896 |
+| gen0 collections in 30 s | 20 | 14 |
+
+At 300 m/s generation cannot keep up with levels 0 to 2 (the camera crosses 117 level-0 chunks per second), so the picture there
+stays at level 3 and coarser with no holes and no collision; at 50 m/s level 0 trails the camera by a few hundred chunks. Both are
+generator-limited, not main-thread-limited. A single `Update` still spends 1.4 to 2.3 ms on average (the budget is 1.5 ms but a stage
+always makes progress).
+
+Known costs: the renderer's per-chunk CPU copy allocates (the source of the gen0 collections above); mesh workers build collision
+triangles for every level although only level 0 uses them.
