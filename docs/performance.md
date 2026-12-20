@@ -221,6 +221,21 @@ Two hooks prove that a change does not alter what is uploaded (both internal, of
 - `--verify` compares every region upload and every worker-packed mesh with the engine's own array path and with the
   per-vertex computation, and warns on a difference.
 
+### Screenshots
+
+`--screenshot=<path>` saves `<path>.before.png` (after loading) and `<path>.after.png` (after the carves). The after shot is
+taken only once the scheduler has no pending or in-flight job, the renderer has nothing dirty, every hot chunk is merged
+back and this has held for 30 frames, so repeated runs of one build give byte-identical files (checked with 3 runs; the
+older harness took the shot while remeshing could still be pending and gave two different images). Compare two PNGs with
+
+```
+python tools/perf/pngdiff.py a.png b.png      # pure Python, no PIL: prints "WxH: N differing pixels, max channel diff M"
+```
+
+exit code 0 when identical, 1 when they differ, 2 for a size or format mismatch. `--compact=1` sets
+`VoxelWorld.CompactVertices`. Note that `--hash` and `--verify` change the upload order or timing slightly: compare
+screenshots between runs with the same flags (a `--hash --verify` baseline itself varies by 2 pixels of 1 level between runs).
+
 ### Collider cost (profiled)
 
 Per edit the chunk collider is rebuilt with `PhysicsServer3D.ShapeSetData` (Jolt builds a mesh BVH synchronously).
@@ -238,6 +253,25 @@ the split (`VoxelKitStats.ColliderVariantTicks/ColliderShapeTicks/ColliderBodyTi
 - Rejected, box-compound collider: a surface chunk has ~2000 triangles; its box decomposition is in the same order
   or more, so a compound of that many Jolt shapes is not expected to be cheaper (not implemented, so not measured).
   It would also change contact normals and edges.
+
+### Compact vertices
+
+`VoxelWorld.CompactVertices` (opt-in, see [rendering.md](rendering.md#compact-vertices-opt-in)). Debug build, bench scene,
+shader AO, `--carves=400`, mean of 3 runs:
+
+| | standard | compact |
+| --- | --- | --- |
+| bytes per vertex (position + attributes) | 36 | 16 |
+| surface bytes for the 233,000-vertex initial load | 8.4 MB | 3.7 MB |
+| encode time of the initial load | 7 to 8 ms | 4 ms |
+| region encode+server / carve | 0.58 ms | 0.45 ms |
+| chunk copy / carve (palette id lookup added) | 0.02 ms | 0.06 ms |
+| **total apply / carve** | **0.60 ms** | **0.51 ms** |
+| harness load time (`loaded in`) | about 240 ms | about 235 ms |
+| screenshot difference | | 0 pixels (shader AO and baked AO, hot chunks on and off) |
+
+`--hash` with the option off still prints `eb9b98aed8b2b3d1` (`--ao=1`) and `62bf3a94875ebdbf` (`--ao=0`), collision
+`c30e40f2b0572d69`. Considered and rejected: the engine's attribute compression (24 bytes per vertex, not pixel-identical).
 
 ### Hot chunks (edited chunks get their own mesh)
 

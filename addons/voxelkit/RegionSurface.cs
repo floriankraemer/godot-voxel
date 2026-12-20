@@ -22,6 +22,8 @@ internal sealed class ChunkMeshCopy
     public uint[] Colors = [];
     /// <summary>Index into <see cref="MatTable"/> per vertex.</summary>
     public ushort[] Mat = [];
+    /// <summary>Compact vertex mode only (<see cref="CompactPalette"/>): palette id per vertex; empty otherwise.</summary>
+    public byte[] MatId = [];
     /// <summary>(emission, roughness, metallic) per distinct material of the chunk.</summary>
     public NVector3[] MatTable = new NVector3[4];
     public int MatCount;
@@ -45,7 +47,7 @@ internal sealed class ChunkMeshCopy
     /// When the worker already packed the mesh (<see cref="MeshData.HasPacked"/>, same voxel size) the packed position
     /// and material arrays are swapped in (<paramref name="d"/> gets this copy's old arrays, and loses its packed
     /// state); otherwise the per-vertex work is done here.</summary>
-    public void CopyFrom(MeshData d, float voxelSize)
+    public void CopyFrom(MeshData d, float voxelSize, CompactPalette? compact = null)
     {
         int n = d.VertexCount, ni = d.IndexCount;
         if (Colors.Length < n) Colors = new uint[n + n / 4];
@@ -76,6 +78,11 @@ internal sealed class ChunkMeshCopy
             bad = ComputePacked(d, voxelSize);
         }
         d.Colors.AsSpan(0, n).CopyTo(Colors);
+        if (compact != null)
+        {
+            if (MatId.Length < n) MatId = new byte[n + n / 4];
+            compact.Fill(Colors, Mat, MatTable, n, MatId);
+        }
         d.Indices.AsSpan(0, ni).CopyTo(Indices);
         if (d.HasOccupancy && d.Occupancy != null)
         {
@@ -209,6 +216,33 @@ internal static class RegionSurface
     [
         new(1, 0, 0), new(-1, 0, 0), new(0, 1, 0), new(0, -1, 0), new(0, 0, 1), new(0, 0, -1),
     ];
+
+    /// <summary>
+    /// The six axis normals as the engine's own normal stream decodes them (octahedral, 16 bits per component, so a
+    /// +X normal comes out a few 1e-5 off the axis), for the compact vertex mode, which reproduces them so that its
+    /// picture is identical. Calibrates first when needed (uploads one test mesh). Null when the normal stream is not
+    /// the expected octahedral format; the compact mode then uses the exact axes.
+    /// </summary>
+    internal static GVector3[]? DecodedAxisNormals(float vs)
+    {
+        if (!Calibrated) Calibrate(vs);
+        if (_nrmWords != 1 && _nrmWords != 2) return null;
+        var r = new GVector3[6];
+        for (int a = 0; a < 6; a++)
+        {
+            uint w = NormalCodes[a * 2];
+            float ex = (w & 0xFFFF) / 65535f * 2f - 1f, ey = (w >> 16) / 65535f * 2f - 1f;
+            float vx = ex, vy = ey, vz = 1f - MathF.Abs(ex) - MathF.Abs(ey);
+            float t = MathF.Max(-vz, 0f);
+            vx += t * -MathF.Sign(vx);
+            vy += t * -MathF.Sign(vy);
+            var n = new GVector3(vx, vy, vz).Normalized();
+            // sanity: must be near the axis, else the stream is not what this decode assumes
+            if (n.Dot(AxisNormals[a]) < 0.999f) return null;
+            r[a] = n;
+        }
+        return r;
+    }
 
     // ------------------------------------------------------------------ array path (reference and fallback)
 
@@ -537,7 +571,7 @@ internal static class RegionSurface
         return true;
     }
 
-    private static ChunkMeshCopy MakeTestChunk(int chunkX, int colorBase)
+    internal static ChunkMeshCopy MakeTestChunk(int chunkX, int colorBase)
     {
         var c = new ChunkMeshCopy(chunkX * VoxelVolume.ChunkSize, 0, 0);
         int n = 72;
@@ -546,6 +580,7 @@ internal static class RegionSurface
         c.PosNrm = new uint[n];
         c.Colors = new uint[n];
         c.Mat = new ushort[n];
+        c.MatId = new byte[n];
         c.Indices = new int[108];
         c.MatTable = [new NVector3(0f, 0.85f, 0f), new NVector3(1.5f, 0.3f, 0.9f), new NVector3(0.25f, 0.55f, 0.1f)];
         c.MatCount = 3;
@@ -562,6 +597,7 @@ internal static class RegionSurface
                     int ci = colorBase + v + corner; // colour bytes 4*ci .. 4*ci+3 (mod 256): covers all 256 values over 64 vertices
                     c.Colors[v + corner] = (uint)((4 * ci) & 255) | (uint)((4 * ci + 1) & 255) << 8 | (uint)((4 * ci + 2) & 255) << 16 | (uint)((4 * ci + 3) & 255) << 24;
                     c.Mat[v + corner] = (ushort)((q + axis) % 3);
+                    c.MatId[v + corner] = (byte)(255 - (colorBase + v + corner) * 3 % 256); // covers many ids
                 }
                 c.Indices[k++] = v; c.Indices[k++] = v + 1; c.Indices[k++] = v + 2;
                 c.Indices[k++] = v + 2; c.Indices[k++] = v + 1; c.Indices[k++] = v + 3;
@@ -582,7 +618,7 @@ internal static class RegionSurface
     }
 
     /// <summary>Uploads arrays into a scratch mesh and returns the server's surface dictionary (waits for the render thread).</summary>
-    private static Godot.Collections.Dictionary ReadBack(Godot.Collections.Array arrays)
+    internal static Godot.Collections.Dictionary ReadBack(Godot.Collections.Array arrays)
     {
         Rid mesh = RenderingServer.MeshCreate();
         try
@@ -593,7 +629,7 @@ internal static class RegionSurface
         finally { RenderingServer.FreeRid(mesh); }
     }
 
-    private static string? Compare(Godot.Collections.Dictionary a, Godot.Collections.Dictionary b)
+    internal static string? Compare(Godot.Collections.Dictionary a, Godot.Collections.Dictionary b)
     {
         if (a["format"].AsInt64() != b["format"].AsInt64()) return $"format {a["format"]} vs {b["format"]}";
         if (a["vertex_count"].AsInt32() != b["vertex_count"].AsInt32()) return "vertex count";

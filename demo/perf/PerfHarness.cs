@@ -18,7 +18,7 @@ public partial class PerfHarness : Node3D
     private int _carves = 200, _perFrame = 4, _shaderAo = 1, _hash;
     private float _radius = 1f, _cluster;
     private int _sub = 1;
-    private bool _hot = true;
+    private bool _hot = true, _compact;
     private float _liveVariation = -1f; // --variation=v: set on Conversions.SharedMaterial after the load (tests live uniform changes)
     private string? _raysPath, _shotPath;
 
@@ -34,7 +34,7 @@ public partial class PerfHarness : Node3D
     private long _statApplyStart;
     private long _loadStartTs;
     private long _carveStartTs;
-    private int _settleFrames;
+    private int _settleFrames, _mergeFrames;
 
     public override void _Ready()
     {
@@ -45,17 +45,19 @@ public partial class PerfHarness : Node3D
             else if (a.StartsWith("--radius=")) _radius = float.Parse(a[9..], System.Globalization.CultureInfo.InvariantCulture);
             else if (a == "--hash") _hash = 1;
             else if (a == "--hot=0") _hot = false;
+            else if (a == "--compact=1") _compact = true;
             else if (a.StartsWith("--variation=")) _liveVariation = float.Parse(a[12..], CultureInfo.InvariantCulture);
             else if (a.StartsWith("--screenshot=")) _shotPath = a[13..];
             else if (a.StartsWith("--cluster=")) _cluster = float.Parse(a[10..], CultureInfo.InvariantCulture);
             else if (a.StartsWith("--sub=")) _sub = int.Parse(a[6..]);
             else if (a.StartsWith("--rays=")) _raysPath = a[7..];
-            else if (a == "--verify") { RegionSurface.VerifyAlways = true; ChunkMeshCopy.VerifyPacked = true; }
+            else if (a == "--verify") { RegionSurface.VerifyAlways = true; RegionSurfaceCompact.VerifyAlways = true; ChunkMeshCopy.VerifyPacked = true; }
             else if (a.StartsWith("--ao=")) _shaderAo = int.Parse(a[5..]);
         }
         VoxelKitStats.Enabled = true;
         if (_hash != 0) ChunkRenderer.DebugHashes = new();
-        _world = new VoxelWorld { Name = "VoxelWorld", ShaderAo = _shaderAo != 0, CollisionSubdivision = _sub, HotChunks = _hot };
+        _world = new VoxelWorld { Name = "VoxelWorld", ShaderAo = _shaderAo != 0, CollisionSubdivision = _sub, HotChunks = _hot, CompactVertices = _compact };
+        _compactMode = _compact;
         AddChild(_world);
         AddChild(new DirectionalLight3D { RotationDegrees = new Vector3(-55, -35, 0), ShadowEnabled = true });
         _camera = new Camera3D { Position = new Vector3(15, 14, 15), Far = 200f };
@@ -66,7 +68,7 @@ public partial class PerfHarness : Node3D
         VoxelKit.Bench.BenchScene.Build(volume);
         _loadStartTs = Stopwatch.GetTimestamp();
         _world.Load(volume, VoxelKit.Bench.BenchScene.CreatePalette(), VoxelKit.Bench.BenchScene.VoxelSize);
-        GD.Print($"PERF | scene built, {volume.NonEmptyChunks().Count()} chunks, shaderAo={_shaderAo}");
+        GD.Print($"PERF | scene built, {volume.NonEmptyChunks().Count()} chunks, shaderAo={_shaderAo} compact={_compact}");
     }
 
     public override void _Process(double delta)
@@ -99,14 +101,21 @@ public partial class PerfHarness : Node3D
                 if (_quiet >= 20) Finish();
                 break;
             case Phase.Merge:
-                if (++_quiet >= 120) FinishHash();
+                // Settled: the scheduler has no pending or in-flight job, the renderer has nothing dirty and every hot chunk
+                // is merged back, for 30 frames in a row (and at least 120 frames since the carves ended).
+                _mergeFrames++;
+                if (_world.PendingChunks == 0 && _world.RenderIdle) _quiet++; else _quiet = 0;
+                if (_quiet >= 30 && _mergeFrames >= 120) FinishHash();
                 break;
         }
     }
 
+    private static bool _compactMode;
+
     private static string FastPathState()
     {
         // RegionSurface is internal to the assembly; the demo compiles into the same assembly.
+        if (_compactMode) return RegionSurfaceCompact.Calibrated ? "compact " + RegionSurfaceCompact.FastPath : "not calibrated yet";
         return RegionSurface.Calibrated ? RegionSurface.FastPath.ToString() : "not calibrated yet";
     }
 
@@ -219,8 +228,8 @@ public partial class PerfHarness : Node3D
         GD.Print($"PERF | frame time avg {_frameMs.Average():0.00} ms, p99 {Percentile(_frameMs, 0.99):0.00} ms, max {_frameMs.Max():0.00} ms; apply-per-frame p99 {Percentile(_applyMs, 0.99):0.000} ms");
         GD.Print($"PERF | AO array growths {ChunkRenderer.DebugAoGrowths} ({ChunkRenderer.DebugAoGrowMs:0.00} ms)");
         GD.Print($"PERF | instances now {ChunkRenderer.DebugInstances}, max {ChunkRenderer.DebugMaxInstances}, hot chunks created {ChunkRenderer.DebugHotCreated}, merged back {ChunkRenderer.DebugMerged}");
-        if (_hash != 0) ChunkRenderer.DebugMergeAll = true;
-        if (_hash != 0) { _phase = Phase.Merge; _quiet = 0; return; }
+        if (_hash != 0 || _shotPath != null) ChunkRenderer.DebugMergeAll = true;
+        if (_hash != 0 || _shotPath != null) { _phase = Phase.Merge; _quiet = 0; _mergeFrames = 0; return; }
         FinishHash();
     }
 

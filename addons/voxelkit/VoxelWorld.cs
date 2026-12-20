@@ -82,6 +82,17 @@ public partial class VoxelWorld : Node3D
     /// </summary>
     public bool HotChunks { get; set; } = true;
 
+    /// <summary>
+    /// Opt-in compact render vertices (default false). The world's meshes upload 16 bytes per vertex instead of 36: the
+    /// position and one packed value (palette id, baked AO, face axis); the normal is rebuilt from the axis in the shader
+    /// and albedo, emission, roughness and metallic are read from a palette texture. The picture is identical. Uses the
+    /// shaders <c>voxel_compact.gdshader</c> and <c>voxel_compact_shader_ao_array.gdshader</c> in place of the standard
+    /// ones, so a game that swaps in its own material or shader for the world's chunks must leave this off, or build its
+    /// shader on <c>voxel.gdshaderinc</c> with <c>#define VOXEL_COMPACT</c>. Collision is not affected. Read when a pass
+    /// starts, like <see cref="ShaderAo"/>.
+    /// </summary>
+    public bool CompactVertices { get; set; }
+
     /// <summary>Main-thread milliseconds per frame for applying finished meshes (and re-uploading render regions)
     /// once the initial pass is done. At least one mesh is applied per frame whatever the budget. Default 4.</summary>
     public double ApplyBudgetMs { get; set; } = 4.0;
@@ -183,7 +194,7 @@ public partial class VoxelWorld : Node3D
         var world = GetWorld3D();
         vol.ClearDirty();
         bool shaderAo = ShaderAo;
-        _renderer = new ChunkRenderer(world.Scenario, _voxelSize, shaderAo, RenderRegionShift) { HotChunks = HotChunks };
+        _renderer = new ChunkRenderer(world.Scenario, _voxelSize, shaderAo, RenderRegionShift, CompactVertices ? _palette : null) { HotChunks = HotChunks };
         _colliders = new ChunkColliders(world.Space, CollisionLayer, GetInstanceId(), _voxelSize);
         _scheduler = new MeshScheduler(vol, _palette!, _voxelSize, MeshWorkers > 0 ? MeshWorkers : Math.Max(1, System.Environment.ProcessorCount - 2), shaderAo) { PackRender = true, CollisionSplit = CollisionSubdivision };
         _initial.Clear();
@@ -595,6 +606,9 @@ public partial class VoxelWorld : Node3D
         var s = _volume.Size;
         return Xf * new Aabb(Vector3.Zero, new Vector3(s.X, s.Y, s.Z) * _voxelSize);
     }
+
+    /// <summary>Test hook (perf harness): the renderer has nothing left to upload or merge.</summary>
+    internal bool RenderIdle => _renderer == null || _renderer.IsIdle;
 
     /// <summary>Chunks waiting for a mesh or a collider. 0 means picture and physics match the voxel data.</summary>
     public int PendingChunks =>

@@ -5,6 +5,15 @@
 // With VOXEL_SHADER_AO defined, AO comes from ao_occupancy instead of COLOR.a (world chunks in shader-AO mode,
 // see ChunkRenderer). VOXEL_SHADER_AO_ARRAY (implies VOXEL_SHADER_AO) reads it from one layer of a Texture2DArray,
 // chosen by the instance uniform region_layer, so many regions can share one material (voxel_shader_ao_array.gdshader).
+//
+// VOXEL_COMPACT (VoxelWorld.CompactVertices, opt-in; voxel_compact.gdshader and voxel_compact_shader_ao_array.gdshader): the
+// vertex carries no material data. Streams instead (see RegionSurfaceCompact):
+//   VERTEX  region-local metres, on the voxel grid
+//   CUSTOM0 RGBA8 unorm (value * 255): r = palette id, g = baked ambient occlusion (255 = open), b = face axis
+//           (0..5 = +X, -X, +Y, -Y, +Z, -Z, the normal), a = 0
+// Albedo, emission, roughness and metallic come from the uniform voxel_palette (256 x 2, RGBA32F: texel (id, 0) = albedo
+// rgb as sRGB 0..1 and emission, texel (id, 1) = roughness and metallic); the voxel edge from the uniform voxel_size.
+// Without the define nothing below changes.
 
 #ifdef VOXEL_SHADER_AO_ARRAY
 #ifndef VOXEL_SHADER_AO
@@ -91,6 +100,29 @@ float shader_ao(vec3 pos, vec3 nrm, float vs) {
 }
 #endif
 
+#ifdef VOXEL_COMPACT
+uniform sampler2D voxel_palette : filter_nearest;
+uniform float voxel_size = 0.1;
+
+// The six face normals, in the order of the axis code. Must be set (uniforms of array type cannot have defaults):
+// ChunkRenderer passes the values the engine's own normal stream decodes to, so that lighting matches the standard
+// vertex format to the last bit (they are a few 1e-5 off the exact axes), or the exact axes when it cannot read them.
+uniform vec3 voxel_axis_normal[6];
+
+void vertex() {
+	ivec3 code = ivec3(CUSTOM0.rgb * 255.0 + 0.5);
+	vec4 p0 = texelFetch(voxel_palette, ivec2(code.x, 0), 0);
+	vec4 p1 = texelFetch(voxel_palette, ivec2(code.x, 1), 0);
+	vec3 n = voxel_axis_normal[clamp(code.z, 0, 5)];
+	NORMAL = n;
+	v_albedo = srgb_to_linear(p0.rgb);
+	v_ao = CUSTOM0.g;
+	v_pos = VERTEX;
+	v_nrm = n;
+	v_mat = vec3(p0.a, p1.r, p1.g);
+	v_vs = max(voxel_size, 0.001);
+}
+#else
 void vertex() {
 	v_albedo = srgb_to_linear(COLOR.rgb);
 	v_ao = COLOR.a;
@@ -99,6 +131,7 @@ void vertex() {
 	v_mat = vec3(UV.x, UV.y, UV2.x);
 	v_vs = max(UV2.y, 0.001);
 }
+#endif
 
 void fragment() {
 	// The voxel this fragment belongs to: step half a voxel inwards from the face so that fragments on a face
