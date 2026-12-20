@@ -341,4 +341,33 @@ public class SparseVolumeTests
         foreach (var c in resident) Assert.True(MeshCheck.SameMesh(expected[c], actual[c]), $"chunk {c} differs after {ops} ops");
         Assert.True(results > 0);
     }
+
+    [Fact]
+    public void Prepare_OffThread_ThenInstallPrepared_EqualsInstallChunk()
+    {
+        var data = new byte[32768];
+        for (int i = 0; i < data.Length; i++) data[i] = (byte)(i % 7 == 0 ? 3 : i % 5 == 0 ? 2 : 0);
+        var prep = Task.Run(() => SparseVolume.Prepare(data)).Result;
+        var a = new SparseVolume();
+        var b = new SparseVolume();
+        a.InstallPrepared(new Int3(1, 2, 3), prep);
+        b.InstallChunk(new Int3(1, 2, 3), data);
+        var ra = new byte[32768];
+        var rb = new byte[32768];
+        Assert.True(a.ReadChunk(new Int3(1, 2, 3), ra));
+        Assert.True(b.ReadChunk(new Int3(1, 2, 3), rb));
+        Assert.Equal(rb, ra);
+        Assert.False(prep.IsUniform(out _));
+        Assert.True(SparseVolume.Prepare(new byte[32768]).IsUniform(out byte id) && id == 0);
+    }
+
+    [Fact]
+    public void Reserve_KeepsLookupsAndAvoidsGrowthForThatMany()
+    {
+        var v = new SparseVolume();
+        v.Reserve(5000);
+        for (int i = 0; i < 5000; i++) v.InstallUniform(new Int3(i % 40, i / 1600, i / 40 % 40), 1);
+        Assert.Equal(5000, v.ResidentCount);
+        Assert.True(v.IsResident(new Int3(7, 0, 0)));
+    }
 }

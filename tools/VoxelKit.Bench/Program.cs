@@ -20,7 +20,10 @@ internal static class Budgets
 
 internal static class Program
 {
-    private static bool _quick;
+    private static bool _quick, _residencyOnly;
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")] private static extern bool QueryThreadCycleTime(IntPtr h, out ulong cycles);
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")] private static extern IntPtr GetCurrentThread();
+    private static ulong Cycles() { QueryThreadCycleTime(GetCurrentThread(), out ulong c); return c; }
     private static VoxelPalette _pal = null!;
     private static VoxelVolume? _vol;
     private static Int3[] _chunks = [];
@@ -34,6 +37,7 @@ internal static class Program
             switch (args[i])
             {
                 case "--quick": _quick = true; break;
+                case "--residency": _residencyOnly = true; break;
                 case "--json":
                     if (i + 1 >= args.Length) return Usage("--json needs a path");
                     jsonPath = args[++i];
@@ -110,6 +114,7 @@ internal static class Program
     /// </summary>
     private static void Section(string[] names, Action<List<BenchRow>> body)
     {
+        if (_residencyOnly && body.Method.Name != nameof(Residency)) return;
         var emitted = new List<BenchRow>();
         string? skipReason = null;
         string? failReason = null;
@@ -723,39 +728,75 @@ internal static class Program
             rows.Add(BenchRow.Info("Residency Update, stationary (median)", "us", t[t.Count / 2], "nothing moves, nothing pending"));
         }
 
-        foreach (double speed in new[] { 50.0, 300.0 })
+        foreach (double speed in Environment.GetEnvironmentVariable("VK_SPEED") is string vs0 ? new[] { double.Parse(vs0) } : new[] { 50.0, 300.0 })
         {
-            using var m = new ResidencyManager(gen, _pal, opts);
+            var popts = new ResidencyOptions { VoxelSize = vs, ProfilePhases = true, UpdateBudgetMs = float.TryParse(Environment.GetEnvironmentVariable("VK_BUDGET"), out float bud) ? bud : 1.5f, MeshNeighbourWaitSeconds = float.TryParse(Environment.GetEnvironmentVariable("VK_WAIT"), out float wt) ? wt : 0.25f, MeshWorkers = int.TryParse(Environment.GetEnvironmentVariable("VK_MESH"), out int mw) ? mw : new ResidencyOptions().MeshWorkers };
+            using var m = new ResidencyManager(gen, _pal, popts);
             var f = focus;
             var vel = new Vector3((float)speed, 0, (float)(speed * 0.3));
-            var t = new List<double>();
             int frames = _quick ? 1500 : 4000;
             int resMax = 0;
             long bytes = 0;
+            var tot = new List<double>();
+            var ph = new List<double[]>();
+            var gcs = new List<int>();
+            var ctl = new List<double>();
+            var cyc = new List<double>();
+            var gpa = new List<(double, long)>();
+            var frameNo = new List<int>();
             for (int i = 0; i < frames; i++)
             {
                 f += vel * (1f / 60f);
+                int g0 = GC.CollectionCount(0), g2 = GC.CollectionCount(2);
                 long a = Stopwatch.GetTimestamp();
+                ulong cy0 = Cycles(); long ab0 = GC.GetAllocatedBytesForCurrentThread(); var gp0 = GC.GetTotalPauseDuration();
                 m.Update(f, vel, 1f / 60f);
+                double mcyc = (Cycles() - cy0) / 1e6; double gpUs = (GC.GetTotalPauseDuration() - gp0).TotalMicroseconds; long ab = GC.GetAllocatedBytesForCurrentThread() - ab0;
                 double us = (Stopwatch.GetTimestamp() - a) * 1e6 / Stopwatch.Frequency;
-                if (i >= 300) t.Add(us);                 // skip the start-up
+                if (i >= 300)                             // skip the start-up
+                {
+                    tot.Add(us);
+                    var p = new double[(int)ResidencyPhase.Count];
+                    var pt = m.PhaseTicks;
+                    for (int k = 0; k < p.Length; k++) p[k] = pt[k] * 1e6 / Stopwatch.Frequency;
+                    ph.Add(p);
+                    gcs.Add((GC.CollectionCount(0) - g0) + 100 * (GC.CollectionCount(2) - g2));
+                    cyc.Add(mcyc); gpa.Add((gpUs, ab));
+                    frameNo.Add(i);
+                }
+                if (Environment.GetEnvironmentVariable("VK_TRACE") != null && i % 100 == 0) { var s0 = m.GetStats(); Console.WriteLine($"   f{i} upd {us:0}us res {s0.Resident.Sum()} rec {s0.Records} req {s0.Requested} gen {s0.Generating} meshPend {s0.MeshPending} pshow {s0.WaitingToShow} obs {s0.Obsolete} evq {s0.EvictBacklog} wn {s0.WaitingForNeighbours} displayed {s0.Displayed.Sum()} acc {s0.MeshesAccepted}"); }
                 if (i % 60 == 0 && i >= 300)
                 {
                     var st = m.GetStats();
                     resMax = Math.Max(resMax, st.Resident.Sum());
                     bytes = Math.Max(bytes, st.PayloadBytes);
                 }
+                { long c0 = Stopwatch.GetTimestamp(); long ce = c0 + Stopwatch.Frequency / 2000; double sink = 0; while (Stopwatch.GetTimestamp() < ce) sink += 1; if (i >= 300) ctl.Add((Stopwatch.GetTimestamp() - c0) * 1e6 / Stopwatch.Frequency - 500 + (sink < 0 ? 1 : 0)); }
                 Thread.Sleep(0);
             }
+            var t = new List<double>(tot);
             t.Sort();
             string key = speed == 50 ? "Residency Update, 50 m/s" : "Residency Update, 300 m/s";
-            rows.Add(BenchRow.Info(key, "us", t[t.Count / 2], $"median over {t.Count} frames at 60 Hz, mean {t.Average():0}, max {t[^1]:0}"));
+            rows.Add(BenchRow.Info(key, "us", t[t.Count / 2], $"median over {t.Count} frames at 60 Hz, mean {t.Average():0}, p99 {t[(int)(t.Count * 0.99)]:0}, max {t[^1]:0}"));
+            rows.Add(BenchRow.Info($"Residency Update {speed:0} m/s, p99", "us", t[(int)(t.Count * 0.99)], "stop-and-go work like recentres lands here"));
+            rows.Add(BenchRow.Info($"Residency Update {speed:0} m/s, max", "us", t[^1], "worst frame"));
             if (speed == 300)
             {
-                rows.Add(BenchRow.Info("Residency Update 300 m/s, p99", "us", t[(int)(t.Count * 0.99)], "stop-and-go work like recentres lands here"));
                 rows.Add(BenchRow.Info("Residency resident chunks, 300 m/s", "chunks", resMax, "max over the run, all levels (uniform sky included)"));
                 rows.Add(BenchRow.Info("Residency memory, 300 m/s", "MB", bytes / 1048576.0, "chunk payload in the sparse stores (meshes not counted)"));
             }
+            Console.WriteLine($"   process: gen0 {GC.CollectionCount(0)} gen1 {GC.CollectionCount(1)} gen2 {GC.CollectionCount(2)} total alloc {GC.GetTotalAllocatedBytes() / 1048576} MB, main-thread alloc/frame mean {gpa.Average(x => x.Item2) / 1024:0} K, GC pause total {GC.GetTotalPauseDuration().TotalMilliseconds:0} ms");
+            var order = Enumerable.Range(0, tot.Count).OrderBy(i => tot[i]).ToArray();
+            Console.WriteLine($"-- Update phase split at {speed:0} m/s (us); columns: {string.Join(" ", Enum.GetNames<ResidencyPhase>().Take((int)ResidencyPhase.Count))}");
+            void Show(string label, int idx) =>
+                Console.WriteLine($"   {label,-8} total {tot[idx],7:0} Mcyc {cyc[idx],6:0} gcpause {gpa[idx].Item1,6:0} alloc {gpa[idx].Item2 / 1024,5}K frame {frameNo[idx],5} gc {gcs[idx] % 100}/{gcs[idx] / 100}: " + string.Join(" ", ph[idx].Select(v => $"{v,6:0}")));
+            Show("p50", order[order.Length / 2]);
+            Show("p99", order[(int)(order.Length * 0.99)]);
+            for (int k = 1; k <= 5; k++) Show("max-" + k, order[^k]);
+            ctl.Sort(); Console.WriteLine($"   control (500 us spin, overshoot us): p50 {ctl[ctl.Count / 2]:0} p99 {ctl[(int)(ctl.Count * 0.99)]:0} max {ctl[^1]:0}");
+            Console.WriteLine($"   frames with a GC during Update: {gcs.Count(x => x > 0)}, mean phases: " + string.Join(" ", Enumerable.Range(0, (int)ResidencyPhase.Count).Select(k => $"{ph.Average(p => p[k]),6:0}")));
+            var st2 = m.GetStats();
+            rows.Add(BenchRow.Info($"Residency remeshes per chunk, {speed:0} m/s", "x", st2.MeshesAccepted / Math.Max(1.0, st2.ChunksMeshed), $"{st2.MeshesAccepted} meshes accepted for {st2.ChunksMeshed} distinct chunks, {st2.StaleMeshes} stale dropped"));
         }
     }
 

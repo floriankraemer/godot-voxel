@@ -70,7 +70,7 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource
     private const int LocalMask = 31;
     private const int Volume = VoxelVolume.ChunkVolume;
 
-    private sealed class Payload
+    internal sealed class Payload
     {
         public byte Uniform;            // the id when Decoded and Packed are both null
         public int Solid;               // non-empty voxels (a uniform chunk: 0 or 32768)
@@ -339,6 +339,50 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource
     }
 
     // ================================================================ writer API: chunks
+
+    /// <summary>A chunk payload built off the writer thread by <see cref="Prepare"/> and installed by <see cref="InstallPrepared"/>.</summary>
+    public sealed class PreparedChunk
+    {
+        internal Payload P = null!;
+        /// <summary>True when the chunk holds one id throughout (then <paramref name="id"/> is that id).</summary>
+        public bool IsUniform(out byte id) { id = P.Uniform; return P.Decoded == null && P.Packed == null; }
+    }
+
+    /// <summary>Builds the payload of a chunk (uniform detection, palette + bit packing) without touching any volume. Any thread.
+    /// <paramref name="data"/> holds 32768 ids as for <see cref="InstallChunk"/>; it is copied or packed before the call returns.</summary>
+    public static PreparedChunk Prepare(ReadOnlySpan<byte> data, bool packed = true)
+    {
+        if (data.Length < Volume) throw new ArgumentException("data needs 32768 ids.", nameof(data));
+        return new PreparedChunk { P = MakePayload(data.Slice(0, Volume), packed) };
+    }
+
+    private static Payload MakePayload(ReadOnlySpan<byte> data, bool packed)
+    {
+        byte first = data[0];
+        if (data.IndexOfAnyExcept(first) < 0) return new Payload { Uniform = first, Solid = first != 0 ? Volume : 0 };
+        var p = new Payload { Solid = Volume - data.Count((byte)0) };
+        PackedChunk? pk = packed ? PackedChunk.TryEncode(data) : null;
+        if (pk != null) { p.Packed = pk; p.PackedValid = true; }
+        else p.Decoded = data.ToArray();
+        return p;
+    }
+
+    /// <summary>Installs or replaces a chunk with a payload from <see cref="Prepare"/> (writer thread; the cheap half of
+    /// <see cref="InstallChunk"/>). A prepared chunk is installed at most once.</summary>
+    public void InstallPrepared(Int3 chunk, PreparedChunk prepared)
+    {
+        ArgumentNullException.ThrowIfNull(prepared);
+        prepared.P.Touch = _tick;
+        Commit(chunk, prepared.P);
+    }
+
+    /// <summary>Makes the lookup table big enough for <paramref name="chunkCount"/> resident chunks now, so growth does not land
+    /// on a busy frame (writer thread).</summary>
+    public void Reserve(int chunkCount)
+    {
+        int cap = (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)Math.Max(64, chunkCount * 4L / 3 + 1));
+        if (cap > _table.B.Length) Rebuild(cap);
+    }
 
     /// <summary>Installs or replaces a chunk (writer thread). <paramref name="data"/> holds 32768 ids, index
     /// x | y &lt;&lt; 5 | z &lt;&lt; 10, as <see cref="IVoxelGenerator.Generate"/> fills it; it is copied (or packed) before the call returns.

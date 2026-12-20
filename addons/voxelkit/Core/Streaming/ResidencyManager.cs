@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Numerics;
 
 namespace VoxelKit;
@@ -130,9 +131,25 @@ public sealed class ResidencyOptions
     /// <summary>Bit-pack chunks at rest in the per-level <see cref="SparseVolume"/>s (default true).</summary>
     public bool PackedStorage { get; init; } = true;
 
+    /// <summary>Wall-clock budget of one <see cref="ResidencyManager.Update"/> in milliseconds (default 1.5; 0 or less: unlimited).
+    /// Work is split into stages that stop at a share of the budget (layout diff, installs, uniform probes and dispatch, mesh
+    /// requests) and resume next frame; evictions use what is left. Every stage still makes some progress per Update, so a tiny
+    /// budget slows streaming down but never stops it. Display decisions are made once the layout diff is complete.</summary>
+    public float UpdateBudgetMs { get; init; } = 1.5f;
+    /// <summary>A freshly installed chunk waits at most this long for neighbours on its way (generating or requested) before it is
+    /// meshed anyway (default 0.5 s). Meshing once instead of again for every neighbour that arrives saves mesher work.
+    /// 0 disables waiting.</summary>
+    public float MeshNeighbourWaitSeconds { get; init; } = 0.25f;
+
+    /// <summary>Time each phase of <see cref="ResidencyManager.Update"/> (see <see cref="ResidencyManager.PhaseTicks"/>). Default false; costs a few timer reads per Update.</summary>
+    public bool ProfilePhases { get; init; }
+
     /// <summary>Test hook: return false to hold a finished mesh back (it is offered again next Update).</summary>
     internal Func<int, Int3, bool>? AcceptMeshHook { get; init; }
 }
+
+/// <summary>Phases of <see cref="ResidencyManager.Update"/> timed when <see cref="ResidencyOptions.ProfilePhases"/> is set.</summary>
+public enum ResidencyPhase { Layout, Evict, Sort, Uniform, Dispatch, Install, Rederive, MeshRequest, TakeMeshes, Display, Count }
 
 /// <summary>Counts from <see cref="ResidencyManager.GetStats"/>.</summary>
 public sealed class ResidencyStats
@@ -149,6 +166,12 @@ public sealed class ResidencyStats
     public int Generating;
     /// <summary>Mesh jobs queued, running or waiting for pickup.</summary>
     public int MeshPending;
+    /// <summary>Mesh results accepted so far, and the number of distinct chunks that got at least one (the ratio is remeshes per chunk).</summary>
+    public int MeshesAccepted, ChunksMeshed;
+    /// <summary>Meshed chunks waiting for the display set to cover them, displayed chunks waiting to be replaced, evictions queued, installed chunks waiting for neighbours before their first mesh.</summary>
+    public int WaitingToShow, Obsolete, EvictBacklog, WaitingForNeighbours;
+    /// <summary>Mesh results dropped because the chunk was evicted or no longer asked for.</summary>
+    public int StaleMeshes;
     /// <summary>Approximate bytes of chunk payload in all levels.</summary>
     public long PayloadBytes;
 }
@@ -210,6 +233,10 @@ public sealed class ResidencyManager : IDisposable
         public bool Visible;        // a Show event is outstanding (not hidden since)
         public MeshData? Mesh;      // Meshed: the mesh waiting to be shown
         public float RequestedAt;
+        public int MeshCount;
+        public int BlockedEpoch = -1;   // step 2 of EvaluateDisplay found a displayed ancestor while no chunk above this level had been hidden since
+        public bool Waiting;        // Installed, queued behind neighbours that are still arriving
+        public float InstalledAt;
     }
 
     private struct Entry { public Rec R; public int Gen; public double Key; }
@@ -222,12 +249,36 @@ public sealed class ResidencyManager : IDisposable
         public void Compact() { if (Head > 1024 && Head > L.Count / 2) { L.RemoveRange(0, Head); Head = 0; } }
     }
 
-    private readonly struct GenDone(Rec rec, int gen, byte[] buf)
+    private readonly struct GenDone(Rec rec, int gen, SparseVolume.PreparedChunk prep)
     {
         public readonly Rec Rec = rec;
         public readonly int Gen = gen;
-        public readonly byte[] Buf = buf;
+        public readonly SparseVolume.PreparedChunk Prep = prep;
     }
+
+    private readonly struct RederiveDone(ChunkKey key, Rec? rec, SparseVolume.PreparedChunk? prep)
+    {
+        public readonly ChunkKey Key = key;
+        public readonly Rec? Rec = rec;
+        public readonly SparseVolume.PreparedChunk? Prep = prep;      // null: the job found nothing to do (retry later)
+    }
+
+    private readonly ConcurrentQueue<RederiveDone> _rdDone = new();
+    private readonly HashSet<ChunkKey> _rdActive = [];
+    private readonly int[] _rdInFlight;
+    // time budget of the current Update
+    private long _t0, _budgetTicks;
+    // layout diff in progress, per level: 0 idle, 1 scanning the box, 2 scanning the records outside it
+    private readonly int[] _lvStage, _lvCur, _lvAge;      // _lvAge: Updates the diff has been pending (a diff that is a frame old runs to completion)
+    private readonly List<Rec>?[] _lvSnap;
+    private int _lvPending;
+    private readonly Queue<Rec> _evictQ = new();
+    private List<Rec> _waiting = [], _waitSwap = [];
+    private Int3 _focusChunk0 = new(int.MinValue, 0, 0);
+    private readonly List<Int3> _reqKeys = [];
+    private readonly List<int> _reqPri = [];
+    private int _displayDeferred;
+    private readonly int[] _hideEpoch = new int[32];      // per level: count of chunks hidden there (a blocked chunk is only re-checked when one above it was)
 
     private readonly ResidencyOptions _o;
     private readonly IVoxelGenerator _gen;
@@ -256,8 +307,11 @@ public sealed class ResidencyManager : IDisposable
     private readonly Dictionary<Rec, List<Rec>> _groups = [];
     private readonly Stack<List<Rec>> _listPool = new();
     private readonly byte[] _rederive = new byte[VoxelVolume.ChunkVolume];
+    private readonly long[] _phase = new long[(int)ResidencyPhase.Count];
+    private readonly bool _prof;
     private int _faultReported;
     internal int StaleGenerationsDropped, StaleMeshesDropped;
+    private int _meshesAccepted, _chunksMeshed;
     private readonly byte[] _childBuf = new byte[VoxelVolume.ChunkVolume];
     private int _inFlight, _requestedCount, _meshPendingCount, _nextGen = 1;
     private bool _displayDirty;
@@ -276,6 +330,7 @@ public sealed class ResidencyManager : IDisposable
         ArgumentNullException.ThrowIfNull(generator);
         ArgumentNullException.ThrowIfNull(palette);
         _o = options ?? new ResidencyOptions();
+        _prof = _o.ProfilePhases;
         _gen = generator;
         _layout = new ClipmapLayout(_o.Clipmap);
         _levels = _layout.Levels;
@@ -286,10 +341,17 @@ public sealed class ResidencyManager : IDisposable
         _lastSort = new Int3[_levels];
         for (int n = 0; n < _levels; n++) { _unprobed[n] = new PriList(); _ready[n] = new PriList(); _lastSort[n] = new Int3(int.MinValue, 0, 0); }
         _recs = new Dictionary<Int3, Rec>[_levels];
+        _rdInFlight = new int[_levels];
+        _lvStage = new int[_levels];
+        _lvCur = new int[_levels];
+        _lvAge = new int[_levels];
+        _lvSnap = new List<Rec>?[_levels];
+        int footprint = 8 * _o.Clipmap.RadiusH * _o.Clipmap.RadiusH * _o.Clipmap.RadiusV;
         for (int n = 0; n < _levels; n++)
         {
             _vols[n] = new SparseVolume(MissingNeighbor.Solid, _o.PackedStorage, _o.MissingSolidId);
-            _recs[n] = [];
+            _vols[n].Reserve(footprint * 2);      // growth would land on a busy frame
+            _recs[n] = new Dictionary<Int3, Rec>(footprint * 2);
         }
         _src = new LodChunkSource(_vols);
         _sched = new MeshScheduler(_src, palette, _o.VoxelSize, _o.MeshWorkers);
@@ -301,13 +363,27 @@ public sealed class ResidencyManager : IDisposable
     public ClipmapLayout Layout => _layout;
     /// <summary>The chunk store of a level. Edit level 0 here (<see cref="SparseVolume.Set"/>), then call <see cref="NotifyEdited"/>.</summary>
     public SparseVolume Volume(int level) => _vols[level];
+    /// <summary>Stopwatch ticks spent per <see cref="ResidencyPhase"/> by the last <see cref="Update"/> (all zero unless
+    /// <see cref="ResidencyOptions.ProfilePhases"/> is set). Evict and Sort are included in the phase that called them (Layout, Uniform, Dispatch).</summary>
+    public ReadOnlySpan<long> PhaseTicks => _phase;
+
+    private long Now() => _prof ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+    private void Lap(ResidencyPhase p, ref long t)
+    {
+        if (!_prof) return;
+        long n = System.Diagnostics.Stopwatch.GetTimestamp();
+        _phase[(int)p] += n - t;
+        t = n;
+    }
+
     /// <summary>Changes of the display set made by the last <see cref="Update"/>. Replaced by the next call.</summary>
     public IReadOnlyList<DisplayEvent> Events => _events;
 
     /// <summary>True when nothing is waiting: no chunk requested or generating, no mesh pending, no swap or re-derive outstanding.</summary>
     public bool Settled =>
         _requestedCount == 0 && _inFlight == 0 && _meshPendingCount == 0 && _obsolete.Count == 0 && _pendingShow.Count == 0 &&
-        _stale.Count == 0 && !_displayDirty && _needMesh.Count == 0 && _held.Count == 0 && _done.IsEmpty && _sched.Pending == 0 && !HasDirty();
+        _stale.Count == 0 && !_displayDirty && _needMesh.Count == 0 && _held.Count == 0 && _done.IsEmpty && _sched.Pending == 0 && !HasDirty() &&
+        _lvPending == 0 && _evictQ.Count == 0 && _waiting.Count == 0 && _rdActive.Count == 0 && _rdDone.IsEmpty;
 
     private bool HasDirty()
     {
@@ -343,6 +419,8 @@ public sealed class ResidencyManager : IDisposable
         s.Requested = _requestedCount;
         s.Generating = _inFlight;
         s.MeshPending = _meshPendingCount;
+        s.WaitingToShow = _pendingShow.Count; s.Obsolete = _obsolete.Count; s.EvictBacklog = _evictQ.Count; s.WaitingForNeighbours = _waiting.Count;
+        s.MeshesAccepted = _meshesAccepted; s.ChunksMeshed = _chunksMeshed; s.StaleMeshes = StaleMeshesDropped;
         return s;
     }
 
@@ -384,59 +462,139 @@ public sealed class ResidencyManager : IDisposable
         if (ll > _o.MaxLeadMetres) lead *= _o.MaxLeadMetres / ll;
         _led = focusVox + lead * inv;
 
+        Array.Clear(_phase);
+        long t = Now();
+        _t0 = Stopwatch.GetTimestamp();
+        _budgetTicks = _o.UpdateBudgetMs > 0 ? (long)(_o.UpdateBudgetMs / 1000.0 * Stopwatch.Frequency) : 0;
+
         uint changed = _layout.Recentre(focusVox);
-        if (changed != 0) ApplyLayout(changed | changed << 1);
+        if (changed != 0) MarkLayout(changed | changed << 1);
+        // queued mesh jobs follow the camera once it crosses a level-0 chunk
+        var fc = new Int3((int)MathF.Floor(focusVox.X / 32f), (int)MathF.Floor(focusVox.Y / 32f), (int)MathF.Floor(focusVox.Z / 32f));
+        if (fc != _focusChunk0)
+        {
+            _focusChunk0 = fc;
+            _sched.Reprioritize(MeshPriorityOfKey);
+        }
+        if (_lvPending != 0) RunLayout();
+        Lap(ResidencyPhase.Layout, ref t);
 
         ProcessGenerated();
+        Lap(ResidencyPhase.Install, ref t);
         ProbeAndDispatch();
+        t = Now();
         Rederive();
+        Lap(ResidencyPhase.Rederive, ref t);
         RequestMeshes();
+        Lap(ResidencyPhase.MeshRequest, ref t);
         TakeMeshes();
-        if (_displayDirty) EvaluateDisplay();
+        Lap(ResidencyPhase.TakeMeshes, ref t);
+        // the display set is only decided on a complete layout: a half-applied diff could show a coarse chunk next to its
+        // still-displayed children
+        // over budget: the evaluation waits one Update (never more), so a busy frame does not pay for it twice
+        if (_displayDirty && _lvPending == 0 && (TimeLeft(1.0) || _displayDeferred >= 1)) { _displayDeferred = 0; EvaluateDisplay(); }
+        else if (_displayDirty) _displayDeferred++;
+        Lap(ResidencyPhase.Display, ref t);
+        DrainEvictions();
     }
+
+    /// <summary>True while the Update is below <paramref name="share"/> of its budget (always true without a budget).</summary>
+    private bool TimeLeft(double share) => _budgetTicks <= 0 || Stopwatch.GetTimestamp() - _t0 < _budgetTicks * share;
 
     // ------------------------------------------------------------------------------------------------ layout changes
 
-    private void ApplyLayout(uint mask)
+    private void MarkLayout(uint mask)
     {
         _displayDirty = true;
         for (int n = 0; n < _levels; n++)
         {
             if ((mask & 1u << n) == 0) continue;
-            Dictionary<Int3, Rec> level = _recs[n];
-            _layout.Footprint(n, out Int3 a, out Int3 b);
-
-            // 1. everything in the box: wanted or not
-            for (int z = a.Z; z < b.Z; z++)
-                for (int y = a.Y; y < b.Y; y++)
-                    for (int x = a.X; x < b.X; x++)
-                    {
-                        var c = new Int3(x, y, z);
-                        bool desired = !_layout.InHole(n, c);
-                        level.TryGetValue(c, out Rec? r);
-                        if (desired)
-                        {
-                            if (r == null) Create(n, c);
-                            else if (!r.Wanted) MakeWanted(r);
-                        }
-                        else if (r != null && r.Wanted) MakeUnwanted(r);
-                    }
-
-            // 2. records outside the box
-            _scratch.Clear();
-            foreach (Rec r in level.Values)
-                if (!_layout.InFootprint(n, r.C)) _scratch.Add(r);
-            foreach (Rec r in _scratch)
-            {
-                if (r.Wanted) MakeUnwanted(r);
-                // a displayed chunk stays until what covers it is ready (EvaluateDisplay), a generating one is dropped
-                // when its result arrives
-                if (r.State is ResidencyState.Displayed or ResidencyState.Generating) continue;
-                if (!level.ContainsKey(r.C)) continue;
-                Evict(r);
-            }
+            if (_lvStage[n] == 0) { _lvPending++; _lvAge[n] = 0; }
+            _lvStage[n] = 1;        // a diff in progress restarts against the new box: the diff is idempotent
+            _lvCur[n] = 0;
+            _lvSnap[n] = null;
         }
     }
+
+    /// <summary>Continues the layout diff of every level that has one pending, lowest level first, within 35% of the budget.</summary>
+    private void RunLayout()
+    {
+        RunLayoutCore();
+        for (int n = 0; n < _levels; n++) if (_lvStage[n] != 0) _lvAge[n]++;
+    }
+
+    private void RunLayoutCore()
+    {
+        for (int n = 0; n < _levels; n++)
+        {
+            if (_lvStage[n] == 0) continue;
+            Dictionary<Int3, Rec> level = _recs[n];
+            if (_lvStage[n] == 1)
+            {
+                _layout.Footprint(n, out Int3 a, out Int3 b);
+                int dx = b.X - a.X, dy = b.Y - a.Y, total = dx * dy * (b.Z - a.Z);
+                int i = _lvCur[n];
+                for (; i < total; i++)
+                {
+                    if ((i & 63) == 63 && _lvAge[n] == 0 && !TimeLeft(0.35)) break;
+                    var c = new Int3(a.X + i % dx, a.Y + i / dx % dy, a.Z + i / (dx * dy));
+                    bool desired = !_layout.InHole(n, c);
+                    level.TryGetValue(c, out Rec? r);
+                    if (desired)
+                    {
+                        if (r == null) Create(n, c);
+                        else if (!r.Wanted) MakeWanted(r);
+                    }
+                    else if (r != null && r.Wanted) MakeUnwanted(r);
+                }
+                _lvCur[n] = i;
+                if (i < total) return;
+                // records outside the box: snapshot, then walk it
+                var snap = _lvSnap[n] ?? new List<Rec>();
+                snap.Clear();
+                foreach (Rec r in level.Values)
+                    if (!_layout.InFootprint(n, r.C)) snap.Add(r);
+                _lvSnap[n] = snap;
+                _lvStage[n] = 2;
+                _lvCur[n] = 0;
+            }
+            List<Rec> outside = _lvSnap[n]!;
+            int j = _lvCur[n];
+            for (; j < outside.Count; j++)
+            {
+                if ((j & 31) == 31 && _lvAge[n] == 0 && !TimeLeft(0.35)) break;
+                Rec r = outside[j];
+                if (!level.TryGetValue(r.C, out Rec? cur) || !ReferenceEquals(cur, r)) continue;
+                if (r.Wanted) MakeUnwanted(r);
+                // a displayed chunk stays until what covers it is ready (EvaluateDisplay), a generating one is dropped
+                // when its result arrives; the rest is evicted later, within the budget
+                if (r.State is ResidencyState.Displayed or ResidencyState.Generating) continue;
+                if (!level.ContainsKey(r.C)) continue;
+                _evictQ.Enqueue(r);
+            }
+            _lvCur[n] = j;
+            if (j < outside.Count) return;
+            outside.Clear();
+            _lvStage[n] = 0;
+            _lvPending--;
+        }
+    }
+
+    /// <summary>Evicts queued chunks with the time that is left (at least 16 per Update so the backlog cannot grow without bound).</summary>
+    private void DrainEvictions()
+    {
+        int done = 0;
+        int floor = 16 + _evictQ.Count / 4;      // the backlog shrinks geometrically even with no time left
+        while (_evictQ.Count > 0 && (done < floor || TimeLeft(1.0)))
+        {
+            Rec r = _evictQ.Dequeue();
+            done++;
+            if (!_recs[r.Lod].TryGetValue(r.C, out Rec? cur) || !ReferenceEquals(cur, r)) continue;
+            if (r.Wanted || r.State is ResidencyState.Displayed or ResidencyState.Generating or ResidencyState.Evicting || _layout.InFootprint(r.Lod, r.C)) continue;
+            Evict(r);
+        }
+    }
+
 
     private void Create(int lod, Int3 c)
     {
@@ -449,6 +607,7 @@ public sealed class ResidencyManager : IDisposable
 
     private void MakeWanted(Rec r)
     {
+        r.BlockedEpoch = -1;
         r.Wanted = true;
         _obsolete.Remove(r);
         switch (r.State)
@@ -490,6 +649,13 @@ public sealed class ResidencyManager : IDisposable
     }
 
     private void Evict(Rec r)
+    {
+        long t0 = Now();
+        EvictCore(r);
+        if (_prof) _phase[(int)ResidencyPhase.Evict] += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+    }
+
+    private void EvictCore(Rec r)
     {
         if (r.State == ResidencyState.Evicting) return;
         if (r.State >= ResidencyState.Installed && r.State != ResidencyState.Evicting) _vols[r.Lod].EvictChunk(r.C);
@@ -542,6 +708,13 @@ public sealed class ResidencyManager : IDisposable
 
     private void SortIfNeeded(int n)
     {
+        long t0 = Now();
+        SortIfNeededCore(n);
+        if (_prof) _phase[(int)ResidencyPhase.Sort] += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+    }
+
+    private void SortIfNeededCore(int n)
+    {
         var chunk = new Int3((int)MathF.Floor(_led.X / (32f * (1 << n))), (int)MathF.Floor(_led.Y / (32f * (1 << n))), (int)MathF.Floor(_led.Z / (32f * (1 << n))));
         bool moved = chunk != _lastSort[n];
         if (!_listDirty[n] && !(moved && (_ready[n].Count > 1 || _unprobed[n].Count > 1))) return;
@@ -553,6 +726,7 @@ public sealed class ResidencyManager : IDisposable
 
     private void ProbeAndDispatch()
     {
+        long t = Now();
         // stage A: uniform fast path, coarse levels first
         int probes = 0;
         for (int n = _levels - 1; n >= 0 && probes < _o.MaxUniformPerUpdate; n--)
@@ -562,6 +736,7 @@ public sealed class ResidencyManager : IDisposable
             SortIfNeeded(n);
             while (u.Head < u.L.Count && probes < _o.MaxUniformPerUpdate)
             {
+                if ((probes & 31) == 31 && !TimeLeft(0.6)) break;
                 Entry e = u.L[u.Head++];
                 if (!EntryValid(e)) continue;
                 probes++;
@@ -579,8 +754,10 @@ public sealed class ResidencyManager : IDisposable
                 }
             }
             u.Compact();
+            if (!TimeLeft(0.6)) break;
         }
 
+        Lap(ResidencyPhase.Uniform, ref t);
         // stage B: dispatch, coarse levels first
         for (int n = _levels - 1; n >= 0 && _inFlight < _o.MaxGeneratorJobs; n--)
         {
@@ -608,40 +785,46 @@ public sealed class ResidencyManager : IDisposable
                             Console.Error.WriteLine($"VoxelKit: generator failed for chunk {c} at level {lod}; it is empty. {e}");
                         Array.Clear(buf);
                     }
-                    _done.Enqueue(new GenDone(r, gen, buf));
+                    // pack on this worker: the main thread only publishes the finished payload
+                    SparseVolume.PreparedChunk prep = SparseVolume.Prepare(buf, _o.PackedStorage);
+                    _bufPool.Enqueue(buf);
+                    _done.Enqueue(new GenDone(r, gen, prep));
                 });
             }
             rd.Compact();
         }
+        Lap(ResidencyPhase.Dispatch, ref t);
     }
 
     private void ProcessGenerated()
     {
         int budget = _o.MaxInstallsPerUpdate;
+        int installed = 0;
         while (budget > 0 && _done.TryDequeue(out GenDone d))
         {
             _inFlight--;
             Rec r = d.Rec;
             bool valid = r.Gen == d.Gen && r.State == ResidencyState.Generating && _recs[r.Lod].TryGetValue(r.C, out Rec? cur) && ReferenceEquals(cur, r);
-            if (!valid) { _bufPool.Enqueue(d.Buf); StaleGenerationsDropped++; continue; }          // evicted or re-requested meanwhile
+            if (!valid) { StaleGenerationsDropped++; continue; }          // evicted or re-requested meanwhile
             if (!r.Wanted && !_layout.InFootprint(r.Lod, r.C))
             {
                 _recs[r.Lod].Remove(r.C);
                 r.State = ResidencyState.Evicting;
-                _bufPool.Enqueue(d.Buf);
                 StaleGenerationsDropped++;
                 continue;
             }
             budget--;
-            _vols[r.Lod].InstallChunk(r.C, d.Buf);
-            _bufPool.Enqueue(d.Buf);
+            _vols[r.Lod].InstallPrepared(r.C, d.Prep);
             OnInstalled(r);
+            // a few installs always go through; the rest wait for the share of the budget
+            if (++installed >= 4 && !TimeLeft(0.6)) break;
         }
     }
 
     private void OnInstalled(Rec r)
     {
         r.State = ResidencyState.Installed;
+        r.InstalledAt = _time;
         r.Air = _vols[r.Lod].IsChunkUniform(r.C, out byte id) && id == 0;
         if (r.Wanted && r.Air)
         {
@@ -653,35 +836,86 @@ public sealed class ResidencyManager : IDisposable
 
     // ------------------------------------------------------------------------------------------------ meshing
 
-    private int MeshPriority(Rec r)
+    private int MeshPriority(Rec r) => MeshPriorityAt(r.Lod, r.C);
+
+    private int MeshPriorityAt(int lod, Int3 c)
     {
-        double chunk = 1.0 / (1 << r.Lod) / 32.0;
-        double dx = (r.C.X + 0.5) - _led.X * chunk, dy = (r.C.Y + 0.5) - _led.Y * chunk, dz = (r.C.Z + 0.5) - _led.Z * chunk;
+        double chunk = 1.0 / (1 << lod) / 32.0;
+        double dx = (c.X + 0.5) - _led.X * chunk, dy = (c.Y + 0.5) - _led.Y * chunk, dz = (c.Z + 0.5) - _led.Z * chunk;
         double d2 = Math.Min(dx * dx + dy * dy + dz * dz, 1e6);
-        return (_levels - 1 - r.Lod) * 50_000_000 + (int)(d2 * 64);
+        return (_levels - 1 - lod) * 50_000_000 + (int)(d2 * 64);
+    }
+
+    private int MeshPriorityOfKey(Int3 key)
+    {
+        int lod = LodChunkSource.Decode(key, out Int3 c);
+        return MeshPriorityAt(lod, c);
     }
 
     private void RequestMesh(Rec r)
     {
         if (!r.MeshPending) { r.MeshPending = true; _meshPendingCount++; }
-        _sched.Request(LodChunkSource.Key(r.Lod, r.C), MeshPriority(r));
+        _reqKeys.Add(LodChunkSource.Key(r.Lod, r.C));      // flushed under one scheduler lock at the end of RequestMeshes
+        _reqPri.Add(MeshPriority(r));
+    }
+
+    /// <summary>True while a face neighbour of a never-meshed chunk is still on its way (requested or generating) and the wait
+    /// limit has not passed: meshing now would be redone when the neighbour's border arrives.</summary>
+    private bool WaitsForNeighbours(Rec r)
+    {
+        if (r.MeshCount != 0 || _o.MeshNeighbourWaitSeconds <= 0 || _time - r.InstalledAt >= _o.MeshNeighbourWaitSeconds) return false;
+        Dictionary<Int3, Rec> level = _recs[r.Lod];
+        Int3 c = r.C;
+        return Arriving(level, new Int3(c.X - 1, c.Y, c.Z)) || Arriving(level, new Int3(c.X + 1, c.Y, c.Z)) ||
+               Arriving(level, new Int3(c.X, c.Y - 1, c.Z)) || Arriving(level, new Int3(c.X, c.Y + 1, c.Z)) ||
+               Arriving(level, new Int3(c.X, c.Y, c.Z - 1)) || Arriving(level, new Int3(c.X, c.Y, c.Z + 1));
+    }
+
+    private static bool Arriving(Dictionary<Int3, Rec> level, Int3 c) =>
+        level.TryGetValue(c, out Rec? n) && n.Wanted && n.State is ResidencyState.Requested or ResidencyState.Generating;
+
+    /// <summary>Requests the mesh of a wanted, installed chunk, or parks it while neighbours are arriving.</summary>
+    private bool RequestOrWait(Rec r)
+    {
+        if (WaitsForNeighbours(r))
+        {
+            if (!r.Waiting) { r.Waiting = true; _waiting.Add(r); }
+            return false;
+        }
+        RequestMesh(r);
+        return true;
     }
 
     private void RequestMeshes()
     {
         int budget = _o.MaxMeshRequestsPerUpdate;
+        if (_waiting.Count > 0)
+        {
+            // parked chunks go once their neighbours are in (or the wait limit passed)
+            var keep = _waitSwap;
+            keep.Clear();
+            foreach (Rec r in _waiting)
+            {
+                if (!r.Waiting) continue;
+                if (!r.Wanted || r.State != ResidencyState.Installed || r.Air || !_recs[r.Lod].TryGetValue(r.C, out Rec? cur) || !ReferenceEquals(cur, r)) { r.Waiting = false; continue; }
+                if (budget > 0 && !WaitsForNeighbours(r)) { r.Waiting = false; RequestMesh(r); budget--; }
+                else keep.Add(r);
+            }
+            _waitSwap = _waiting;
+            _waiting = keep;
+        }
         while (budget > 0 && _needMesh.Count > 0)
         {
             Rec r = _needMesh.Dequeue();
-            if (!r.Wanted || r.State != ResidencyState.Installed || r.Air) continue;
-            RequestMesh(r);
-            budget--;
+            if (!r.Wanted || r.State != ResidencyState.Installed || r.Air || r.Waiting) continue;
+            if (RequestOrWait(r)) budget--;
         }
         // finest first is not needed here: the scheduler orders by priority
+        int taken = 0;
         for (int n = 0; n < _levels && budget > 0; n++)
         {
             SparseVolume v = _vols[n];
-            while (budget > 0 && v.TryDequeueDirty(out Int3 c))
+            while (budget > 0 && ((++taken & 63) != 0 || TimeLeft(0.85)) && v.TryDequeueDirty(out Int3 c))
             {
                 if (!_recs[n].TryGetValue(c, out Rec? r) || r.State < ResidencyState.Installed || r.State == ResidencyState.Evicting) continue;
                 bool air = v.IsChunkUniform(c, out byte id) && id == 0;
@@ -694,9 +928,15 @@ public sealed class ResidencyManager : IDisposable
                     if (r.State == ResidencyState.Displayed && r.Visible) { _events.Add(new DisplayEvent(false, r.C, r.Lod, null)); r.Visible = false; }
                     continue;
                 }
-                RequestMesh(r);
-                budget--;
+                if (r.Waiting) continue;
+                if (RequestOrWait(r)) budget--;
             }
+        }
+        if (_reqKeys.Count > 0)
+        {
+            _sched.RequestBatch(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_reqKeys), System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_reqPri));
+            _reqKeys.Clear();
+            _reqPri.Clear();
         }
     }
 
@@ -731,6 +971,7 @@ public sealed class ResidencyManager : IDisposable
             return;
         }
         r.MeshPending = false;
+        _meshesAccepted++; if (r.MeshCount++ == 0) _chunksMeshed++;
         _meshPendingCount--;
         // the scheduler folds a request that arrived during the job into one result; a later change delivers another
         if (!r.Wanted) { _sched.Return(m); return; }   // retired, or an obsolete displayed chunk that keeps its old mesh until swapped out
@@ -781,6 +1022,7 @@ public sealed class ResidencyManager : IDisposable
 
     private void HideRec(Rec r)
     {
+        _hideEpoch[r.Lod]++;
         if (r.Visible) { _events.Add(new DisplayEvent(false, r.C, r.Lod, null)); r.Visible = false; }
         _obsolete.Remove(r);
         if (_layout.InFootprint(r.Lod, r.C)) r.State = ResidencyState.Installed;   // kept resident for when it is wanted again
@@ -879,12 +1121,16 @@ public sealed class ResidencyManager : IDisposable
         // 2. wanted, meshed chunks with nothing displayed above them show up
         if (_pendingShow.Count > 0)
         {
+            Span<int> above = stackalloc int[_levels + 1];
+            for (int m = _levels - 1; m >= 0; m--) above[m] = above[m + 1] + (m + 1 < _levels ? _hideEpoch[m + 1] : 0);
             _scratch.Clear();
             _scratch.AddRange(_pendingShow);
             foreach (Rec r in _scratch)
             {
                 if (!r.Wanted || r.State != ResidencyState.Meshed) { _pendingShow.Remove(r); continue; }
-                if (DisplayedAncestor(r)) continue;      // waits for its siblings (step 1 swaps them together)
+                int e = above[r.Lod];
+                if (r.BlockedEpoch == e) continue;       // still blocked: nothing above it was hidden since the last check
+                if (DisplayedAncestor(r)) { r.BlockedEpoch = e; continue; }      // waits for its siblings (step 1 swaps them together)
                 ShowRec(r);
             }
         }
@@ -894,45 +1140,94 @@ public sealed class ResidencyManager : IDisposable
 
     private void Rederive()
     {
+        // 1. publish finished jobs
+        int published = 0;
+        while (_rdDone.TryDequeue(out RederiveDone d))
+        {
+            int n = d.Key.Lod;
+            _rdInFlight[n]--;
+            _rdActive.Remove(d.Key);
+            _recs[n].TryGetValue(d.Key.C, out Rec? cur);
+            // valid when the chunk is still the one the job started from (resident record, or still no record at all)
+            bool same = d.Rec == null ? cur == null : ReferenceEquals(cur, d.Rec) && cur.State >= ResidencyState.Installed && cur.State != ResidencyState.Evicting;
+            if (d.Prep == null || !same || !_layout.InFootprint(n, d.Key.C))
+            {
+                if (d.Prep == null || same) { }       // nothing to publish
+                else _stale.Add(d.Key);                 // the chunk changed under the job: derive again from what is there now
+                continue;
+            }
+            _vols[n].InstallPrepared(d.Key.C, d.Prep);
+            Rec rec = d.Rec!;
+            if (d.Rec == null)
+            {
+                // kept resident (not wanted: it lies under finer levels) so the edit survives until it is needed
+                rec = new Rec { Lod = n, C = d.Key.C, Gen = _nextGen++, State = ResidencyState.Installed, Wanted = false, RequestedAt = _time, InstalledAt = _time };
+                _recs[n].Add(d.Key.C, rec);
+            }
+            rec.Air = _vols[n].IsChunkUniform(d.Key.C, out byte id) && id == 0;
+            if (++published >= 4 && !TimeLeft(0.7)) break;
+        }
+
         if (_stale.Count == 0) return;
+        // 2. start jobs, lowest level first: a level starts only when every level below is done and published
         int budget = _o.MaxRederivePerUpdate;
         for (int n = 1; n < _levels && budget > 0; n++)
         {
+            if (_rdInFlight[n - 1] > 0) return;      // level n reads level n-1: wait for its jobs
             ChunkKey[] keys = _stale.Where(k => k.Lod == n).ToArray();
             if (keys.Length == 0) continue;
             SparseVolume child = _vols[n - 1];
             foreach (ChunkKey k in keys)
             {
-                if (budget <= 0) return;      // lower levels first: a level is only started when the one below is done
+                if (budget <= 0) return;
+                if (_rdActive.Contains(k)) continue;      // one job per chunk at a time; the next edit is picked up afterwards
                 if (!_layout.InFootprint(n, k.C)) { _stale.Remove(k); continue; }
                 _recs[n].TryGetValue(k.C, out Rec? rec);
                 if (rec != null && rec.State is ResidencyState.Requested or ResidencyState.Generating) continue;   // retried once installed
 
-                // the parent's current data: resident chunk, or the generator's (main thread, once per edited ancestor)
                 bool any = false;
                 for (int i = 0; i < 8 && !any; i++)
                     any = child.IsResident(new Int3((k.C.X << 1) | (i & 1), (k.C.Y << 1) | ((i >> 1) & 1), (k.C.Z << 1) | (i >> 2)));
                 _stale.Remove(k);
                 if (!any) continue;
-                if (rec == null) _gen.Generate(k.C, n, _rederive);
-                else if (!_vols[n].ReadChunk(k.C, _rederive)) continue;
-                for (int i = 0; i < 8; i++)
-                {
-                    var cc = new Int3((k.C.X << 1) | (i & 1), (k.C.Y << 1) | ((i >> 1) & 1), (k.C.Z << 1) | (i >> 2));
-                    if (!child.ReadChunk(cc, _childBuf)) continue;
-                    LodDownsample.DownsampleInto(_childBuf, _rederive, (i & 1) * 16, ((i >> 1) & 1) * 16, (i >> 2) * 16);
-                }
-                _vols[n].InstallChunk(k.C, _rederive);
-                if (rec == null)
-                {
-                    // kept resident (not wanted: it lies under finer levels) so the edit survives until it is needed
-                    rec = new Rec { Lod = n, C = k.C, Gen = _nextGen++, State = ResidencyState.Installed, Wanted = false, RequestedAt = _time };
-                    _recs[n].Add(k.C, rec);
-                }
-                rec.Air = _vols[n].IsChunkUniform(k.C, out byte id) && id == 0;
+                _rdActive.Add(k);
+                _rdInFlight[n]++;
                 budget--;
+                SparseVolume childVol = child, parentVol = _vols[n];
+                ChunkKey key = k;
+                bool packed = _o.PackedStorage;
+                // the parent's current data (resident chunk, or the generator's when it was not resident), then each resident
+                // child downsampled into its octant: all on a worker, the main thread only publishes
+                _exec.Post(() =>
+                {
+                    SparseVolume.PreparedChunk? prep = null;
+                    try
+                    {
+                        var parent = new byte[VoxelVolume.ChunkVolume];
+                        var childBuf = new byte[VoxelVolume.ChunkVolume];
+                        bool ok = true;
+                        if (rec == null) _gen.Generate(key.C, key.Lod, parent);
+                        else ok = parentVol.ReadChunk(key.C, parent);
+                        if (ok)
+                        {
+                            for (int i = 0; i < 8; i++)
+                            {
+                                var cc = new Int3((key.C.X << 1) | (i & 1), (key.C.Y << 1) | ((i >> 1) & 1), (key.C.Z << 1) | (i >> 2));
+                                if (!childVol.ReadChunk(cc, childBuf)) continue;
+                                LodDownsample.DownsampleInto(childBuf, parent, (i & 1) * 16, ((i >> 1) & 1) * 16, (i >> 2) * 16);
+                            }
+                            prep = SparseVolume.Prepare(parent, packed);
+                        }
+                    }
+                    catch (Exception e)
+                    {
+                        if (Interlocked.Exchange(ref _faultReported, 1) == 0)
+                            Console.Error.WriteLine($"VoxelKit: re-deriving chunk {key.C} at level {key.Lod} failed. {e}");
+                    }
+                    _rdDone.Enqueue(new RederiveDone(key, rec, prep));
+                });
             }
-            if (_stale.Any(k => k.Lod == n)) return;
+            if (_stale.Any(k => k.Lod == n) || _rdInFlight[n] > 0) return;
         }
     }
 

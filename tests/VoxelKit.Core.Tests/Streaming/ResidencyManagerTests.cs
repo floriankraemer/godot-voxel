@@ -41,7 +41,7 @@ public class ResidencyManagerTests
 
     private static HeightmapGenerator Gen() => new() { Seed = 5, BaseHeight = 64, Amplitude = 40, Frequency = 1f / 128f };
 
-    private static ResidencyOptions Opts(ManualExecutor? ex = null, int levels = 4, Func<int, Int3, bool>? hook = null) => new()
+    private static ResidencyOptions Opts(ManualExecutor? ex = null, int levels = 4, Func<int, Int3, bool>? hook = null, float budgetMs = 1.5f, float neighbourWait = 0.5f) => new()
     {
         Clipmap = new ClipmapOptions { Levels = levels, RadiusH = 4, RadiusV = 4 },
         VoxelSize = Vs,
@@ -49,6 +49,8 @@ public class ResidencyManagerTests
         Executor = ex,
         AcceptMeshHook = hook,
         MaxGeneratorJobs = 64,
+        UpdateBudgetMs = budgetMs,
+        MeshNeighbourWaitSeconds = neighbourWait,
     };
 
     private static Vector3 At(double voxelsX, double voxelsY, double voxelsZ) => new((float)(voxelsX * Vs), (float)(voxelsY * Vs), (float)(voxelsZ * Vs));
@@ -100,7 +102,12 @@ public class ResidencyManagerTests
     }
 
     [Fact]
-    public void Displayed_ChunksNeverOverlap_AndNoPointEverLosesCoverage_WhileFlyingAndTeleporting()
+    public void Displayed_ChunksNeverOverlap_AndNoPointEverLosesCoverage_WhileFlyingAndTeleporting() => FlyAndTeleport(1.5f);
+
+    [Fact]
+    public void TinyUpdateBudget_StillNoHolesOrOverlap_AndWorkResumesNextFrame() => FlyAndTeleport(0.0005f);
+
+    private static void FlyAndTeleport(float budgetMs)
     {
         var ex = new ManualExecutor();
         var rng = new System.Random(11);
@@ -113,7 +120,7 @@ public class ResidencyManagerTests
             held.Remove((lod, c));
             return true;
         }
-        using var m = new ResidencyManager(Gen(), Pal, Opts(ex, hook: Hook));
+        using var m = new ResidencyManager(Gen(), Pal, Opts(ex, hook: Hook, budgetMs: budgetMs));
 
         // fixed sample points around the whole route
         var pts = new List<(long x, long y, long z)>();
@@ -303,10 +310,107 @@ public class ResidencyManagerTests
         m.Volume(0).Set(bx + 5, by + 6, bz + 8, 9);
         m.Volume(0).Set(bx + 10, by + 6, bz + 8, 9);
         m.NotifyEdited(chunk);
-        for (int i = 0; i < 10; i++) m.Update(f, default, 0.016f);
+        Pump(m, ex, f, default, () => m.Settled);      // re-deriving runs on the generator executor
         Assert.Equal(9, m.Volume(1).Get((bx + 4) / 2, (by + 6) / 2, (bz + 8) / 2));
         Assert.Equal(0, m.Volume(1).Get((bx + 10) / 2, (by + 6) / 2, (bz + 8) / 2));
         // the next level up sees only one solid child cell of its 8: empty
         Assert.Equal(0, m.Volume(2).Get((bx + 4) / 4, (by + 6) / 4, (bz + 8) / 4));
+    }
+
+    [Fact]
+    public void TinyBudget_SettlesAndMatchesTheUnbudgetedDisplaySet()
+    {
+        var ex1 = new ManualExecutor();
+        var ex2 = new ManualExecutor();
+        using var a = new ResidencyManager(Gen(), Pal, Opts(ex1, budgetMs: 0));
+        using var b = new ResidencyManager(Gen(), Pal, Opts(ex2, budgetMs: 0.0005f));
+        Vector3 f = At(500, 70, 500);
+        Pump(a, ex1, f, default, () => a.Settled && a.Layout.Initialised);
+        Pump(b, ex2, f, default, () => b.Settled && b.Layout.Initialised);
+        var sa = new HashSet<(int, Int3)>();
+        var sb = new HashSet<(int, Int3)>();
+        a.ForEachDisplayed((l, c) => sa.Add((l, c)));
+        b.ForEachDisplayed((l, c) => sb.Add((l, c)));
+        Assert.NotEmpty(sa);
+        Assert.True(sa.SetEquals(sb), "a tiny budget changes how fast the display set is reached, not what it is");
+        Assert.Equal(a.GetStats().Records, b.GetStats().Records);
+    }
+
+    [Fact]
+    public void TinyBudget_EvictionBacklogDrains_AfterALongJump()
+    {
+        var ex = new ManualExecutor();
+        using var m = new ResidencyManager(Gen(), Pal, Opts(ex, budgetMs: 0.0005f));
+        Pump(m, ex, At(500, 70, 500), default, () => m.Settled && m.Layout.Initialised);
+        Vector3 far = At(40000, 70, 40000);
+        Pump(m, ex, far, default, () => m.Settled && m.Layout.InFootprint(0, ClipmapLayout.ChunkOfVoxel(40000, 70, 40000, 0)));
+        for (int n = 0; n < 4; n++)
+            foreach (Int3 c in m.Volume(n).ResidentChunks()) Assert.True(m.Layout.InFootprint(n, c), $"left over at level {n} {c}");
+        Assert.Equal(0, m.GetStats().EvictBacklog);
+    }
+
+    [Fact]
+    public void Rederive_RunsOnTheExecutor_NotOnTheCallingThread()
+    {
+        var ex = new ManualExecutor();
+        using var m = new ResidencyManager(Gen(), Pal, Opts(ex));
+        Vector3 f = At(500, 70, 500);
+        Pump(m, ex, f, default, () => m.Settled && m.Layout.Initialised);
+        Int3 c0 = m.Layout.Centre(0);
+        var chunk = new Int3(c0.X, c0.Y + 3, c0.Z);
+        int bx = chunk.X * 32, by = chunk.Y * 32, bz = chunk.Z * 32;
+        m.Volume(0).Set(bx + 4, by + 6, bz + 8, 9);
+        m.Volume(0).Set(bx + 5, by + 6, bz + 8, 9);
+        m.NotifyEdited(chunk);
+        for (int i = 0; i < 5; i++) m.Update(f, default, 0.016f);
+        Assert.Equal(0, m.Volume(1).Get((bx + 4) / 2, (by + 6) / 2, (bz + 8) / 2));     // job queued, not run
+        Assert.NotEmpty(ex.Queue);
+        Assert.False(m.Settled);
+        Pump(m, ex, f, default, () => m.Settled);
+        Assert.Equal(9, m.Volume(1).Get((bx + 4) / 2, (by + 6) / 2, (bz + 8) / 2));
+    }
+
+    [Fact]
+    public void WaitingForNeighbours_MeshesLessOften_AndNeverStalls()
+    {
+        int Run(float wait)
+        {
+            var ex = new ManualExecutor();
+            using var m = new ResidencyManager(Gen(), Pal, Opts(ex, neighbourWait: wait));
+            var rng = new System.Random(3);
+            Vector3 f = At(500, 70, 500);
+            // generation finishes a few chunks per frame in random order: neighbours arrive one after the other
+            for (int i = 0; i < 4000 && !(m.Settled && m.Layout.Initialised); i++)
+            {
+                ex.RunSome(6, rng);
+                m.Update(f, default, 0.016f);
+                Thread.Sleep(1);
+            }
+            Assert.True(m.Settled, "did not settle");
+            return m.GetStats().MeshesAccepted;
+        }
+        int without = Run(0);
+        int with = Run(100f);       // never times out: only neighbour arrival releases a chunk
+        Assert.True(with < without, $"with the rule {with} meshes, without {without}");
+    }
+
+    [Fact]
+    public void RederiveOfAnEvictedParent_IsDroppedNotInstalled()
+    {
+        var ex = new ManualExecutor();
+        using var m = new ResidencyManager(Gen(), Pal, Opts(ex));
+        Pump(m, ex, At(500, 70, 500), default, () => m.Settled && m.Layout.Initialised);
+        Int3 c0 = m.Layout.Centre(0);
+        var chunk = new Int3(c0.X, c0.Y + 3, c0.Z);
+        m.Volume(0).Set(chunk.X * 32 + 4, chunk.Y * 32 + 6, chunk.Z * 32 + 8, 9);
+        m.NotifyEdited(chunk);
+        for (int i = 0; i < 3; i++) m.Update(At(500, 70, 500), default, 0.016f);
+        // jump away before the job runs, then run it
+        Vector3 far = At(40000, 70, 40000);
+        for (int i = 0; i < 3; i++) m.Update(far, default, 0.016f);
+        ex.RunAll();
+        Pump(m, ex, far, default, () => m.Settled && m.Layout.InFootprint(0, ClipmapLayout.ChunkOfVoxel(40000, 70, 40000, 0)));
+        for (int n = 0; n < 4; n++)
+            foreach (Int3 c in m.Volume(n).ResidentChunks()) Assert.True(m.Layout.InFootprint(n, c), $"leak at level {n} {c}");
     }
 }

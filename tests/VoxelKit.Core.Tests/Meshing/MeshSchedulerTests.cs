@@ -418,6 +418,38 @@ public class MeshSchedulerTests
     }
 
     [Fact]
+    public void ReprioritizeWithKeyFunction_AndRequestBatch_OrderLikeTheVectorOverload()
+    {
+        var v = VolumeWithOneVoxelPerChunk(8, 8, 4);
+        using var s = new MeshScheduler(v, Pal, 1f, 1);
+        var far = new System.Numerics.Vector3(0.5f, 0.5f, 0.5f);
+        var focus = new System.Numerics.Vector3(7.5f, 7.5f, 3.5f);
+        var keys = new List<Int3>();
+        var pri = new List<int>();
+        for (int z = 0; z < 4; z++) for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++)
+        {
+            keys.Add(new Int3(x, y, z));
+            pri.Add(MeshScheduler.PriorityOf(new Int3(x, y, z), far));
+        }
+        s.RequestBatch(keys.ToArray(), pri.ToArray());
+        TestData.WaitUntil(() => s.Pending == 256, "all pending", 5000);
+        Thread.Sleep(300);
+        s.Reprioritize(c => MeshScheduler.PriorityOf(c, focus));
+
+        var order = new List<Int3>();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (order.Count < 256)
+        {
+            if (s.TryTakeResult(out var c, out var d)) { order.Add(c); s.Return(d); continue; }
+            if (sw.ElapsedMilliseconds > 15000) Assert.Fail("timeout");
+            Thread.Sleep(1);
+        }
+        Assert.Equal(256, order.Distinct().Count());
+        var tail = order.Skip(MeshScheduler.ReadyMeshLimit + 2).Select(c => MeshScheduler.PriorityOf(c, focus)).ToList();
+        for (int i = 1; i < tail.Count; i++) Assert.True(tail[i - 1] <= tail[i], $"order broken at {i}");
+    }
+
+    [Fact]
     public void Reprioritize_ConcurrentWithRequestsAndCompletion_LosesAndDuplicatesNothing()
     {
         var v = VolumeWithOneVoxelPerChunk(6, 6, 6);

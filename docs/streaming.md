@@ -147,7 +147,7 @@ is within 1.5 of its own chunks of it; level 0 recentres every 2 chunks of trave
 hole stay resident (not meshed) until they leave the box, so the trailing edge does not regenerate them. Priority is coarse
 levels first (no holes at the horizon), then distance from `focus + velocity * LeadSeconds` (clamped to `MaxLeadMetres`),
 with an aging boost. Per-Update budgets: `MaxUniformPerUpdate`, `MaxInstallsPerUpdate`, `MaxGeneratorJobs` in flight,
-`MaxMeshRequestsPerUpdate`.
+`MaxMeshRequestsPerUpdate`, and the time budget `UpdateBudgetMs` (see Frame budget).
 
 **Uniform chunks** (`IVoxelGenerator.TryGetUniform`) are installed on the main thread without a job; the stores use
 `MissingNeighbor.Solid`, so sky chunks are installed as uniform air and a missing neighbour (a hole, the outer edge) adds no
@@ -176,10 +176,62 @@ level-n chunk at `chunk * 32 * 2^n * VoxelSize` and scale it by 2^n.
 re-derived lazily, lowest level first, `MaxRederivePerUpdate` per Update: each resident child is downsampled into its octant of
 the parent by `LodDownsample` (a parent cell is solid when at least 2 of its 8 child cells are solid; its material is the most
 common solid child material, ties to the lowest id); octants without a resident child keep the parent's data, taken from the
-generator (on the main thread, once) when the parent was not resident. A parent that is evicted later is regenerated without
+generator (in the re-derive job on the executor) when the parent was not resident. A parent that is evicted later is regenerated without
 the edit until the persistence step feeds saved children back in.
 
-**Measured** (`dotnet run -c Release --project tools/VoxelKit.Bench`, 16 cores, `HeightmapGenerator`, 0.08 m voxels,
+**Frame budget.** `ResidencyOptions.UpdateBudgetMs` (default 1.5, 0 = unlimited) bounds the work of one `Update`. The stages stop at a share
+of the budget and resume next frame: the layout diff (35%; scans each recentred level's box in slices, then the records outside
+it; a diff that is already a frame old runs to completion, so it cannot starve), installs and uniform probes (60%), mesh requests
+(85%; one batched `MeshScheduler.RequestBatch` call under a single lock). Every stage makes some progress per `Update`, so a tiny
+budget only slows streaming down. Display decisions wait until the layout diff is complete (a half-applied diff could show a
+coarse chunk next to its still-displayed children); the swap evaluation itself is atomic and not sliced, and over budget it
+waits at most one `Update`. **Eviction** is queued by the layout diff and drained last, with the time that is left but at least
+`16 + backlog / 4` per `Update`, so the backlog shrinks geometrically and memory stays bounded. `SparseVolume.Reserve` pre-sizes each
+level's table from the layout (no growth on a hot frame).
+
+**Off the main thread.** A generator job packs its chunk (`SparseVolume.Prepare`: uniform detection, palette and bit packing)
+and the main thread only publishes it (`InstallPrepared`). Re-deriving a parent after `NotifyEdited` is a job on the same
+executor (generate the parent if it is not resident, downsample the resident children, pack); the main thread publishes the
+result if the parent is still the one the job started from, otherwise the chunk is derived again. One job per chunk at a time, and a
+level starts only when the levels below are done, as before. **This changes when an edit's ancestors update**: they appear after the
+job has run, so a test or a game that wants them synchronously pumps `Update` until `Settled`.
+
+**Mesh priority.** When the focus crosses a level-0 chunk the manager calls `MeshScheduler.Reprioritize(Func<Int3,int>)`, so queued mesh
+jobs follow the camera (the keyed overload is for sources whose keys are not plain chunk coordinates). Mesher worker threads run
+below normal priority, like the generator threads.
+
+**Neighbours before the first mesh.** A chunk that has never been meshed waits while a face neighbour of its level is still
+requested or generating (`MeshNeighbourWaitSeconds`, default 0.25 s, 0 = off), instead of being meshed again when each neighbour arrives.
+Measured: about 20% fewer mesh jobs at 50 m/s, no change in the displayed count; at 300 m/s generation is the limit and the rule
+neither helps nor hurts.
+
+**Profiling.** `ResidencyOptions.ProfilePhases` makes `ResidencyManager.PhaseTicks` report Stopwatch ticks per `ResidencyPhase`
+(Layout, Evict, Sort, Uniform, Dispatch, Install, Rederive, MeshRequest, TakeMeshes, Display; Sort and Evict are also part of
+the phase that called them). `dotnet run -c Release --project tools/VoxelKit.Bench -- --residency` prints the split of the p50,
+p99 and five worst frames, with thread CPU cycles, GC pause and allocation of each, and a 500 us spin as a control for OS jitter.
+`ResidencyStats` also has `MeshesAccepted`, `ChunksMeshed` (their ratio is remeshes per chunk), `StaleMeshes`, `WaitingToShow`,
+`Obsolete`, `EvictBacklog`, `WaitingForNeighbours`.
+
+**What limits the tail.** The long frames of the old numbers (one 15 to 19 ms spike at 50 m/s) were not work in `Update`: the thread had
+used 2 to 6 M cycles (about 1 ms) while 12 to 17 ms passed. They are GC pauses (gen0 and gen1 collections of 7 to 15 ms,
+1 to 2% of the frames; the mesher decodes a 32 KB array per resident chunk it reads and the heap holds 20 000 live chunks) and
+OS descheduling (the control spin overshoots by up to 9 ms on a busy desktop). With the default GC settings p99 is therefore a
+GC pause. Settings that remove most of it, in the game's runtime config: `System.GC.Concurrent=false` and a larger gen0 budget
+(`DOTNET_GCgen0size=0x10000000`, or `GCgen0size` in `runtimeconfig.json`). On the test machine this gives p99 1.4 ms at 50 m/s and 2.9 ms at 300 m/s;
+the worst frame stays at one GC or scheduler hiccup.
+
+**Measured** (`dotnet run -c Release --project tools/VoxelKit.Bench -- --residency`, 16 cores, `HeightmapGenerator`, 0.08 m voxels,
+9 levels, 3700 frames at 60 Hz; before = Phase 2.3a, after = this change, default GC / tuned GC):
+
+| | before | after (default GC) | after (concurrent GC off, gen0 256 MB) |
+|---|---|---|---|
+| Update median, 50 m/s | 0.68 ms | 0.35 ms | 0.36 ms |
+| Update p99 / max, 50 m/s | 7.2 / 15 ms | 6.2 / 12 ms | 1.4 / 25 ms |
+| Update median, 300 m/s | 2.03 ms | 1.58 ms | 1.59 ms |
+| Update p99 / max, 300 m/s | 9.8 / 19 ms | 9.4 / 16 ms | 2.9 / 34 ms |
+| Cold start to full display | 567 to 610 ms | 590 to 660 ms (run to run noise) | 587 ms |
+| Remeshes per chunk, 50 / 300 m/s | 2.49 / 1.56 | 2.14 / 1.66 | 2.14 / 1.65 |
+| Main-thread allocation per Update, 50 / 300 m/s | 130 / 224 KB | 23 / 121 KB | |
+
+Resident chunks at 300 m/s stay about 19 000. A stationary `Update` is about 1 us.
 9 levels): cold start to full display of a stationary focus 165 to 185 ms (16 384 chunks, 2048 at level 0 and 1792 on each
-other level, mostly uniform sky or rock); `Update` 1 us when idle, median 0.7 ms at 50 m/s and 2.2 ms at 300 m/s
-(p99 10 ms); about 20 000 resident chunks and 33 MB of chunk payload while flying at 300 m/s.
