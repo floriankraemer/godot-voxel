@@ -91,6 +91,7 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource, IReadEpochSource,
         public uint Version;            // sequence lock, accessed with Volatile
         public Payload Payload;         // replaced with Volatile.Write
         public bool Dirty;              // writer only
+        public byte Why;                // writer only, diagnostics: DirtyWhy bits collected since the chunk was last dequeued
         public bool Dead;               // writer only
         public uint Open;               // IChunkSource.OpenFaces: written by the writer inside a version window, read with Volatile
         public Slot(int x, int y, int z, uint version, Payload payload) { X = x; Y = y; Z = z; Version = version; Payload = payload; }
@@ -98,7 +99,7 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource, IReadEpochSource,
         /// <summary>Writer thread, pooled volumes: a slot that left the table and passed the reclaim grace starts a new life.</summary>
         public void Reinit(int x, int y, int z, uint version, Payload payload)
         {
-            X = x; Y = y; Z = z; Version = version; Payload = payload; Dirty = false; Dead = false; Open = 0;
+            X = x; Y = y; Z = z; Version = version; Payload = payload; Dirty = false; Why = 0; Dead = false; Open = 0;
         }
     }
 
@@ -318,7 +319,7 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource, IReadEpochSource,
         Volatile.Write(ref ver, ver + 1);
         Volatile.Write(ref s.Open, mask);
         Volatile.Write(ref ver, ver + 1);
-        if (markDirty) MarkDirty(s);
+        if (markDirty) MarkDirty(s, DirtyOpenFaces);
         return true;
     }
 
@@ -421,7 +422,7 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource, IReadEpochSource,
             if (old == 0) p.Solid++;
             else if (id == 0) p.Solid--;
             Volatile.Write(ref ver, ver + 1);
-            MarkDirty(s);
+            MarkDirty(s, DirtyEdit);
         }
         else
         {
@@ -432,7 +433,7 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource, IReadEpochSource,
             if (old == 0) p.Solid++;
             else if (id == 0) p.Solid--;
             Bump();
-            DirtyHood();
+            DirtyHood(DirtyEdit, DirtyEdit, null);
         }
     }
 
@@ -554,12 +555,12 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource, IReadEpochSource,
             _evicted.Remove(chunk);
             if (v0 > _maxVersionSeen) _maxVersionSeen = v0;
             _hood[_hoodN++] = s; // dirty the new chunk too (its own version is already even)
-            DirtyHood();
+            DirtyHood(DirtySelfInstall, DirtyNeighbourInstall, s);
             Bump(_hoodN - 1);
             return;
         }
         Bump();
-        DirtyHood();
+        DirtyHood(DirtySelfInstall, DirtyNeighbourInstall, s);
     }
 
     /// <summary>Removes a chunk (writer thread). Its last version is remembered so a reinstall continues above it.
@@ -588,7 +589,7 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource, IReadEpochSource,
         }
         _evicted[chunk] = v;
         // the evicted chunk is in the hood (self); do not queue it
-        for (int i = 0; i < _hoodN; i++) if (!ReferenceEquals(_hood[i], s)) MarkDirty(_hood[i]!);
+        for (int i = 0; i < _hoodN; i++) if (!ReferenceEquals(_hood[i], s)) MarkDirty(_hood[i]!, FaceAdjacent(_hood[i]!, s) ? DirtyNeighbourEvict : DirtyDiagonalEvict);
     }
 
     private uint StartVersion(Int3 chunk)
@@ -602,7 +603,16 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource, IReadEpochSource,
 
     /// <summary>Takes one chunk out of the dirty set (writer thread). A chunk written many times appears once; an evicted
     /// chunk never. Order is unspecified. Returns false when empty.</summary>
-    public bool TryDequeueDirty(out Int3 chunk)
+    public bool TryDequeueDirty(out Int3 chunk) => TryDequeueDirty(out chunk, out _);
+
+    /// <summary>Diagnostics: why a chunk is in the dirty set (bits, collected until it is dequeued).</summary>
+    internal const byte DirtySelfInstall = 1, DirtyNeighbourInstall = 2, DirtyNeighbourEvict = 4, DirtyOpenFaces = 8, DirtyEdit = 16,
+        DirtyDiagonalInstall = 32, DirtyDiagonalEvict = 64;      // Neighbour* = a face neighbour, Diagonal* = an edge or corner neighbour
+
+    private static bool FaceAdjacent(Slot a, Slot b) => Math.Abs(a.X - b.X) + Math.Abs(a.Y - b.Y) + Math.Abs(a.Z - b.Z) == 1;
+
+    /// <summary>As <see cref="TryDequeueDirty(out Int3)"/>, also giving the reasons (Dirty* bits) the chunk was marked for.</summary>
+    internal bool TryDequeueDirty(out Int3 chunk, out byte why)
     {
         while (_dirtyStack.Count > 0)
         {
@@ -610,28 +620,40 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource, IReadEpochSource,
             _dirtyStack.RemoveAt(_dirtyStack.Count - 1);
             if (s.Dead || !s.Dirty) continue;
             s.Dirty = false;
+            why = s.Why;
+            s.Why = 0;
             _dirtyCount--;
             chunk = new Int3(s.X, s.Y, s.Z);
             return true;
         }
         chunk = default;
+        why = 0;
         return false;
     }
 
     /// <summary>Number of resident chunks waiting in the dirty set.</summary>
     public int DirtyCount => _dirtyCount;
 
-    private void MarkDirty(Slot s)
+    private void MarkDirty(Slot s, byte why)
     {
-        if (s.Dirty || s.Dead) return;
+        if (s.Dead) return;
+        s.Why |= why;
+        if (s.Dirty) return;
         s.Dirty = true;
         _dirtyCount++;
         _dirtyStack.Add(s);
     }
 
-    private void DirtyHood()
+    /// <summary>Marks the gathered neighbourhood dirty: <paramref name="self"/> (when in it) for <paramref name="whySelf"/>, the others for <paramref name="whyOthers"/>.</summary>
+    private void DirtyHood(byte whySelf, byte whyOthers, Slot? self)
     {
-        for (int i = 0; i < _hoodN; i++) MarkDirty(_hood[i]!);
+        for (int i = 0; i < _hoodN; i++)
+        {
+            Slot h = _hood[i]!;
+            byte why = ReferenceEquals(h, self) ? whySelf : whyOthers;
+            if (why == DirtyNeighbourInstall && self != null && !FaceAdjacent(h, self)) why = DirtyDiagonalInstall;
+            MarkDirty(h, why);
+        }
     }
 
     // ================================================================ version windows (writer)

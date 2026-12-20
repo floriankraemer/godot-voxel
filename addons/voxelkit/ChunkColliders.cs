@@ -204,6 +204,9 @@ internal sealed class ChunkColliders
         _orderDirty = false;
     }
 
+    /// <summary>Experiment switch (docs/streaming-rootcause.md): a new body is put into the space last, with its shape and transform already set.</summary>
+    internal static bool DebugSpaceLast;
+
     private void Build(Int3 chunk, Vector3[] faces, int count, int[]? cellEnds, Transform3D worldXf)
     {
         if (cellEnds != null) { BuildSplit(chunk, faces, count, cellEnds, worldXf); return; }
@@ -221,14 +224,22 @@ internal sealed class ChunkColliders
             e.Shape = PhysicsServer3D.ConcavePolygonShapeCreate();
             e.Body = PhysicsServer3D.BodyCreate();
             PhysicsServer3D.BodySetMode(e.Body, PhysicsServer3D.BodyMode.Static);
-            PhysicsServer3D.BodySetSpace(e.Body, _space);
+            if (!DebugSpaceLast) PhysicsServer3D.BodySetSpace(e.Body, _space);
             PhysicsServer3D.BodySetCollisionLayer(e.Body, _layer);
             PhysicsServer3D.BodySetCollisionMask(e.Body, 0);
             PhysicsServer3D.BodyAttachObjectInstanceId(e.Body, _objectId);
             long a = VoxelKitStats.Now();
             PhysicsServer3D.ShapeSetData(e.Shape, data);
             shapeTicks += VoxelKitStats.Since(a);
+            long b0 = VoxelKitStats.Now();
             PhysicsServer3D.BodyAddShape(e.Body, e.Shape);
+            if (DebugSpaceLast)
+            {
+                // experiment: the body enters the space once, complete (transform set first), instead of entering empty and being rebuilt
+                PhysicsServer3D.BodySetState(e.Body, PhysicsServer3D.BodyState.Transform, Variant.From(ChunkRenderer.ChunkTransform(chunk, worldXf, _voxelSize)));
+                PhysicsServer3D.BodySetSpace(e.Body, _space);
+            }
+            if (b0 != 0) VoxelKitStats.ColliderAddTicks += VoxelKitStats.Since(b0);
         }
         else
         {

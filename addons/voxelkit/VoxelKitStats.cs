@@ -31,6 +31,8 @@ public static class VoxelKitStats
     public static long ColliderVariantTicks, ColliderShapeTicks, ColliderBodyTicks, ColliderSkipped;
     /// <summary>Ticks in ChunkColliders.Apply's nearest-first search (the scan of the pending dictionary).</summary>
     public static long ColliderPickTicks;
+    /// <summary>Root-cause instrumentation: ticks adding the shape of a new body (and, in the experiment, entering the space); part of <see cref="ColliderBodyTicks"/>.</summary>
+    public static long ColliderAddTicks;
     /// <summary>Ticks in the whole VoxelWorld._Process.</summary>
     public static long WorldProcessTicks;
     /// <summary>VoxelWorld._Process calls; and calls that stopped because the apply budget ran out.</summary>
@@ -56,19 +58,36 @@ public static class VoxelKitStats
     /// <summary>Streaming terrain: managed bytes the main thread allocated in the residency update, event application, colliders and the pre-draw upload.</summary>
     public static long TerrainAllocRes, TerrainAllocEv, TerrainAllocCol, TerrainAllocPre;
 
+    /// <summary>Root-cause instrumentation (docs/streaming-rootcause.md): ticks inside server calls made by the region renderer
+    /// (mesh clear / add surface / create + material / occupancy texture / instance create + params / frees), ticks making the native
+    /// byte arrays of a surface (Variant.CreateFrom + dictionary stores), ticks filling the occupancy scratch buffer, and call counts.</summary>
+    public static long SrvMeshClearTicks, SrvMeshAddTicks, SrvMeshMiscTicks, SrvTexTicks, SrvInstTicks, SrvFreeTicks, SurfaceVariantTicks, AoFillTicks;
+    public static long SrvMeshAdds, SrvTexUpdates, SrvCreates, SrvFrees, SrvSlowPathAdds;
+    /// <summary>Root-cause instrumentation: chunk shows (new or replaced copy) and hides applied to the renderers, vertices of shown chunks,
+    /// chunks and occupancy layers of the regions rebuilt.</summary>
+    public static long TerrainShows, TerrainHides, TerrainShowVerts, TerrainRebuiltChunks, TerrainAoWrites, TerrainShowsNew, TerrainShowNewVerts;
+    /// <summary>Root-cause instrumentation: Stopwatch timestamp at the end of the last renderer pre-draw callback (0 = none yet).</summary>
+    public static long LastPreDrawEndTs;
+    /// <summary>Root-cause instrumentation (RegionSurface.DebugShadowCopy): ticks assembling a region's bytes by copying per-chunk slices and rebasing indices.</summary>
+    public static long ShadowCopyTicks;
+
     /// <summary>Clears every counter (leaves <see cref="Enabled"/> alone).</summary>
     public static void Reset()
     {
         Applies = ApplyTicks = ArraysTicks = MeshServerTicks = FacesTicks = 0;
         Vertices = Indices = CollisionVertices = 0;
         Colliders = ColliderTicks = ColliderPickTicks = 0;
-        ColliderVariantTicks = ColliderShapeTicks = ColliderBodyTicks = ColliderSkipped = 0;
+        ColliderVariantTicks = ColliderShapeTicks = ColliderBodyTicks = ColliderSkipped = ColliderAddTicks = 0;
         WorldProcessTicks = WorldFrames = BudgetHits = StarvedFrames = 0;
         CullRuns = CullTicks = 0;
         TerrainFrames = TerrainTicks = TerrainResidencyTicks = TerrainEventTicks = TerrainColliderTicks = 0;
         TerrainPreDrawTicks = TerrainAtomicTicks = TerrainEncodeTicks = TerrainRebuilds = TerrainRebuiltVerts = 0;
         TerrainAoTicks = TerrainSameGeometry = TerrainAoOnly = 0; Array.Clear(TerrainRebuildsByLod); Array.Clear(TerrainVertsByLod);
         TerrainAllocRes = TerrainAllocEv = TerrainAllocCol = TerrainAllocPre = 0;
+        SrvMeshClearTicks = SrvMeshAddTicks = SrvMeshMiscTicks = SrvTexTicks = SrvInstTicks = SrvFreeTicks = SurfaceVariantTicks = AoFillTicks = 0;
+        SrvMeshAdds = SrvTexUpdates = SrvCreates = SrvFrees = SrvSlowPathAdds = 0;
+        ShadowCopyTicks = 0;
+        TerrainShows = TerrainHides = TerrainShowVerts = TerrainRebuiltChunks = TerrainAoWrites = TerrainShowsNew = TerrainShowNewVerts = 0;
     }
 
     /// <summary>Stopwatch ticks to milliseconds.</summary>

@@ -55,6 +55,163 @@ public partial class StreamTest : Node3D
     private Vector3 _selfPoint;
     private string _selfPath = "";
 
+    // ---- root-cause trace (docs/streaming-rootcause.md): one row of counters per flight frame, written as CSV with --csv=path ----
+    private string? _csv;
+    private readonly HashSet<string> _exps = new();
+    private readonly List<(string Name, Func<double> Get, bool Cumulative)> _cols = new();
+    private double[] _colPrev = [];
+    private readonly List<double[]> _rows = new();
+    private long _drawTicks;
+    private long _lastPreEndSeen;
+
+    /// <summary>--exp=a,b: measurement switches. strictaabb = bounds check as before the flat-region fix; slowpath = array upload path from the
+    /// first rebuild on; noevict / faceonly = skip re-meshes caused only by an evicted neighbour / by edge and corner neighbours.</summary>
+    private void ApplyExperiments()
+    {
+        RegionSurface.DebugStrictAabb = _exps.Contains("strictaabb");
+        RegionSurface.DebugArrayPathOnly = _exps.Contains("slowpath");
+        RegionSurface.DebugShadowCopy = _exps.Contains("shadowcopy");
+        ResidencyManager.ExpNoEvictRemesh = _exps.Contains("noevict");
+        ResidencyManager.ExpFaceOnlyRemesh = _exps.Contains("faceonly");
+        ResidencyManager.ExpClosed = _exps.Contains("closed");
+        ResidencyManager.ExpOpenMissing = _exps.Contains("openmissing");
+        ResidencyManager.ExpEvictCap = 0;
+        foreach (var e in _exps) if (e.StartsWith("evictcap")) ResidencyManager.ExpEvictCap = int.Parse(e[8..]);
+        ChunkColliders.DebugSpaceLast = _exps.Contains("spacelast");
+        ClipmapLayout.ExpMinLevel = 0;
+        foreach (var e in _exps) if (e.StartsWith("minlevel")) ClipmapLayout.ExpMinLevel = int.Parse(e[8..]);
+        if (_exps.Count > 0) GD.Print($"PERF | stream experiments: {string.Join(",", _exps)}");
+    }
+
+    private void OnPostDraw()
+    {
+        long pre = VoxelKitStats.LastPreDrawEndTs;
+        if (pre == 0 || pre == _lastPreEndSeen) return;
+        _lastPreEndSeen = pre;
+        _drawTicks += Stopwatch.GetTimestamp() - pre;
+    }
+
+    private void SetupTrace()
+    {
+        void C(string n, Func<double> g) => _cols.Add((n, g, true));
+        void A(string n, Func<double> g) => _cols.Add((n, g, false));
+        static double Ms(long t) => VoxelKitStats.Ms(t);
+        var rm = _terrain.Residency!;
+        C("res_ms", () => Ms(VoxelKitStats.TerrainResidencyTicks));
+        C("ev_ms", () => Ms(VoxelKitStats.TerrainEventTicks));
+        C("col_ms", () => Ms(VoxelKitStats.TerrainColliderTicks));
+        C("proc_ms", () => Ms(VoxelKitStats.TerrainTicks));
+        C("pre_ms", () => Ms(VoxelKitStats.TerrainPreDrawTicks));
+        C("atom_ms", () => Ms(VoxelKitStats.TerrainAtomicTicks));
+        C("draw_ms", () => Ms(_drawTicks));
+        C("gcpause_ms", () => GC.GetTotalPauseDuration().TotalMilliseconds);
+        C("gc0", () => GC.CollectionCount(0));
+        C("gc2", () => GC.CollectionCount(2));
+        C("alloc_kb", () => GC.GetAllocatedBytesForCurrentThread() / 1024.0);
+        A("recentre", () => rm.DebugRecentreMask);
+        A("events", () => rm.Events.Count);
+        C("shows", () => VoxelKitStats.TerrainShows);
+        C("shows_new", () => VoxelKitStats.TerrainShowsNew);
+        C("show_new_verts", () => VoxelKitStats.TerrainShowNewVerts);
+        C("hides", () => VoxelKitStats.TerrainHides);
+        C("show_verts", () => VoxelKitStats.TerrainShowVerts);
+        C("copy_ms", () => Ms(VoxelKitStats.ArraysTicks));
+        C("same_geo", () => VoxelKitStats.TerrainSameGeometry);
+        C("ao_only", () => VoxelKitStats.TerrainAoOnly);
+        C("rebuilds", () => VoxelKitStats.TerrainRebuilds);
+        C("rebuilt_chunks", () => VoxelKitStats.TerrainRebuiltChunks);
+        C("rebuilt_verts", () => VoxelKitStats.TerrainRebuiltVerts);
+        C("encode_ms", () => Ms(VoxelKitStats.TerrainEncodeTicks));
+        C("variant_ms", () => Ms(VoxelKitStats.SurfaceVariantTicks));
+        C("ao_ms", () => Ms(VoxelKitStats.TerrainAoTicks));
+        C("aofill_ms", () => Ms(VoxelKitStats.AoFillTicks));
+        C("srv_tex_ms", () => Ms(VoxelKitStats.SrvTexTicks));
+        C("srv_clear_ms", () => Ms(VoxelKitStats.SrvMeshClearTicks));
+        C("srv_add_ms", () => Ms(VoxelKitStats.SrvMeshAddTicks));
+        C("srv_misc_ms", () => Ms(VoxelKitStats.SrvMeshMiscTicks));
+        C("srv_inst_ms", () => Ms(VoxelKitStats.SrvInstTicks));
+        C("srv_free_ms", () => Ms(VoxelKitStats.SrvFreeTicks));
+        C("mesh_adds", () => VoxelKitStats.SrvMeshAdds);
+        C("slow_adds", () => VoxelKitStats.SrvSlowPathAdds);
+        C("tex_updates", () => VoxelKitStats.SrvTexUpdates);
+        C("creates", () => VoxelKitStats.SrvCreates);
+        C("frees", () => VoxelKitStats.SrvFrees);
+        C("colliders", () => VoxelKitStats.Colliders);
+        C("col_shape_ms", () => Ms(VoxelKitStats.ColliderShapeTicks));
+        C("col_skipped", () => VoxelKitStats.ColliderSkipped);
+        A("col_pending", () => _terrain.PendingChunks);
+        C("installs", () => rm.DebugInstalls);
+        C("uniform_installs", () => rm.DebugUniformInstalls);
+        C("evictions", () => rm.DebugEvictions);
+        C("mesh_requests", () => rm.DebugMeshRequests);
+        C("acc_first", () => rm.AcceptedFirst);
+        C("acc_repl_pending", () => rm.AcceptedReplacedPending);
+        C("acc_repl_displayed", () => rm.AcceptedReplacedDisplayed);
+        C("acc_unwanted", () => rm.AcceptedUnwanted);
+        C("seam_changes", () => rm.SeamMaskChanges);
+        if (_profile)
+            for (int i = 0; i < (int)ResidencyPhase.Count; i++)
+            {
+                int k = i;
+                A("ph_" + (ResidencyPhase)i, () => Ms(rm.PhaseTicks[k]));
+            }
+        _colPrev = new double[_cols.Count];
+        for (int i = 0; i < _cols.Count; i++) _colPrev[i] = _cols[i].Get();
+    }
+
+    private void TraceRow(double frameMs)
+    {
+        var row = new double[_cols.Count + 1];
+        row[0] = frameMs;
+        for (int i = 0; i < _cols.Count; i++)
+        {
+            double v = _cols[i].Get();
+            row[i + 1] = _cols[i].Cumulative ? v - _colPrev[i] : v;
+            _colPrev[i] = v;
+        }
+        _rows.Add(row);
+    }
+
+    private void WriteTrace()
+    {
+        if (_csv == null || _rows.Count == 0) return;
+        var sb = new System.Text.StringBuilder();
+        sb.Append("frame_ms");
+        foreach (var c in _cols) sb.Append(',').Append(c.Name);
+        sb.Append('\n');
+        foreach (var r in _rows)
+        {
+            for (int i = 0; i < r.Length; i++) { if (i > 0) sb.Append(','); sb.Append(r[i].ToString("0.####", CultureInfo.InvariantCulture)); }
+            sb.Append('\n');
+        }
+        File.WriteAllText(_csv, sb.ToString());
+        GD.Print($"PERF | stream trace: {_rows.Count} rows, {_cols.Count + 1} columns to {_csv}");
+    }
+
+    private string RemeshWhyLine()
+    {
+        var rm = _terrain.Residency;
+        if (rm == null) return "";
+        static string Bits(int w)
+        {
+            var p = new List<string>();
+            if ((w & 1) != 0) p.Add("self");
+            if ((w & 2) != 0) p.Add("faceInstall");
+            if ((w & 32) != 0) p.Add("diagInstall");
+            if ((w & 4) != 0) p.Add("faceEvict");
+            if ((w & 64) != 0) p.Add("diagEvict");
+            if ((w & 8) != 0) p.Add("seam");
+            if ((w & 16) != 0) p.Add("edit");
+            return p.Count == 0 ? "none" : string.Join("+", p);
+        }
+        var parts = Enumerable.Range(0, 128).Where(w => rm.DebugRemeshWhy[w] > 0).OrderByDescending(w => rm.DebugRemeshWhy[w])
+            .Select(w => $"{Bits(w)} {rm.DebugRemeshWhy[w]} ({rm.DebugRemeshWhyDisplayed[w]} displayed)");
+        var res = Enumerable.Range(0, 128).Where(w => rm.DebugRemeshResult[w] > 0).OrderByDescending(w => rm.DebugRemeshResult[w])
+            .Select(w => $"{Bits(w)} {rm.DebugRemeshResult[w]} (same {rm.DebugRemeshSame[w]}, empty {rm.DebugRemeshEmpty[w]})");
+        return "PERF | stream re-mesh requests of already meshed chunks by cause (flight): " + string.Join("; ", parts)
+            + "\nPERF | stream re-mesh results by cause (flight; same = identical geometry hash, empty = no faces before and after): " + string.Join("; ", res);
+    }
+
     public override void _Ready()
     {
         foreach (var a in OS.GetCmdlineUserArgs())
@@ -74,7 +231,10 @@ public partial class StreamTest : Node3D
             else if (a.StartsWith("--coarse-shift=")) _coarseShift = int.Parse(a[15..]);
             else if (a == "--selftest") _self = true;
             else if (a.StartsWith("--screenshot=")) _shot = a[13..];
+            else if (a.StartsWith("--csv=")) _csv = a[6..];
+            else if (a.StartsWith("--exp=")) foreach (var e in a[6..].Split(',')) _exps.Add(e);
         }
+        ApplyExperiments();
         VoxelKitStats.Enabled = true;
         if (_profile) { VoxelTerrain.DebugProfilePhases = true; StreamingAllocProbe.Enabled = true; }
         if (_allocTypes) _typeListener = new StreamAllocListener();
@@ -139,12 +299,17 @@ public partial class StreamTest : Node3D
             _flightStartTs = now;
             _gc0 = GC.CollectionCount(0); _gc1 = GC.CollectionCount(1); _gc2 = GC.CollectionCount(2);
             _alloc0 = GC.GetTotalAllocatedBytes();
+            _gcPause0 = GC.GetTotalPauseDuration().TotalMilliseconds;
             _mainAlloc0 = GC.GetAllocatedBytesForCurrentThread();
             if (_typeListener != null) lock (_typeListener.Bytes) { _typeListener.Bytes.Clear(); _typeListener.GcLog.Clear(); }
             StreamingAllocProbe.Reset();
             if (_terrain.Residency is { } rm0) { _meshes0 = rm0.GetStats().MeshesAccepted; _seamChanges0 = rm0.SeamMaskChanges; }
             VoxelKitStats.Reset();
             (_pRes, _pEv, _pCol, _pTot, _pPre, _pAtom) = (0, 0, 0, 0, 0, 0);
+            if (_terrain.Residency is { } rmw) { Array.Clear(rmw.DebugRemeshWhy); Array.Clear(rmw.DebugRemeshWhyDisplayed); Array.Clear(rmw.DebugRemeshResult); Array.Clear(rmw.DebugRemeshSame); Array.Clear(rmw.DebugRemeshEmpty); }
+            GD.Print($"PERF | stream flight start: direct encoding calibrated {RegionSurface.Calibrated} fast path {RegionSurface.FastPath}; compact calibrated {RegionSurfaceCompact.Calibrated} fast path {RegionSurfaceCompact.FastPath}");
+            RenderingServer.Singleton.Connect(RenderingServer.SignalName.FramePostDraw, Callable.From(OnPostDraw));
+            SetupTrace();
             return;
         }
 
@@ -157,6 +322,7 @@ public partial class StreamTest : Node3D
 
         if (_warmGc0 < 0 && _flown >= 10.0) { _warmGc0 = GC.CollectionCount(0); _warmGc2 = GC.CollectionCount(2); _warmAlloc = GC.GetTotalAllocatedBytes(); }
         _frameMs.Add(frameMs);
+        TraceRow(frameMs);
         _resMs.Add(VoxelKitStats.Ms(VoxelKitStats.TerrainResidencyTicks - _pRes));
         _evMs.Add(VoxelKitStats.Ms(VoxelKitStats.TerrainEventTicks - _pEv));
         _colMs.Add(VoxelKitStats.Ms(VoxelKitStats.TerrainColliderTicks - _pCol));
@@ -229,7 +395,8 @@ public partial class StreamTest : Node3D
     private bool _flightEnded;
     private ResidencyStats? _stEnd;
     private string? _detailLine;
-    private string? _levelLine;
+    private string? _levelLine, _whyLine, _fastLine, _serverLine;
+    private double _gcPause0;
     private readonly List<int> _gcFrame = new();
 
     /// <summary>Ends the measured flight (freezes GC and allocation counts), then stops the camera and times how long each level takes to fill.</summary>
@@ -243,6 +410,9 @@ public partial class StreamTest : Node3D
         if (_typeListener != null) lock (_typeListener.Bytes) GD.Print("PERF | stream GCs (since flight start): " + string.Join(", ", _typeListener.GcLog));
         if (_typeListener != null) lock (_typeListener.Bytes) foreach (var kv in _typeListener.Bytes.OrderByDescending(k => k.Value).Take(14)) GD.Print($"PERF | stream alloc type {kv.Key,-60} {kv.Value / 1048576.0,8:0.0} MB (sampled, all threads)");
         _stEnd = _terrain.GetStreamStats();
+        _whyLine = RemeshWhyLine();
+        _fastLine = $"PERF | stream flight end: direct encoding fast path {RegionSurface.FastPath} (compact {RegionSurfaceCompact.FastPath}); surface uploads {VoxelKitStats.SrvMeshAdds}, of them through the array path {VoxelKitStats.SrvSlowPathAdds}";
+        _serverLine = $"PERF | stream pre-draw split, ms per 30 s flight: encode loop {VoxelKitStats.Ms(VoxelKitStats.TerrainEncodeTicks - VoxelKitStats.SurfaceVariantTicks):0}, native arrays {VoxelKitStats.Ms(VoxelKitStats.SurfaceVariantTicks):0}, MeshAddSurface {VoxelKitStats.Ms(VoxelKitStats.SrvMeshAddTicks):0}, MeshClear {VoxelKitStats.Ms(VoxelKitStats.SrvMeshClearTicks):0}, mesh create+material {VoxelKitStats.Ms(VoxelKitStats.SrvMeshMiscTicks):0}, instance create {VoxelKitStats.Ms(VoxelKitStats.SrvInstTicks):0} ({VoxelKitStats.SrvCreates}), frees {VoxelKitStats.Ms(VoxelKitStats.SrvFreeTicks):0} ({VoxelKitStats.SrvFrees}), AO fill {VoxelKitStats.Ms(VoxelKitStats.AoFillTicks):0}, AO texture update {VoxelKitStats.Ms(VoxelKitStats.SrvTexTicks):0} ({VoxelKitStats.SrvTexUpdates}); chunks in rebuilt regions {VoxelKitStats.TerrainRebuiltChunks}, chunk shows {VoxelKitStats.TerrainShows} ({VoxelKitStats.TerrainShowVerts / 1000} k vertices; first shows {VoxelKitStats.TerrainShowsNew} with {VoxelKitStats.TerrainShowNewVerts / 1000} k), hides {VoxelKitStats.TerrainHides}; shadow copy {VoxelKitStats.Ms(VoxelKitStats.ShadowCopyTicks):0} ms; draw (pre-draw end to post-draw) {VoxelKitStats.Ms(_drawTicks):0} ms; colliders built {VoxelKitStats.Colliders} in {VoxelKitStats.Ms(VoxelKitStats.ColliderTicks):0} ms (ShapeSetData {VoxelKitStats.Ms(VoxelKitStats.ColliderShapeTicks):0}, face array {VoxelKitStats.Ms(VoxelKitStats.ColliderVariantTicks):0}, body calls {VoxelKitStats.Ms(VoxelKitStats.ColliderBodyTicks):0} of which add shape of a new body {VoxelKitStats.Ms(VoxelKitStats.ColliderAddTicks):0}, pick {VoxelKitStats.Ms(VoxelKitStats.ColliderPickTicks):0}), skipped {VoxelKitStats.ColliderSkipped}; GC pause {GC.GetTotalPauseDuration().TotalMilliseconds - _gcPause0:0} ms";
         _detailLine = DetailLine();
         _levelLine = $"PERF | stream region rebuilds per level (count / k vertices): {string.Join(" ", Enumerable.Range(0, _initialDisplayed.Length).Select(i => $"L{i} {VoxelKitStats.TerrainRebuildsByLod[i]}/{VoxelKitStats.TerrainVertsByLod[i] / 1000}"))}; AO texture upload {VoxelKitStats.Ms(VoxelKitStats.TerrainAoTicks):0} ms";
         _settling = true;
@@ -319,6 +489,10 @@ public partial class StreamTest : Node3D
         if (_terrain.Residency is { } rmS) GD.Print($"PERF | stream seams={_seams}: meshes accepted during flight {rmS.GetStats().MeshesAccepted - _meshes0}, of them remeshes caused by a level border change {rmS.SeamMaskChanges - _seamChanges0}");
         GD.Print(_detailLine ?? DetailLine());
         if (_levelLine != null) GD.Print(_levelLine);
+        if (_fastLine != null) GD.Print(_fastLine);
+        if (_serverLine != null) GD.Print(_serverLine);
+        if (!string.IsNullOrEmpty(_whyLine)) GD.Print(_whyLine);
+        WriteTrace();
         GD.Print($"PERF | stream main-thread parts (avg/p99/max): _Process {ta:0.00}/{t99:0.00}/{tm:0.00}; residency update {ra:0.00}/{r99:0.00}/{rm:0.00}; events+render copy {ea:0.00}/{e99:0.00}/{em:0.00}; colliders {ca:0.00}/{c99:0.00}/{cm:0.00}; pre-draw upload {pa:0.00}/{p99:0.00}/{pm:0.00} of which atomic swaps {aa:0.00}/{a99:0.00}/{am:0.00}");
         if (_profile && _nodeMs.Count > 0)
         {

@@ -91,6 +91,8 @@ internal sealed class ChunkRenderer
     internal bool IsIdle => _dirty.Count == 0 && _hotRegions.Count == 0;
     /// <summary>Measurement hooks: server instances alive now, the most seen, hot chunks created, merge-backs done.</summary>
     internal static int DebugInstances, DebugMaxInstances, DebugHotCreated, DebugMerged;
+    private static long T() => VoxelKitStats.Enabled ? Stopwatch.GetTimestamp() : 0;
+    private static void Acc(ref long acc, long t0) { if (t0 != 0) acc += Stopwatch.GetTimestamp() - t0; }
     private static void InstanceDelta(int d) { DebugInstances += d; if (DebugInstances > DebugMaxInstances) DebugMaxInstances = DebugInstances; }
 
     private readonly HashSet<Region> _hotRegions = new();
@@ -217,6 +219,7 @@ internal sealed class ChunkRenderer
             region.Chunks.Add(copy);
             region.ColdDirty = true;
             MarkDirty(region);
+            if (VoxelKitStats.Enabled) { VoxelKitStats.TerrainShowsNew++; VoxelKitStats.TerrainShowNewVerts += data.VertexCount; }
         }
         else
         {
@@ -254,6 +257,7 @@ internal sealed class ChunkRenderer
             MarkDirty(region);
         }
         copy.CopyFrom(data, _voxelSize, _compact);
+        if (VoxelKitStats.Enabled) { VoxelKitStats.TerrainShows++; VoxelKitStats.TerrainShowVerts += data.VertexCount; }
         _applyTicksThisFrame += Stopwatch.GetTimestamp() - t0;
         if (statT0 != 0)
         {
@@ -272,6 +276,7 @@ internal sealed class ChunkRenderer
     public void Remove(Int3 chunk)
     {
         if (!_chunks.Remove(chunk, out var copy)) return;
+        if (VoxelKitStats.Enabled) VoxelKitStats.TerrainHides++;
         var region = _regions[RegionOf(chunk)];
         if (region.Hot != null && region.Hot.Remove(copy, out var hot))
         {
@@ -496,7 +501,7 @@ internal sealed class ChunkRenderer
         long aa = statT0 != 0 ? GC.GetAllocatedBytesForCurrentThread() : 0;
         PreDraw();
         if (statT0 != 0) VoxelKitStats.TerrainAllocPre += GC.GetAllocatedBytesForCurrentThread() - aa;
-        if (statT0 != 0) VoxelKitStats.TerrainPreDrawTicks += VoxelKitStats.Since(statT0);
+        if (statT0 != 0) { VoxelKitStats.TerrainPreDrawTicks += VoxelKitStats.Since(statT0); VoxelKitStats.LastPreDrawEndTs = Stopwatch.GetTimestamp(); }
     }
 
     private void PreDraw()
@@ -664,10 +669,21 @@ internal sealed class ChunkRenderer
                 { long de = Stopwatch.GetTimestamp() - te; RegionStats.EncodeTicks += de; VoxelKitStats.TerrainEncodeTicks += de; }
                 RegionSurfaceCompact.VerifyIfDue(chunks, vc, ic, _voxelSize, surface);
                 if (hash && DebugHashes != null && RegionSurfaceCompact.FastPath) DebugHashes[hashKey] = HashSurface(surface);
-                if (RegionSurfaceCompact.FastPath) { RenderingServer.MeshAddSurface(mesh, surface); RegionSurfaceCompact.ReleaseSurface(); return; }
+                if (RegionSurfaceCompact.FastPath)
+                {
+                    long ts = T();
+                    RenderingServer.MeshAddSurface(mesh, surface);
+                    Acc(ref VoxelKitStats.SrvMeshAddTicks, ts);
+                    VoxelKitStats.SrvMeshAdds++;
+                    RegionSurfaceCompact.ReleaseSurface();
+                    return;
+                }
                 RegionSurfaceCompact.ReleaseSurface();
             }
+            long tc = T();
             RegionSurfaceCompact.AddFromArrays(mesh, chunks, vc, ic, _voxelSize);
+            Acc(ref VoxelKitStats.SrvMeshAddTicks, tc);
+            VoxelKitStats.SrvMeshAdds++; VoxelKitStats.SrvSlowPathAdds++;
             return;
         }
         if (RegionSurface.FastPath)
@@ -677,16 +693,29 @@ internal sealed class ChunkRenderer
             { long de = Stopwatch.GetTimestamp() - te; RegionStats.EncodeTicks += de; VoxelKitStats.TerrainEncodeTicks += de; }
             RegionSurface.VerifyIfDue(chunks, vc, ic, _voxelSize, surface);
             if (hash && DebugHashes != null && RegionSurface.FastPath) DebugHashes[hashKey] = HashSurface(surface);
-            if (RegionSurface.FastPath) { RenderingServer.MeshAddSurface(mesh, surface); RegionSurface.ReleaseSurface(); }
+            if (RegionSurface.FastPath)
+            {
+                long ts = T();
+                RenderingServer.MeshAddSurface(mesh, surface);
+                Acc(ref VoxelKitStats.SrvMeshAddTicks, ts);
+                VoxelKitStats.SrvMeshAdds++;
+                RegionSurface.ReleaseSurface();
+            }
             else
             {
                 RegionSurface.ReleaseSurface();
+                long ts = T();
                 RenderingServer.MeshAddSurfaceFromArrays(mesh, RenderingServer.PrimitiveType.Triangles, RegionSurface.BuildArrays(chunks, vc, ic, _voxelSize));
+                Acc(ref VoxelKitStats.SrvMeshAddTicks, ts);
+                VoxelKitStats.SrvMeshAdds++; VoxelKitStats.SrvSlowPathAdds++;
             }
         }
         else
         {
+            long ts = T();
             RenderingServer.MeshAddSurfaceFromArrays(mesh, RenderingServer.PrimitiveType.Triangles, RegionSurface.BuildArrays(chunks, vc, ic, _voxelSize));
+            Acc(ref VoxelKitStats.SrvMeshAddTicks, ts);
+            VoxelKitStats.SrvMeshAdds++; VoxelKitStats.SrvSlowPathAdds++;
         }
     }
 
@@ -715,8 +744,9 @@ internal sealed class ChunkRenderer
         // Test hook: a canonical chunk order, so that the bytes do not depend on the order the workers finished in.
         if (DebugHashes != null) r.Chunks.Sort((a, b) => (a.Oz, a.Oy, a.Ox).CompareTo((b.Oz, b.Oy, b.Ox)));
         bool fresh = !r.Mesh.IsValid;
-        if (fresh) r.Mesh = RenderingServer.MeshCreate();
-        else RenderingServer.MeshClear(r.Mesh);
+        long tm = T();
+        if (fresh) { r.Mesh = RenderingServer.MeshCreate(); Acc(ref VoxelKitStats.SrvMeshMiscTicks, tm); }
+        else { RenderingServer.MeshClear(r.Mesh); Acc(ref VoxelKitStats.SrvMeshClearTicks, tm); }
 
         AddSurface(r.Mesh, r.Chunks, vc, ic, r.Key, true);
         if (_shaderAo)
@@ -724,20 +754,26 @@ internal sealed class ChunkRenderer
             long aoT0 = VoxelKitStats.Now();
             UpdateAo(r, true);
             if (aoT0 != 0) VoxelKitStats.TerrainAoTicks += VoxelKitStats.Since(aoT0);
+            tm = T();
             RenderingServer.MeshSurfaceSetMaterial(r.Mesh, 0, _pages[r.AoPage].Material);
+            Acc(ref VoxelKitStats.SrvMeshMiscTicks, tm);
         }
-        else RenderingServer.MeshSurfaceSetMaterial(r.Mesh, 0, _material);
+        else { tm = T(); RenderingServer.MeshSurfaceSetMaterial(r.Mesh, 0, _material); Acc(ref VoxelKitStats.SrvMeshMiscTicks, tm); }
 
         if (fresh)
         {
+            tm = T();
             r.Instance = RenderingServer.InstanceCreate2(r.Mesh, _scenario);
             r.Culled = false;
             ConfigureInstance(r.Instance);
             if (_shaderAo) RenderingServer.InstanceGeometrySetShaderParameter(r.Instance, LayerParam, r.AoLayer);
             RenderingServer.InstanceSetTransform(r.Instance, RegionTransform(r));
             InstanceDelta(1);
+            Acc(ref VoxelKitStats.SrvInstTicks, tm);
+            VoxelKitStats.SrvCreates++;
         }
         RegionStats.Rebuilt(vc);
+        if (VoxelKitStats.Enabled) VoxelKitStats.TerrainRebuiltChunks += r.Chunks.Count;
         if (VoxelKitStats.Enabled) { VoxelKitStats.TerrainRebuildsByLod[Lod]++; VoxelKitStats.TerrainVertsByLod[Lod] += vc; }
         return _shaderAo;
     }
@@ -778,6 +814,13 @@ internal sealed class ChunkRenderer
 
     private void FreeRids(Region r)
     {
+        long tf = T();
+        try { FreeRidsCore(r); }
+        finally { Acc(ref VoxelKitStats.SrvFreeTicks, tf); VoxelKitStats.SrvFrees++; }
+    }
+
+    private void FreeRidsCore(Region r)
+    {
         if (r.Hot != null) { foreach (var h in r.Hot.Values) FreeHot(h); r.Hot = null; _hotRegions.Remove(r); }
         if (r.Instance.IsValid) { RenderingServer.FreeRid(r.Instance); InstanceDelta(-1); }
         if (r.Mesh.IsValid) RenderingServer.FreeRid(r.Mesh);
@@ -796,9 +839,11 @@ internal sealed class ChunkRenderer
         // grow-only: renderers of different region sizes (streaming levels) share it, and a size change must not reallocate (large object heap)
         if (_aoScratch == null || _aoScratch.Length < width * height) _aoScratch = new byte[width * height];
         var buf = _aoScratch;
+        long tfill = T();
         buf.AsSpan(0, width * height).Clear();
         AoCopy(r.Chunks, buf, width);
         if (r.Hot != null) AoCopy(r.Hot.Keys, buf, width);
+        Acc(ref VoxelKitStats.AoFillTicks, tfill);
 
         if (hash && DebugHashes != null)
         {
@@ -853,10 +898,13 @@ internal sealed class ChunkRenderer
         // One image object for all regions: SetData replaces its contents (the server copies them), so a rebuild does not
         // allocate a managed Image. The span overload makes the one native copy the API needs.
         var image = _aoImage;
+        long tt = T();
         if (image == null || !GodotObject.IsInstanceValid(image)) _aoImage = image = new Image();
         image.SetData(width, height, false, Image.Format.R8, buf.AsSpan(0, width * height));
         if (r.AoLayer < 0) AllocLayer(r, width, height);
         RenderingServer.Texture2DUpdate(_pages[r.AoPage].Texture, image, r.AoLayer);
+        Acc(ref VoxelKitStats.SrvTexTicks, tt);
+        VoxelKitStats.SrvTexUpdates++; VoxelKitStats.TerrainAoWrites++;
     }
 
     private int AoLayerBytes => MeshData.OccupancyRowBytes * RegionSize * MeshData.OccupancyPad * RegionSize * MeshData.OccupancyPad * RegionSize;
