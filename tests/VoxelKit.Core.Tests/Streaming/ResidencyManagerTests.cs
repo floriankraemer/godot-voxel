@@ -107,7 +107,22 @@ public class ResidencyManagerTests
     [Fact]
     public void TinyUpdateBudget_StillNoHolesOrOverlap_AndWorkResumesNextFrame() => FlyAndTeleport(0.0005f);
 
-    private static void FlyAndTeleport(float budgetMs)
+    [Fact]
+    public void AdaptiveFinestLevel_SwitchesLevelsOffAndOn_WithoutHolesOrOverlap() => FlyAndTeleport(1.5f, adaptive: true);
+
+    [Fact]
+    public void ClosedChunks_WithSeams_NoHolesOrOverlap_WhileFlyingAndTeleporting() => FlyAndTeleport(1.5f, closed: true);
+
+    [Fact]
+    public void DisplayBudget_TinyAndTight_NoHolesOrOverlap_AndEveryUpdateStaysWithinBudgetPlusOneUnit() => FlyAndTeleport(1.5f, displayBudget: 4000);
+
+    [Fact]
+    public void DisplayBudget_WithClosedChunksAndAdaptiveLevel() => FlyAndTeleport(1.5f, adaptive: true, closed: true, displayBudget: 6000);
+
+    [Fact]
+    public void ClosedChunks_AndAdaptiveFinestLevel_Together() => FlyAndTeleport(1.5f, adaptive: true, closed: true);
+
+    private static void FlyAndTeleport(float budgetMs, bool adaptive = false, bool closed = false, int displayBudget = int.MaxValue)
     {
         var ex = new ManualExecutor();
         var rng = new System.Random(11);
@@ -120,7 +135,10 @@ public class ResidencyManagerTests
             held.Remove((lod, c));
             return true;
         }
-        using var m = new ResidencyManager(Gen(), Pal, Opts(ex, hook: Hook, budgetMs: budgetMs));
+        var o = Opts(ex, hook: Hook, budgetMs: budgetMs);
+        if (adaptive || closed) o = new ResidencyOptions { Clipmap = o.Clipmap, VoxelSize = o.VoxelSize, MeshWorkers = o.MeshWorkers, Executor = ex, AcceptMeshHook = Hook, MaxGeneratorJobs = 64, UpdateBudgetMs = budgetMs, MeshNeighbourWaitSeconds = o.MeshNeighbourWaitSeconds, FinestLevelSeconds = adaptive ? 1.5f : 0f, FinestLevelRelaxSeconds = 0.2f, LodSeams = closed, ClosedChunks = closed };
+        using var m = new ResidencyManager(Gen(), Pal, o);
+        int minSeen = 0, maxSeen = 0, switches = 0, lastMin = 0;
 
         // fixed sample points around the whole route
         var pts = new List<(long x, long y, long z)>();
@@ -137,9 +155,24 @@ public class ResidencyManagerTests
             if (step == 300) focus = At(50000, 90, 20000);     // teleport
             else if (step == 600) focus = At(1000, 70, 1000);  // teleport back
             else focus += vel * 0.05f;
+            if (adaptive)
+            {
+                // fast, slow down to a stop, fast again, stop: the finest level goes up and comes back twice
+                vel = step < 150 ? new Vector3(120, 0, 40) : step < 330 ? Vector3.Zero : step < 480 ? new Vector3(40, 0, 10) : step < 700 ? new Vector3(120, 0, 40) : Vector3.Zero;
+            }
             ex.RunSome(rng.Next(0, 6), rng);                    // slow, out-of-order generation
+            m.DisplayBudget = displayBudget;
             m.Update(focus, vel, 0.05f);
             frames++;
+            if (displayBudget != int.MaxValue)
+            {
+                // the Shows of one Update beyond the budget are at most one unit (a swap of up to 8 children, a chunk or a replacement)
+                long verts = 0; int shows = 0, maxOne = 0;
+                foreach (var e in m.Events) if (e.Show && e.Mesh != null) { verts += e.Mesh.VertexCount; shows++; maxOne = Math.Max(maxOne, e.Mesh.VertexCount); }
+                Assert.True(verts <= displayBudget + 8L * Math.Max(maxOne, 1) + 4096 || shows <= 9, $"step {step}: {verts} vertices in {shows} shows against a budget of {displayBudget}");
+            }
+            if (m.Layout.MinLevel != lastMin) { switches++; lastMin = m.Layout.MinLevel; }
+            minSeen = Math.Min(minSeen, m.Layout.MinLevel); maxSeen = Math.Max(maxSeen, m.Layout.MinLevel);
             foreach (var e in m.Events)
             {
                 if (e.Show) { Assert.NotNull(e.Mesh); Assert.True(m.IsDisplayed(e.Lod, e.Chunk)); shownByEvents.Add((e.Lod, e.Chunk)); }
@@ -158,6 +191,7 @@ public class ResidencyManagerTests
             }
         }
         Assert.Equal(900, frames);
+        if (adaptive) { Assert.True(maxSeen >= 2, $"finest level never rose (max {maxSeen})"); Assert.True(switches >= 3, $"finest level switched {switches} times"); }
         // events and state agree: a chunk the events left visible is a displayed chunk
         foreach (var (lod, c) in shownByEvents) Assert.True(m.IsDisplayed(lod, c));
     }
@@ -200,6 +234,44 @@ public class ResidencyManagerTests
         Pump(m, null, focus, default, () => m.Settled);
         for (int n = 0; n < 4; n++)
             foreach (Int3 c in m.Volume(n).ResidentChunks()) Assert.True(m.Layout.InFootprint(n, c), $"leak at level {n} {c}");
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void IncrementalLayoutDiff_ReachesTheExactDisplaySet_AfterRandomMovesAndTeleports(bool adaptive, bool closed)
+    {
+        var ex = new ManualExecutor();
+        var o = new ResidencyOptions { Clipmap = new ClipmapOptions { Levels = 4, RadiusH = 4, RadiusV = 4 }, VoxelSize = Vs, MeshWorkers = 2, Executor = ex, MaxGeneratorJobs = 64, UpdateBudgetMs = 0.3f, MeshNeighbourWaitSeconds = 0.1f, LodSeams = closed, ClosedChunks = closed, FinestLevelSeconds = adaptive ? 1.5f : 0 };
+        using var m = new ResidencyManager(Gen(), Pal, o);
+        var rng = new System.Random(21);
+        Vector3 focus = At(0, 70, 0);
+        for (int round = 0; round < 6; round++)
+        {
+            // a few frames of motion in random directions at random speeds (restarting diffs that are still running), then a teleport now and then
+            for (int step = 0; step < 40; step++)
+            {
+                var v = new Vector3((float)(rng.NextDouble() - 0.5) * 300, 0, (float)(rng.NextDouble() - 0.5) * 300);
+                focus += v * 0.05f;
+                ex.RunSome(rng.Next(0, 5), rng);
+                m.Update(focus, v, 0.05f);
+            }
+            if (round % 2 == 1) focus = At(rng.Next(-80000, 80000), 70, rng.Next(-80000, 80000));
+            // let it settle at rest, then compare the display set with what the layout wants
+            Pump(m, ex, focus, default, () => m.Settled && m.Layout.MinLevel == 0, 60);
+            int want = 0, shown = 0;
+            for (int n = 0; n < 4; n++)
+            {
+                m.Layout.ForEachDesired(n, c =>
+                {
+                    want++;
+                    Assert.True(m.IsDisplayed(n, c), $"round {round}: wanted chunk {c} of level {n} is {m.StateOf(n, c)?.ToString() ?? "missing"}");
+                });
+            }
+            m.ForEachDisplayed((_, _) => shown++);
+            Assert.Equal(want, shown);
+            for (int n = 0; n < 4; n++) foreach (Int3 c in m.Volume(n).ResidentChunks()) Assert.True(m.Layout.InFootprint(n, c), $"leak at level {n} {c}");
+        }
     }
 
     [Fact]

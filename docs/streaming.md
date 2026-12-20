@@ -355,7 +355,7 @@ loaded and prints frame ms (avg, p99, max), the main-thread ms of the node (resi
 displays), GC counts and allocation, and, after the flight, how long each level takes to fill once the camera stops (seconds to 97 % of its
 stationary count). `--selftest` checks raycast, carve, physics ray, and that an edit survives `Stop()` / `Start()`.
 
-More flags: `--profile` (per-phase residency timers, worker job rates and allocation per job, region rebuilds per level, encode and
+More flags: `--adaptive=1|<seconds>` (`VoxelTerrain.AdaptiveDetail`), `--closed=0|1` (`ClosedChunks`, default 1), `--frame-budget=ms` (`FrameBudgetMs`, default 0), `--csv=path` (one row of counters per flight frame), `--profile` (per-phase residency timers, worker job rates and allocation per job, region rebuilds per level, encode and
 occupancy-texture time, the eight worst frames with their parts), `--alloc-types` (sampled allocations by type and every GC with its reason),
 `--coarse-shift=N` (`CoarseRegionShift`), `--opt=name=value` (workers, genworkers, genjobs, installs, meshreq, lead, maxlead, budget, wait: the
 node's own defaults with that one changed), `--gc-lowlat`.
@@ -412,6 +412,78 @@ colliders 1.2 ms at 50 m/s (Jolt's BVH build, 5 to 7 builds per frame).
 3 to 5 ms residency, 2 to 3 ms colliders and 5 to 8 ms pre-draw at once). Frame max at 50 m/s (41 ms) is one blocking gen2 collection per run,
 caused by the allocation that remains (about 3 MB/s: chunk copies growing until the pools are warm, and at 300 m/s 75 MB per 30 s inside the
 residency update). About 0 gen0 collections after warm-up is not reached: 1 to 2 in the last 20 s (was 9 to 13).
+
+### Adaptive detail (measured)
+
+`VoxelTerrain.AdaptiveDetail` / `ResidencyOptions.FinestLevelSeconds` (see [voxel-terrain.md](voxel-terrain.md#adaptive-detail-fast-focus-drops-the-finest-levels), root cause 1 in [streaming-rootcause.md](streaming-rootcause.md)). `FinestLevelPolicy` (Core) picks the level from the speed with hysteresis; `ClipmapLayout.MinLevel` switches the levels below it off (no footprint, so nothing is wanted, displayed or kept) and gives the finest level no hole; the residency manager re-diffs only the levels between the old and the new finest level and skips the diff of switched-off levels afterwards. The display swap is the existing one: a displayed chunk stays until what replaces it is meshed (the coarser covering chunk when a level goes off, the finer children when it comes back). Tests: `FinestLevelPolicyTests`, `ClipmapLayoutTests.MinLevel_*`, `ResidencyManagerTests.AdaptiveFinestLevel_*` (random mesh delays, speed changes, no hole or overlap).
+
+Stream harness `--adaptive=1` (or `--adaptive=<seconds>`), seams on, node avg / p99 / max ms, 0 holes in every run:
+
+| | 50 m/s off | 50 m/s on | 300 m/s off | 300 m/s on |
+|---|---|---|---|---|
+| Debug | 5.62 / 12.66 / 31.56 | 1.54 / 5.78 / 12.54 | 4.90 / 14.65 / 37.31 | 1.11 / 5.61 / 23.44 |
+| optimized | 4.17 / 8.60 / 55.68 | 0.67 / 3.47 / 8.90 | 4.02 / 10.40 / 44.57 | 0.47 / 3.19 / 13.63 |
+
+Finest level during the flight: 2 at 50 m/s, 5 at 300 m/s (2 and 3 level switches). Fill after the camera stops: levels 0 and 1 in 1.1 s (50 m/s) and levels 0 to 3 in 1.7 s (300 m/s), the rest in 0.1 s.
+
+### Closed chunk meshes (`ClosedChunks`, measured)
+
+`ResidencyOptions.ClosedChunks` / `VoxelTerrain.ClosedChunks` (default **true** on the node; needs `LodSeams`; root cause 3 in [streaming-rootcause.md](streaming-rootcause.md)). Every chunk that is not uniform is meshed with a wall on all six faces (`LodChunkSource.OpenFaces` returns 63), so the geometry of a chunk is a function of the chunk alone: a neighbour arriving or leaving and a level border moving no longer change what a chunk draws (the faces between two solid chunks lie buried in the ground). Uniform solid chunks keep the exact walls of `SeamMask` (they need them where the other level is air, and are cheap). Ambient occlusion is untouched: `IChunkSource.OpenFacesAoSplit` (bit 6 of the mask, bits 8 to 13 = faces whose AO border is empty) makes the mesher keep a second copy of the padded solidity for AO and the shader-AO occupancy, with the border the level borders gave it, exactly as an open mesh sees it. A border or neighbour change still re-meshes the chunk (to refresh the AO), but the geometry hash is equal, so the renderer only writes the occupancy (shader AO) instead of re-encoding the region and rebuilding the collider; with baked AO the colours change as before.
+
+Visual check (`--scene=aoshots`, `AoShotTest`: steep terrain, 21 deterministic 1280x720 stills, 12 at level-0 chunk borders 2.5 m from the border and 1 m above ground, 9 at the edges of levels 0, 1 and 2; compared with `tools/perf/pngdiff.py`; two runs of the same build differ in 1 pixel in total):
+
+| | differing pixels, all 21 poses | by size | per pose |
+|---|---|---|---|
+| shader AO, closed vs open | 1 173 of 19.4 M (0.006 %) | 679 within 3/255, 17 within 10, 153 within 30, 307 within 100, 17 above | 3 to 117 |
+| baked AO, closed vs open | 31 930 of 19.4 M (0.16 %) | 25 405 within 3/255, 6 246 within 10, 93 within 30, 173 within 100, 13 above | 533 to 3 569 |
+
+The first closed implementation (AO border read from the real neighbours) differed along every level border by thin lines (up to 5 000 pixels per pose) and was changed to what is described above. In the final one the chunk-border close-ups show no visible difference; what remains are isolated single pixels at quad edges (T-junction rounding; some pixels show sky in the open mesh and ground in the closed one, a few the other way round) and, with baked AO, shifts of 1 to 3 of 255 in the gradient of a few quads. `--scene=seams`: 0 crack pixels in the static 32 poses with and without closed meshes (sparkle pixels 82 open, 10 closed); `--fly=50` 22 of 215 frames with transient cracks open, 18 of 227 closed; `--fly=300` 55 of 219 and 43 of 226.
+
+Stream harness, seams on, node avg / p99 / max ms (`--closed=0|1`):
+
+| | 50 m/s open | 50 m/s closed | 300 m/s open | 300 m/s closed |
+|---|---|---|---|---|
+| Debug | 5.48 / 12.15 / 41.33 | 4.94 / 12.95 / 29.54 | 4.90 / 14.65 / 37.31 | (not repeated) |
+| optimized | 4.17 / 8.60 / 55.68 | 3.32 / 7.53 / 45.88 | 3.51 to 4.02 / 7.9 to 10.9 | 3.23 to 3.43 / 8.9 to 10.4 |
+| optimized, adaptive | 0.67 / 3.47 / 8.90 | 0.61 / 3.31 / 11.26 | 0.47 / 3.19 / 13.63 | 0.27 / 2.80 / 12.64 |
+
+Replacement shows fell from 27 100 to 2 500 per flight and chunk shows to half; vertices at first show are +14 % (surface chunks). The gain is smaller than the `closed` experiment's (which also skipped the AO-refreshing re-meshes and so had wrong AO at borders): the residency update (2.4 ms in Debug) is now the largest part and the next steps address it.
+
+Holes: the 300 m/s optimized runs without adaptive detail show holes in some runs, with open and closed meshes alike (14 to 127 samples of 25 700); every one is a wanted level-8 chunk at the 4 km probe ring whose record is `Installed` (loaded, not meshed or shown yet): chunks entering the outermost level for the first time, which nothing covers. The harness now prints these (`hole samples by wanted level, state of its record and distance`). With adaptive detail on: 0.
+
+### Incremental layout diff, deferred evictions, frame budget (measured)
+
+Root causes 4 and 5 in [streaming-rootcause.md](streaming-rootcause.md).
+
+**Incremental layout diff** (`ResidencyManager.ScheduleLayout`, `BuildWork`, `RunLayoutCore`; always on). Per level the manager keeps the wanted set its records were last reconciled with (box and hole) and the one the layout asks for now. A recentre queues only the differences as boxes: the slabs that entered or left the box, the slabs that entered or left the hole, and a one-cell ring around them for the seam masks. Each cell is brought in line by `ReconcileCell` (create, wake, make unwanted, queue for eviction). The old diff scanned all 2 048 cells of the level and then walked every record of it. A diff restarted by a new recentre keeps the boxes of the unfinished one (cells it already touched for a target that is gone); switching a level off (adaptive detail) is the same diff against an empty box. Test: `IncrementalLayoutDiff_ReachesTheExactDisplaySet_AfterRandomMovesAndTeleports` (random moves with restarts, teleports, adaptive and closed variants: the settled display set equals the layout's, nothing resident outside the boxes).
+
+**Deferred evictions.** A chunk that leaves the display outside its box is queued and evicted with the time the update has left (floor of 16 + a quarter of the backlog per update) instead of inside the swap; this is what the earlier `evictcap48` experiment could not do, because the diff walked the whole backlog.
+
+Stream harness, seams on, closed meshes, no adaptive detail, node avg / p99 / max ms (Debug: residency update avg / p99 in brackets; the optimized p99 is from `--csv` of the same run):
+
+| | before | after |
+|---|---|---|
+| Debug, 50 m/s | 4.94 / 12.95 / 29.54 (residency 2.39 / 6.12) | 5.31 / 10.89 / 39.19 (residency 1.87 / 3.27) |
+| optimized, 50 m/s | 3.32 / 7.53 / 45.88 | 2.89 / 5.75 / 38.53 |
+
+(The Debug node average does not fall by the residency saving because the streamer now keeps up better and the renderer gets more to upload.) Layout phase optimized at 50 m/s: 0.20 ms avg (p99+ frames 0.38).
+
+**Frame budget (`ResidencyManager.DisplayBudget`, `VoxelTerrain.FrameBudgetMs`, default off).** `DisplayBudget` caps the vertices of new meshes one `Update` puts into the event list: the work is released in units (a parent's hide with its children's shows, a chunk newly shown, a replacement mesh of a displayed chunk), nearest first, at least one unit per update, and what does not fit waits with the parent still displayed. Chunks that fill space nothing displays are never held back (a first version that did showed 1 200 holes at 300 m/s). Refinements that only add detail under a displayed coarser chunk are parked (up to 192) when the budget of the update is spent. The node derives the budget from the measured pre-draw cost per vertex and shortens the catch-up collider build. Tests: `DisplayBudget_*` (no hole, no overlap, bounded shows per update). Measured, optimized: 50 m/s 2.75 / 5.42 / 38.4 with the budget against 2.89 / 5.75 / 38.5 without (about -5 %); **300 m/s 3.75 / 10.08 against 2.94 / 6.84, with 950 MB allocated instead of 209 MB** (the backlog of parked meshes and held replacements drains the mesh buffer pool and every parked unit is scanned again each frame), and in a Debug build at 50 m/s a stall of 800 ms in `FreeRid` appeared in two runs. So the budget is off by default (`FrameBudgetMs` 0); the Core option stays for callers that want bounded events per update and is covered by tests. Adaptive detail is what bounds the work at speed.
+
+### Size-class array pooling (measured)
+
+Root cause 7. `SizeClassPool<T>` (Godot side, main thread only) keeps arrays by power-of-two length. A chunk copy (`ChunkMeshCopy`) rents the arrays its mesh needs and gives them all back when the chunk is hidden (`Release`), and the collider face buffers (`ChunkColliders.Rent`) come from the same pool; before, the pooled copy objects kept whatever arrays they had held, and a small copy that met a large chunk reallocated four arrays (the round-3 attempt only pooled arrays a copy had outgrown, which are never the size the next request needs). `VoxelWorld` uses the same copy class; its output hashes are unchanged.
+
+Optimized build, seams and closed meshes on, 30 s flight (GCs and allocation after the first 10 s in brackets):
+
+| | allocated, main thread | GC gen0 / gen2 | node max |
+|---|---|---|---|
+| 50 m/s, before | 180 MB, 140 MB | 5 / 1 (2 / 0 after warm-up) | 28 to 45 ms |
+| 50 m/s, after | 102 MB, 63 MB | 2 / 0 (0 / 0) | 15 ms |
+| 50 m/s adaptive, before / after | 57 / 24 MB | 3 / 1 -> 1 / 0 (0 / 0) | 8 -> 6.9 ms |
+| 300 m/s adaptive, before / after | 38 / 13 MB | 2 / 0 -> 1 / 0 (0 / 0) | 14 -> 9.6 ms |
+
+The remainder is Godot's own wrapper objects per native array handed to the servers (`Disposer`, `WeakReference`, about 17 bytes per call), the mesh workers' buffers and per-chunk region data.
 
 ### Frame-time round 3 (what was tried, what was kept)
 

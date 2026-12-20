@@ -14,4 +14,11 @@
     <Compile Include="tools/VoxelKit.Bench/BenchScene.cs" Link="demo/perf/BenchScene.cs" />
     <None Remove="src/**;tests/**;tools/**;artifacts/**;.godot/**" />
   </ItemGroup>
+  <!-- Optional: take the engine-independent Core from the separately compiled VoxelKit.Core assembly (optimised even in Debug, see its csproj)
+       instead of compiling addons/voxelkit/Core into this assembly: dotnet build VoxelKitDemo.csproj -p:VoxelKitCoreAssembly=true
+       A game does the same with these two lines (docs/performance.md, "Running from the editor"). -->
+  <ItemGroup Condition="'$(VoxelKitCoreAssembly)' == 'true'">
+    <Compile Remove="addons/voxelkit/Core/**" />
+    <ProjectReference Include="src/VoxelKit.Core/VoxelKit.Core.csproj" />
+  </ItemGroup>
 </Project>

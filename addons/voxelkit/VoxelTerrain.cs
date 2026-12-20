@@ -53,6 +53,9 @@ public partial class VoxelTerrain : Node3D
     private int _updates;
     private readonly List<Int3> _doneScratch = new();
 
+    private long _lastPreTicks;
+    private int _lastApplyVerts;
+    private double _msPerVertex;      // measured cost of the pre-draw upload per vertex handed to the renderer (moving average)
     private Vector3 _lastFocus, _velocity;
     private bool _haveLastFocus;
     private uint _layers = 1;
@@ -75,6 +78,36 @@ public partial class VoxelTerrain : Node3D
     /// <summary>The node whose position and velocity drive residency. Null (default): the active <see cref="Camera3D"/> of the viewport,
     /// else this node's origin. Velocity is measured from the position change between frames.</summary>
     public Node3D? Focus { get; set; }
+
+    /// <summary>
+    /// Speed-dependent finest level (default <b>false</b>, opt-in; read by <see cref="Start"/>). When on, a fast <see cref="Focus"/> drops the
+    /// finest levels it would outrun: the finest level kept is the first one the focus needs at least <see cref="AdaptiveDetailSeconds"/> to
+    /// cross (<see cref="FinestLevelPolicy"/>; with the defaults level 0 up to 13.6 m/s, level 1 to 27, level 2 to 55, level 3 to 109, level 4 to 218,
+    /// level 5 to 437 m/s). The level rises at once when the speed rises and drops again only after the speed stayed low enough for a finer
+    /// level (with a 25 % margin) for 0.5 s. This is what keeps the main-thread cost of a fast flight at a fraction of the always-everything
+    /// cost (see docs/streaming.md "Adaptive detail").
+    /// <para><b>Gameplay trade-off.</b> While level 0 is off there is <b>no collision, no edit, no carve, no raycast hit and no
+    /// <see cref="IsSolidAt"/> result</b> in the region level 0 would cover, and no level-0 debris collision against terrain: these only exist
+    /// on resident level-0 chunks. The terrain still draws, one level coarser at a time (half the resolution per level of drop). Use it for flight, vehicles
+    /// and cameras, not for a character that must stand on and dig into the ground at speed; the speeds at which level 0 goes (above
+    /// about 13 m/s with <see cref="AdaptiveDetailSeconds"/> 1.5) are above running. A game that needs collision at speed keeps this off or
+    /// lowers <see cref="AdaptiveDetailSeconds"/> to keep level 0 longer. When the focus slows down the finer levels are back within
+    /// 0.2 to 0.9 s (as after a stop), and physics bodies that were inside level 0 fall until their colliders return.</para></summary>
+    public bool AdaptiveDetail { get; set; }
+
+    /// <summary>With <see cref="AdaptiveDetail"/>: seconds the focus must need at least to cross the finest level's half extent (default 1.5).
+    /// Higher values drop the finest levels earlier (cheaper, less collision at speed), lower ones keep them longer. Read by <see cref="Start"/>.</summary>
+    public float AdaptiveDetailSeconds { get; set; } = 1.5f;
+
+    /// <summary>The finest level that is streamed and drawn now: 0 unless <see cref="AdaptiveDetail"/> dropped finer levels because the focus is fast.</summary>
+    public int FinestLevel => _res?.Layout.MinLevel ?? 0;
+
+    /// <summary>Closed chunk meshes (default true; <see cref="ResidencyOptions.ClosedChunks"/>): every chunk that is not uniform gets walls on all six faces, so its
+    /// geometry no longer depends on its neighbours or on level borders and a neighbour arriving or a level border moving costs a texture write
+    /// instead of a mesh upload. Ambient occlusion is unchanged (verified with screenshot diffs, docs/streaming.md "Closed chunk meshes"); the price is
+    /// about 14 % more vertices in surface chunks, buried inside the ground. A camera or body inside the terrain sees or touches the extra walls.
+    /// Read by <see cref="Start"/>; needs <see cref="LodSeams"/>.</summary>
+    public bool ClosedChunks { get; set; } = true;
 
     /// <summary>Shader AO (default true), as <see cref="VoxelWorld.ShaderAo"/>. Read by <see cref="Start"/>.</summary>
     public bool ShaderAo { get; set; } = true;
@@ -125,6 +158,15 @@ public partial class VoxelTerrain : Node3D
 
     /// <summary>Vertical half extent in chunks (even, at least 4, default 4). Read by <see cref="Start"/>; ignored with explicit options.</summary>
     public int VerticalRadius { get; set; } = 4;
+
+    /// <summary>
+    /// Experimental frame budget (default <b>0 = off</b>; live). With a value (for example 4) the node releases what it hands to the renderer's upload per frame in
+    /// units (a parent's hide with its children's shows, a new chunk, a replacement mesh), nearest first, as many as half of this budget allows at the measured
+    /// cost per vertex (at least one), parks refinements that only add detail under an already displayed coarser chunk, and shortens the catch-up collider building to
+    /// a fifth. What waits keeps the coarser chunk on screen, so no hole opens. Measured (docs/streaming.md "Frame budget"): about 5 % less node time at 50 m/s
+    /// in an optimized build, but worse at 300 m/s (the backlog it creates costs more than it saves), so it is off. See <see cref="AdaptiveDetail"/> for what works at speed.
+    /// </summary>
+    public double FrameBudgetMs { get; set; }
 
     /// <summary>Main-thread milliseconds one residency update may use (default 1.5; 0 = unlimited). Read by <see cref="Start"/>; ignored with explicit options.</summary>
     public float UpdateBudgetMs { get; set; } = 1.5f;
@@ -292,10 +334,13 @@ public partial class VoxelTerrain : Node3D
             AgingPerSecond = o?.AgingPerSecond ?? 16f,
             MissingSolidId = o?.MissingSolidId ?? 1,
             LodSeams = LodSeams,
+            ClosedChunks = ClosedChunks,
             PackedStorage = o?.PackedStorage ?? true,
             UpdateBudgetMs = o?.UpdateBudgetMs ?? UpdateBudgetMs,
             MeshNeighbourWaitSeconds = o?.MeshNeighbourWaitSeconds ?? 0.25f,
             ProfilePhases = o?.ProfilePhases ?? DebugProfilePhases,
+            FinestLevelSeconds = AdaptiveDetail ? Math.Max(0.1f, AdaptiveDetailSeconds) : 0f,
+            FinestLevelRelaxSeconds = o?.FinestLevelRelaxSeconds ?? 0.5f,
             Store = _store ?? o?.Store,
             IoExecutor = o?.IoExecutor,
             PersistCoarseLevels = o?.PersistCoarseLevels ?? true,
@@ -383,6 +428,18 @@ public partial class VoxelTerrain : Node3D
         }
         _lastFocus = focusLocal;
         _haveLastFocus = true;
+        // what the last frame's pre-draw upload cost per vertex handed to it, then this frame's budget in vertices
+        long pt = ChunkRenderer.PreDrawTicksTotal;
+        double preMs = (pt - _lastPreTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        _lastPreTicks = pt;
+        if (_loaded && _lastApplyVerts >= 3000 && preMs > 0.02)
+        {
+            double c = preMs / _lastApplyVerts;
+            _msPerVertex = _msPerVertex <= 0 ? c : _msPerVertex * 0.9 + c * 0.1;
+        }
+        _lastApplyVerts = 0;
+        res.DisplayBudget = !_loaded || FrameBudgetMs <= 0 ? int.MaxValue
+            : (int)Math.Clamp(FrameBudgetMs * 0.5 / (_msPerVertex > 0 ? _msPerVertex : 0.00006), 8000, 4_000_000);
         long t1 = VoxelKitStats.Now();
         res.Update(focusLocal.ToNumerics(), _velocity.ToNumerics(), dt);
         _updates++;
@@ -393,6 +450,7 @@ public partial class VoxelTerrain : Node3D
         var events = res.Events;
         if (events.Count > 0)
         {
+            _lastApplyVerts = res.DisplayCost;
             render.ApplyEvents(events, atomic: _loaded);
             QueueColliders(events, colliders);
         }
@@ -412,7 +470,8 @@ public partial class VoxelTerrain : Node3D
             colliders.Apply(Math.Max(1, MaxCollidersPerFrame), camChunk, xf, _doneScratch);
             if (colliders.PendingCount > 8 * Math.Max(1, MaxCollidersPerFrame))
             {
-                long deadline = System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency * 3 / 2000;
+                double catchUpMs = FrameBudgetMs > 0 ? Math.Max(0.4, FrameBudgetMs * 0.2) : 1.5;
+                long deadline = System.Diagnostics.Stopwatch.GetTimestamp() + (long)(catchUpMs * System.Diagnostics.Stopwatch.Frequency / 1000.0);
                 colliders.Apply(int.MaxValue, deadline, camChunk, xf, _doneScratch);
             }
         }

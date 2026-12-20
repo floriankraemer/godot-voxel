@@ -16,6 +16,9 @@ namespace VoxelKitDemo;
 public partial class StreamTest : Node3D
 {
     private float _speed = 50f, _seconds = 30f;
+    private bool _adaptive, _closed = true;
+    private double _frameBudget;
+    private float _adaptiveSeconds = 1.5f;
     private bool _ao = true, _occ, _compact, _seams = true, _coarseAo = true;
     private long _meshes0, _seamChanges0;
     private string? _shot;
@@ -23,7 +26,7 @@ public partial class StreamTest : Node3D
     private Camera3D _cam = null!;
     private HeightmapGenerator _gen = null!;
     private Vector3 _pos;
-    private int _frame;
+    private int _frame, _lastFinest, _levelSwitches, _finestAtEnd;
     private long _lastTs, _startTs, _flightStartTs;
     private bool _loaded, _flying, _done;
     private double _timeToDetail;
@@ -33,6 +36,7 @@ public partial class StreamTest : Node3D
     private int _gc0, _gc1, _gc2;
     private long _alloc0;
     private int _probes, _holes, _probeSets;
+    private readonly Dictionary<string, int> _holeKinds = new();
     private int _shotStep;
     private bool _trace, _self, _profile;
     private int _coarseShift = 1;
@@ -57,31 +61,11 @@ public partial class StreamTest : Node3D
 
     // ---- root-cause trace (docs/streaming-rootcause.md): one row of counters per flight frame, written as CSV with --csv=path ----
     private string? _csv;
-    private readonly HashSet<string> _exps = new();
     private readonly List<(string Name, Func<double> Get, bool Cumulative)> _cols = new();
     private double[] _colPrev = [];
     private readonly List<double[]> _rows = new();
     private long _drawTicks;
     private long _lastPreEndSeen;
-
-    /// <summary>--exp=a,b: measurement switches. strictaabb = bounds check as before the flat-region fix; slowpath = array upload path from the
-    /// first rebuild on; noevict / faceonly = skip re-meshes caused only by an evicted neighbour / by edge and corner neighbours.</summary>
-    private void ApplyExperiments()
-    {
-        RegionSurface.DebugStrictAabb = _exps.Contains("strictaabb");
-        RegionSurface.DebugArrayPathOnly = _exps.Contains("slowpath");
-        RegionSurface.DebugShadowCopy = _exps.Contains("shadowcopy");
-        ResidencyManager.ExpNoEvictRemesh = _exps.Contains("noevict");
-        ResidencyManager.ExpFaceOnlyRemesh = _exps.Contains("faceonly");
-        ResidencyManager.ExpClosed = _exps.Contains("closed");
-        ResidencyManager.ExpOpenMissing = _exps.Contains("openmissing");
-        ResidencyManager.ExpEvictCap = 0;
-        foreach (var e in _exps) if (e.StartsWith("evictcap")) ResidencyManager.ExpEvictCap = int.Parse(e[8..]);
-        ChunkColliders.DebugSpaceLast = _exps.Contains("spacelast");
-        ClipmapLayout.ExpMinLevel = 0;
-        foreach (var e in _exps) if (e.StartsWith("minlevel")) ClipmapLayout.ExpMinLevel = int.Parse(e[8..]);
-        if (_exps.Count > 0) GD.Print($"PERF | stream experiments: {string.Join(",", _exps)}");
-    }
 
     private void OnPostDraw()
     {
@@ -218,6 +202,9 @@ public partial class StreamTest : Node3D
         {
             if (a.StartsWith("--speed=")) _speed = float.Parse(a[8..], CultureInfo.InvariantCulture);
             else if (a.StartsWith("--seconds=")) _seconds = float.Parse(a[10..], CultureInfo.InvariantCulture);
+            else if (a.StartsWith("--adaptive=")) { _adaptive = a[11..] != "0"; if (_adaptive && float.TryParse(a[11..], NumberStyles.Float, CultureInfo.InvariantCulture, out var T) && T > 1) _adaptiveSeconds = T; }
+            else if (a.StartsWith("--frame-budget=")) _frameBudget = double.Parse(a[15..], CultureInfo.InvariantCulture);
+            else if (a.StartsWith("--closed=")) _closed = a[9..] != "0";
             else if (a.StartsWith("--ao=")) _ao = a[5..] != "0";
             else if (a.StartsWith("--occlusion=")) _occ = a[12..] == "1";
             else if (a == "--compact=1") _compact = true;
@@ -232,15 +219,13 @@ public partial class StreamTest : Node3D
             else if (a == "--selftest") _self = true;
             else if (a.StartsWith("--screenshot=")) _shot = a[13..];
             else if (a.StartsWith("--csv=")) _csv = a[6..];
-            else if (a.StartsWith("--exp=")) foreach (var e in a[6..].Split(',')) _exps.Add(e);
         }
-        ApplyExperiments();
         VoxelKitStats.Enabled = true;
         if (_profile) { VoxelTerrain.DebugProfilePhases = true; StreamingAllocProbe.Enabled = true; }
         if (_allocTypes) _typeListener = new StreamAllocListener();
         _gen = TerrainWorld.CreateGenerator();
         _selfPath = $"user://voxelkit_selftest_{Stopwatch.GetTimestamp()}";
-        _terrain = new VoxelTerrain { Name = "VoxelTerrain", ShaderAo = _ao, OcclusionCulling = _occ, CompactVertices = _compact, LodSeams = _seams, CoarseRegionShift = _coarseShift, CoarseShaderAo = _coarseAo, SavePath = _self ? _selfPath : null };
+        _terrain = new VoxelTerrain { Name = "VoxelTerrain", ShaderAo = _ao, OcclusionCulling = _occ, CompactVertices = _compact, LodSeams = _seams, CoarseRegionShift = _coarseShift, CoarseShaderAo = _coarseAo, SavePath = _self ? _selfPath : null, AdaptiveDetail = _adaptive, ClosedChunks = _closed, FrameBudgetMs = _frameBudget, AdaptiveDetailSeconds = _adaptiveSeconds };
         AddChild(_terrain);
         AddChild(new DirectionalLight3D { RotationDegrees = new Vector3(-45, -35, 0), ShadowEnabled = true, DirectionalShadowMaxDistance = 150f });
         AddChild(new WorldEnvironment
@@ -261,7 +246,7 @@ public partial class StreamTest : Node3D
         _terrain.InitialDetailLoaded += OnLoaded;
         _startTs = Stopwatch.GetTimestamp();
         _terrain.Start(_gen, TerrainWorld.CreatePalette(), TerrainWorld.VoxelSize, _opts.Count > 0 ? MakeOptions() : null);
-        GD.Print($"PERF | stream: speed {_speed} m/s, {_seconds} s, ao={_ao} occlusion={_occ} compact={_compact}");
+        GD.Print($"PERF | stream: speed {_speed} m/s, {_seconds} s, ao={_ao} occlusion={_occ} compact={_compact} adaptive={_adaptive}{(_adaptive ? $" ({_adaptiveSeconds} s)" : "")}");
     }
 
     private void OnLoaded()
@@ -321,6 +306,7 @@ public partial class StreamTest : Node3D
         _flown += dt;
 
         if (_warmGc0 < 0 && _flown >= 10.0) { _warmGc0 = GC.CollectionCount(0); _warmGc2 = GC.CollectionCount(2); _warmAlloc = GC.GetTotalAllocatedBytes(); }
+        if (_terrain.FinestLevel != _lastFinest) { _lastFinest = _terrain.FinestLevel; _levelSwitches++; }
         _frameMs.Add(frameMs);
         TraceRow(frameMs);
         _resMs.Add(VoxelKitStats.Ms(VoxelKitStats.TerrainResidencyTicks - _pRes));
@@ -406,13 +392,14 @@ public partial class StreamTest : Node3D
         _allocE = GC.GetTotalAllocatedBytes() - _alloc0;
         _mainAllocE = GC.GetAllocatedBytesForCurrentThread() - _mainAlloc0;
         _flightEnded = true;
+        _finestAtEnd = _terrain.FinestLevel;
         _warmEnd0 = GC.CollectionCount(0) - _warmGc0; _warmEnd2 = GC.CollectionCount(2) - _warmGc2; _warmAllocEnd = GC.GetTotalAllocatedBytes() - _warmAlloc;
         if (_typeListener != null) lock (_typeListener.Bytes) GD.Print("PERF | stream GCs (since flight start): " + string.Join(", ", _typeListener.GcLog));
         if (_typeListener != null) lock (_typeListener.Bytes) foreach (var kv in _typeListener.Bytes.OrderByDescending(k => k.Value).Take(14)) GD.Print($"PERF | stream alloc type {kv.Key,-60} {kv.Value / 1048576.0,8:0.0} MB (sampled, all threads)");
         _stEnd = _terrain.GetStreamStats();
         _whyLine = RemeshWhyLine();
         _fastLine = $"PERF | stream flight end: direct encoding fast path {RegionSurface.FastPath} (compact {RegionSurfaceCompact.FastPath}); surface uploads {VoxelKitStats.SrvMeshAdds}, of them through the array path {VoxelKitStats.SrvSlowPathAdds}";
-        _serverLine = $"PERF | stream pre-draw split, ms per 30 s flight: encode loop {VoxelKitStats.Ms(VoxelKitStats.TerrainEncodeTicks - VoxelKitStats.SurfaceVariantTicks):0}, native arrays {VoxelKitStats.Ms(VoxelKitStats.SurfaceVariantTicks):0}, MeshAddSurface {VoxelKitStats.Ms(VoxelKitStats.SrvMeshAddTicks):0}, MeshClear {VoxelKitStats.Ms(VoxelKitStats.SrvMeshClearTicks):0}, mesh create+material {VoxelKitStats.Ms(VoxelKitStats.SrvMeshMiscTicks):0}, instance create {VoxelKitStats.Ms(VoxelKitStats.SrvInstTicks):0} ({VoxelKitStats.SrvCreates}), frees {VoxelKitStats.Ms(VoxelKitStats.SrvFreeTicks):0} ({VoxelKitStats.SrvFrees}), AO fill {VoxelKitStats.Ms(VoxelKitStats.AoFillTicks):0}, AO texture update {VoxelKitStats.Ms(VoxelKitStats.SrvTexTicks):0} ({VoxelKitStats.SrvTexUpdates}); chunks in rebuilt regions {VoxelKitStats.TerrainRebuiltChunks}, chunk shows {VoxelKitStats.TerrainShows} ({VoxelKitStats.TerrainShowVerts / 1000} k vertices; first shows {VoxelKitStats.TerrainShowsNew} with {VoxelKitStats.TerrainShowNewVerts / 1000} k), hides {VoxelKitStats.TerrainHides}; shadow copy {VoxelKitStats.Ms(VoxelKitStats.ShadowCopyTicks):0} ms; draw (pre-draw end to post-draw) {VoxelKitStats.Ms(_drawTicks):0} ms; colliders built {VoxelKitStats.Colliders} in {VoxelKitStats.Ms(VoxelKitStats.ColliderTicks):0} ms (ShapeSetData {VoxelKitStats.Ms(VoxelKitStats.ColliderShapeTicks):0}, face array {VoxelKitStats.Ms(VoxelKitStats.ColliderVariantTicks):0}, body calls {VoxelKitStats.Ms(VoxelKitStats.ColliderBodyTicks):0} of which add shape of a new body {VoxelKitStats.Ms(VoxelKitStats.ColliderAddTicks):0}, pick {VoxelKitStats.Ms(VoxelKitStats.ColliderPickTicks):0}), skipped {VoxelKitStats.ColliderSkipped}; GC pause {GC.GetTotalPauseDuration().TotalMilliseconds - _gcPause0:0} ms";
+        _serverLine = $"PERF | stream pre-draw split, ms per 30 s flight: encode loop {VoxelKitStats.Ms(VoxelKitStats.TerrainEncodeTicks - VoxelKitStats.SurfaceVariantTicks):0}, native arrays {VoxelKitStats.Ms(VoxelKitStats.SurfaceVariantTicks):0}, MeshAddSurface {VoxelKitStats.Ms(VoxelKitStats.SrvMeshAddTicks):0}, MeshClear {VoxelKitStats.Ms(VoxelKitStats.SrvMeshClearTicks):0}, mesh create+material {VoxelKitStats.Ms(VoxelKitStats.SrvMeshMiscTicks):0}, instance create {VoxelKitStats.Ms(VoxelKitStats.SrvInstTicks):0} ({VoxelKitStats.SrvCreates}), frees {VoxelKitStats.Ms(VoxelKitStats.SrvFreeTicks):0} ({VoxelKitStats.SrvFrees}), AO fill {VoxelKitStats.Ms(VoxelKitStats.AoFillTicks):0}, AO texture update {VoxelKitStats.Ms(VoxelKitStats.SrvTexTicks):0} ({VoxelKitStats.SrvTexUpdates}); chunks in rebuilt regions {VoxelKitStats.TerrainRebuiltChunks}, chunk shows {VoxelKitStats.TerrainShows} ({VoxelKitStats.TerrainShowVerts / 1000} k vertices; first shows {VoxelKitStats.TerrainShowsNew} with {VoxelKitStats.TerrainShowNewVerts / 1000} k), hides {VoxelKitStats.TerrainHides}; draw (pre-draw end to post-draw) {VoxelKitStats.Ms(_drawTicks):0} ms; colliders built {VoxelKitStats.Colliders} in {VoxelKitStats.Ms(VoxelKitStats.ColliderTicks):0} ms (ShapeSetData {VoxelKitStats.Ms(VoxelKitStats.ColliderShapeTicks):0}, face array {VoxelKitStats.Ms(VoxelKitStats.ColliderVariantTicks):0}, body calls {VoxelKitStats.Ms(VoxelKitStats.ColliderBodyTicks):0} of which add shape of a new body {VoxelKitStats.Ms(VoxelKitStats.ColliderAddTicks):0}, pick {VoxelKitStats.Ms(VoxelKitStats.ColliderPickTicks):0}), skipped {VoxelKitStats.ColliderSkipped}; GC pause {GC.GetTotalPauseDuration().TotalMilliseconds - _gcPause0:0} ms";
         _detailLine = DetailLine();
         _levelLine = $"PERF | stream region rebuilds per level (count / k vertices): {string.Join(" ", Enumerable.Range(0, _initialDisplayed.Length).Select(i => $"L{i} {VoxelKitStats.TerrainRebuildsByLod[i]}/{VoxelKitStats.TerrainVertsByLod[i] / 1000}"))}; AO texture upload {VoxelKitStats.Ms(VoxelKitStats.TerrainAoTicks):0} ms";
         _settling = true;
@@ -458,7 +445,17 @@ public partial class StreamTest : Node3D
                 }
                 if (!wanted) continue;
                 _probes++;
-                if (!shown) _holes++;
+                if (!shown)
+                {
+                    _holes++;
+                    for (int n = 0; n < lay.Levels; n++)
+                    {
+                        var c = new Int3(wx >> (5 + n), lo >> (5 + n), wz >> (5 + n));
+                        if (!lay.IsDesired(n, c)) continue;
+                        string key = $"L{n} {(res.StateOf(n, c)?.ToString() ?? "no record")} at {d} m";
+                        _holeKinds[key] = _holeKinds.GetValueOrDefault(key) + 1;
+                    }
+                }
             }
     }
 
@@ -518,6 +515,8 @@ public partial class StreamTest : Node3D
         }
         if (st != null)
             GD.Print($"PERF | stream resident {st.Resident.Sum()} ({string.Join("/", st.Resident)}), displayed {string.Join("/", st.Displayed)}, payload {st.PayloadBytes / 1048576.0:0.0} MB, colliders {_terrain.ColliderCount}, regions {_terrain.RenderCounts.Regions}, pending: requested {st.Requested} generating {st.Generating} meshing {st.MeshPending} evict backlog {st.EvictBacklog}; meshes accepted {st.MeshesAccepted} chunks meshed {st.ChunksMeshed} (same-geometry skips {VoxelKitStats.TerrainSameGeometry} of which occupancy-only {VoxelKitStats.TerrainAoOnly}; first {_terrain.Residency!.AcceptedFirst}, replaced pending {_terrain.Residency.AcceptedReplacedPending}, replaced displayed {_terrain.Residency.AcceptedReplacedDisplayed}, unwanted {_terrain.Residency.AcceptedUnwanted}, stale {st.StaleMeshes})");
+        GD.Print($"PERF | stream finest level at the end of the flight {_finestAtEnd}, level switches {_levelSwitches}");
+        if (_holeKinds.Count > 0) GD.Print("PERF | stream hole samples by wanted level, state of its record and distance: " + string.Join("; ", _holeKinds.OrderByDescending(k => k.Value).Take(12).Select(k => $"{k.Key} x{k.Value}")));
         GD.Print($"PERF | stream holes {_holes} of {_probes} wanted ground samples ({_probeSets} probe sets)");
         if (_coverage.Count > 0)
         {

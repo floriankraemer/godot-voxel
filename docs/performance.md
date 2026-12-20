@@ -412,6 +412,34 @@ are pooled now, about 3 MB/s remain at 50 m/s) and by one blocking gen2 collecti
 should set `DOTNET_GCgen0size=0x10000000` (or the runtime-config equivalent) to turn most collections into none during a flight. Hot encode
 and copy loops carry `[MethodImpl(AggressiveOptimization)]` because Godot builds the game assembly in Debug, where the JIT would not optimize them.
 
+### Running from the editor: optimized add-on code
+
+Godot builds a C# game as `Debug` when it runs from the editor, and the add-on's sources are part of that assembly, so the JIT does not optimize any of it (`[MethodImpl(AggressiveOptimization)]` on the hot loops recovers part: the encode loop runs at 27.6 ns per vertex in Debug and 7.6 optimized). What a game can do, measured on the stream harness (50 m/s, seams on, closed meshes, no adaptive detail, node avg / p99 ms, `--scene=stream`):
+
+| Setting | Node | Residency update | Pre-draw upload |
+|---|---|---|---|
+| Debug assembly, everything compiled in the game (default) | 5.4 / 11.9 | 1.96 / 3.4 | 2.1 / 6.4 |
+| **Core as its own optimized assembly** (below) | 3.9 / 8.4 | 0.57 / 1.5 | 2.0 / 5.2 |
+| whole game assembly optimized (`Optimize` in Debug, below), what an exported game runs | 2.9 / 5.9 | (0.65 median frame) | (0.95 median frame) |
+
+1. **Whole assembly optimized, from the editor too.** In the game's `.csproj`:
+   ```xml
+   <PropertyGroup Condition="'$(Configuration)' == 'Debug'">
+     <Optimize>true</Optimize>
+     <DebugType>portable</DebugType>
+   </PropertyGroup>
+   ```
+   Breakpoints keep working (symbols stay on); stepping and watching locals in optimized code is less reliable, and a `dotnet build` of an up-to-date project does not notice a changed property (build once with `--no-incremental`). This also optimizes the game's own code, which is the point for most games. The harness switch is `OPT=1 sh tools/perf/run-perf.sh ...` (builds optimized, rebuilds Debug afterwards).
+2. **Only VoxelKit's Core optimized.** `addons/voxelkit/Core` has no engine types and no internal dependency from the Godot side, so it can be built as its own assembly (`src/VoxelKit.Core/VoxelKit.Core.csproj` compiles it optimized even in Debug, with symbols) and referenced instead of compiled into the game:
+   ```xml
+   <ItemGroup>
+     <Compile Remove="addons/voxelkit/Core/**" />
+     <ProjectReference Include="path/to/voxelkit/src/VoxelKit.Core/VoxelKit.Core.csproj" />   <!-- or a prebuilt VoxelKit.Core.dll as a Reference -->
+   </ItemGroup>
+   ```
+   (the demo does this with `-p:VoxelKitCoreAssembly=true`; the Core project compiles `addons/voxelkit/Core` through a relative path, so keep `src/` next to `addons/` or reference the built DLL). The game's own code and the add-on's Godot side (chunk copies, the region encode and server calls, colliders, the nodes themselves) stay Debug. Meshing, residency, edits, storage and IO get the full optimizer; the node's main-thread time falls by 28 %. The Godot-side files cannot move the same way: the nodes are `partial` classes the Godot source generator must see in the game assembly.
+3. **More `AggressiveOptimization`.** Tried on the layout, seam, eviction and display methods of the residency manager, the sparse store's `Find`/`Commit`/`EvictChunk` and the renderer's `Apply`/`Remove` (Debug build, 50 m/s): residency update 1.96 ms against 1.87 to 2.00 before, node 5.33 / 5.55 against 5.31. No measurable gain, so not kept; the hot loops that already carry it (encode, copies, mesher) stay as they were. Option 2 is what recovers it.
+
 ### Tried and rejected: row-wise carving
 
 A fast path for `CarveSphere` and `CarveCapsule` on a `VoxelVolume` wrote each row of a carve straight into the

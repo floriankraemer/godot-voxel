@@ -144,6 +144,13 @@ public sealed class ResidencyOptions
     /// <summary>Time each phase of <see cref="ResidencyManager.Update"/> (see <see cref="ResidencyManager.PhaseTicks"/>). Default false; costs a few timer reads per Update.</summary>
     public bool ProfilePhases { get; init; }
 
+    /// <summary>Speed-dependent finest level (see <see cref="FinestLevelPolicy"/>): the finest level kept is the first one the focus needs at
+    /// least this many seconds to cross, so a fast focus does not stream levels it outruns. 0 (default) keeps every level always, as before.
+    /// A level below the finest has no chunks, no colliders and no edits until the focus slows down. About 1.5 is a good value.</summary>
+    public float FinestLevelSeconds { get; init; }
+    /// <summary>With <see cref="FinestLevelSeconds"/>: seconds the focus must be slow enough for a finer level before it comes back (default 0.5).</summary>
+    public float FinestLevelRelaxSeconds { get; init; } = 0.5f;
+
     /// <summary>Optional persistence (the manager does not dispose it). Null (default): edits are not saved. With a store, an edited
     /// LOD-0 chunk is written when it is evicted and read back instead of generated when it is requested again (saved data wins over
     /// the generator); see "Editing and persistence" in docs/streaming.md. All store access runs on one IO thread.</summary>
@@ -168,6 +175,13 @@ public sealed class ResidencyOptions
     /// <summary>Build border walls on chunk faces that touch another level (<see cref="ClipmapLayout.SeamMask"/>) so no cracks open between
     /// levels of different cell size. Costs some extra faces and meshes the underground chunks along level borders. Default false.</summary>
     public bool LodSeams { get; init; }
+    /// <summary>Mesh every chunk that is not uniform with walls on all six faces, so its mesh depends on the chunk alone: a neighbour arriving or leaving, or a
+    /// level border moving, never changes its geometry (the faces between two solid chunks are buried inside the ground). With <see cref="LodSeams"/>.
+    /// Ambient occlusion is unchanged (the mesher keeps the borders the level borders gave it for AO and occupancy, <see cref="IChunkSource.OpenFacesAoSplit"/>);
+    /// a neighbour or level border change still re-meshes the chunk, but with the same geometry, which costs a texture write with shader AO instead of a replacement upload. Costs about 14 % more vertices in surface chunks; saves the
+    /// replacement uploads for seam walls and neighbours (docs/streaming.md "Closed chunk meshes"). Uniform solid chunks keep the exact walls of
+    /// <see cref="LodSeams"/>. Default false: meshes as before.</summary>
+    public bool ClosedChunks { get; init; }
     /// <summary>Collision sub-cells per chunk edge, 1 (default), 2 or 4 (<see cref="MeshScheduler.CollisionSplit"/>). The mesher builds collision triangles for every level; only a game that uses them (level 0) reads them.</summary>
     public int CollisionSplit { get; init; } = 1;
     /// <summary>Highest level whose meshes carry collision triangles (default <see cref="int.MaxValue"/>: all, as before). A renderer that only
@@ -262,6 +276,9 @@ public sealed class ResidencyManager : IDisposable
         public bool Air;            // resident and uniform id 0: never meshed, displayed as nothing
         public bool Visible;        // a Show event is outstanding (not hidden since)
         public MeshData? Mesh;      // Meshed: the mesh waiting to be shown
+        public MeshData? Replacement;   // Displayed: a newer mesh waiting for its turn under the display budget (null with InReplaceQ: the chunk became empty)
+        public bool InReplaceQ;
+        public int ReplacementCost;     // vertices to count against the display budget (small when the geometry equals the displayed one: only the occupancy is written)
         public float RequestedAt;
         public int MeshCount;
         public int BlockedEpoch = -1;   // step 2 of EvaluateDisplay found a displayed ancestor while no chunk above this level had been hidden since
@@ -311,9 +328,14 @@ public sealed class ResidencyManager : IDisposable
     // time budget of the current Update
     private long _t0, _budgetTicks;
     // layout diff in progress, per level: 0 idle, 1 scanning the box, 2 scanning the records outside it
-    private readonly int[] _lvStage, _lvCur, _lvAge;      // _lvAge: Updates the diff has been pending (a diff that is a frame old runs to completion)
-    private readonly List<Rec>?[] _lvSnap;
+    private readonly int[] _lvStage, _lvCur, _lvAge;      // _lvStage: 0 idle, 1 work list to build, 2 running; _lvCur: cell cursor in the current box; _lvAge: Updates the diff has been pending (a diff that is a frame old runs to completion)
     private int _lvPending;
+    // incremental layout diff: per level the wanted set the records were last reconciled with (rec) and the one the layout asks for now (tgt), as
+    // a box and the hole inside it; the work is the cells of the differences between the two
+    private readonly LevelBoxes[] _lvRec, _lvTgt;
+    private readonly List<WorkBox>[] _lvWork, _lvCarry;      // _lvCarry: boxes a restarted diff had queued; its cells may already have been touched for a target that is gone
+    private readonly int[] _lvBox;
+    private readonly List<WorkBox> _boxScratch = [];
     private readonly Queue<Rec> _evictQ = new();
     private List<Rec> _waiting = [], _waitSwap = [];
     private Int3 _focusChunk0 = new(int.MinValue, 0, 0);
@@ -382,13 +404,15 @@ public sealed class ResidencyManager : IDisposable
     internal readonly long[] DebugRemeshWhy = new long[128], DebugRemeshWhyDisplayed = new long[128];
     /// <summary>Diagnostics: accepted re-meshes by dirty reason: all, those that drew exactly what the previous mesh drew, and those that were and stayed empty.</summary>
     internal readonly long[] DebugRemeshResult = new long[128], DebugRemeshSame = new long[128], DebugRemeshEmpty = new long[128];
-    /// <summary>Experiment switches (docs/streaming-rootcause.md); all off = unchanged behaviour. NoEvictRemesh / FaceOnlyRemesh: skip re-meshes caused
-    /// only by an evicted neighbour / only by edge and corner neighbours. Closed: chunks that are not uniform are meshed with walls on all six faces and
-    /// never re-meshed for a neighbour or a level border. OpenMissing: a face toward a chunk that is not resident gets a wall, and a chunk is not
-    /// re-meshed when a neighbour arrives or leaves (level borders still re-mesh). EvictCap: at most this many forced evictions per Update (0 = off).</summary>
-    internal static bool ExpNoEvictRemesh, ExpFaceOnlyRemesh, ExpClosed, ExpOpenMissing;
-    internal static int ExpEvictCap;
-    private bool _expMinApplied;
+    private readonly FinestLevelPolicy? _finest;
+    private readonly Queue<Rec> _replaceQ = new();
+    private int _dispSpent, _dispUnits, _acceptSpent;
+    private readonly List<(int Lod, Int3 C, MeshData M)> _deferred = [];
+    private bool _dispLimited;
+    private readonly List<DisplayUnit> _units = [];
+    private readonly List<Rec> _unitLeaves = [];
+    private readonly List<ShowCand> _shows = [];
+    private readonly bool _closed;
     private readonly byte[] _childBuf = new byte[VoxelVolume.ChunkVolume];
     private int _inFlight, _requestedCount, _meshPendingCount, _nextGen = 1;
     private bool _displayDirty;
@@ -459,6 +483,8 @@ public sealed class ResidencyManager : IDisposable
         _gen = generator;
         _layout = new ClipmapLayout(_o.Clipmap);
         _levels = _layout.Levels;
+        if (_o.FinestLevelSeconds > 0)
+            _finest = new FinestLevelPolicy(_o.Clipmap.RadiusH * 32.0 * _o.VoxelSize, _levels, _o.FinestLevelSeconds, _o.FinestLevelRelaxSeconds);
         _vols = new SparseVolume[_levels];
         _pool = new ChunkBufferPool(_o.MeshWorkers);
         _meshPrio = MeshPriorityOfKey;
@@ -472,7 +498,12 @@ public sealed class ResidencyManager : IDisposable
         _lvStage = new int[_levels];
         _lvCur = new int[_levels];
         _lvAge = new int[_levels];
-        _lvSnap = new List<Rec>?[_levels];
+        _lvRec = new LevelBoxes[_levels];
+        _lvTgt = new LevelBoxes[_levels];
+        _lvWork = new List<WorkBox>[_levels];
+        _lvBox = new int[_levels];
+        _lvCarry = new List<WorkBox>[_levels];
+        for (int n = 0; n < _levels; n++) { _lvWork[n] = []; _lvCarry[n] = []; }
         int footprint = 8 * _o.Clipmap.RadiusH * _o.Clipmap.RadiusH * _o.Clipmap.RadiusV;
         for (int n = 0; n < _levels; n++)
         {
@@ -480,7 +511,8 @@ public sealed class ResidencyManager : IDisposable
             _vols[n].Reserve(footprint * 2);      // growth would land on a busy frame
             _recs[n] = new Dictionary<Int3, Rec>(footprint * 2);
         }
-        _src = new LodChunkSource(_vols, _pool);
+        _closed = _o.ClosedChunks && _o.LodSeams;
+        _src = new LodChunkSource(_vols, _pool, _closed);
         _sched = new MeshScheduler(_src, palette, _o.VoxelSize, _o.MeshWorkers, _o.ShaderAo) { ShaderAoFilter = _o.ShaderAoMaxLevel == int.MaxValue ? null : (key => LodChunkSource.Decode(key, out _) <= _o.ShaderAoMaxLevel), PackRender = _o.PackRender, GeometryHash = _o.GeometryHash, CollisionSplit = _o.CollisionSplit, CollisionFilter = _o.MaxCollisionLevel == int.MaxValue ? null : (key => LodChunkSource.Decode(key, out _) <= _o.MaxCollisionLevel) };
         _exec = _o.Executor ?? new GenerationWorkers(_o.GenerationWorkers);
         _ownsExec = _o.Executor == null;
@@ -493,6 +525,23 @@ public sealed class ResidencyManager : IDisposable
             _ownsIo = _o.IoExecutor == null;
         }
     }
+
+    /// <summary>
+    /// How many vertices of new meshes one <see cref="Update"/> may put into <see cref="Events"/> (set it before each Update; default
+    /// <see cref="int.MaxValue"/> = everything at once, as before). The work is released in <b>units</b> a unit being one parent-to-children swap
+    /// (the parent's hide and its children's shows stay together), one chunk newly shown, or one replacement mesh of a displayed chunk, nearest to
+    /// the focus first, until the budget is spent; at least one unit per Update with a cost goes through. What does not fit waits: a displayed
+    /// parent stays displayed until its children are released, so the budget never opens a hole, it only delays detail. The caller scales
+    /// it to what its renderer can upload in a frame (the node derives it from the measured cost per vertex).
+    /// </summary>
+    public int DisplayBudget { get; set; } = int.MaxValue;
+
+    /// <summary>Vertices of meshes shown and hidden by the last <see cref="Update"/> (what the renderer has to upload: hidden chunks count with their last mesh; replacements that
+    /// drew the same geometry count a little). Reliable while <see cref="DisplayBudget"/> is set.</summary>
+    public int DisplayCost { get; private set; }
+
+    /// <summary>Display units (swaps, shows, replacements) waiting for the display budget.</summary>
+    public int WaitingUnits => _replaceQ.Count + (_displayDirty ? _obsolete.Count + _pendingShow.Count : 0);
 
     /// <summary>The layout (read-only use: queries and centres).</summary>
     public ClipmapLayout Layout => _layout;
@@ -522,7 +571,7 @@ public sealed class ResidencyManager : IDisposable
     /// <summary>True when nothing is waiting: no chunk requested or generating, no mesh pending, no swap or re-derive outstanding.</summary>
     public bool Settled =>
         _requestedCount == 0 && _inFlight == 0 && _meshPendingCount == 0 && _obsolete.Count == 0 && _pendingShow.Count == 0 &&
-        _stale.Count == 0 && !_displayDirty && _needMesh.Count == 0 && _held.Count == 0 && _done.IsEmpty && _sched.Pending == 0 && !HasDirty() &&
+        _stale.Count == 0 && !_displayDirty && _replaceQ.Count == 0 && _deferred.Count == 0 && _needMesh.Count == 0 && _held.Count == 0 && _done.IsEmpty && _sched.Pending == 0 && !HasDirty() &&
         _lvPending == 0 && _evictQ.Count == 0 && _waiting.Count == 0 && _rdActive.Count == 0 && _rdDone.IsEmpty &&
         _checkQ.Count == 0 && _checksInFlight == 0 && Volatile.Read(ref _saveInFlight) == 0 && _checkDone.IsEmpty;
 
@@ -811,6 +860,8 @@ public sealed class ResidencyManager : IDisposable
         foreach (MeshData m in _shown) _sched.Return(m);
         _shown.Clear();
         _events.Clear();
+        _dispLimited = DisplayBudget != int.MaxValue;
+        _dispSpent = 0; _dispUnits = 0; _acceptSpent = 0;
 
         float inv = 1f / _o.VoxelSize;
         Vector3 focusVox = focus * inv;
@@ -827,10 +878,15 @@ public sealed class ResidencyManager : IDisposable
         _budgetTicks = _o.UpdateBudgetMs > 0 ? (long)(_o.UpdateBudgetMs / 1000.0 * Stopwatch.Frequency) : 0;
 
         uint changed = _layout.Recentre(focusVox);
-        if (ClipmapLayout.ExpMinLevel > 0 && _expMinApplied) changed &= ~((1u << ClipmapLayout.ExpMinLevel) - 1);      // experiment: skipped levels are never diffed again
-        _expMinApplied = true;
+        if (_finest != null && deltaSeconds > 0)
+        {
+            // a fast focus switches the finest levels off, a slow one brings them back; only the levels between the old and the new finest level are diffed
+            uint moved = _layout.SetMinLevel(_finest.Update(velocity.Length(), deltaSeconds));
+            changed &= ~((1u << _layout.MinLevel) - 1);      // the centres of switched-off levels follow the focus, but nothing is diffed for them
+            changed |= moved;
+        }
         DebugRecentreMask = changed;
-        if (changed != 0) MarkLayout(changed | changed << 1);
+        ScheduleLayout();
         // queued mesh jobs follow the camera once it crosses a level-0 chunk
         var fc = new Int3((int)MathF.Floor(focusVox.X / 32f), (int)MathF.Floor(focusVox.Y / 32f), (int)MathF.Floor(focusVox.Z / 32f));
         if (fc != _focusChunk0)
@@ -857,6 +913,8 @@ public sealed class ResidencyManager : IDisposable
         // over budget: the evaluation waits one Update (never more), so a busy frame does not pay for it twice
         if (_displayDirty && _lvPending == 0 && (TimeLeft(1.0) || _displayDeferred >= 1)) { _displayDeferred = 0; EvaluateDisplay(); }
         else if (_displayDirty) _displayDeferred++;
+        if (_replaceQ.Count > 0) FlushReplacements();
+        DisplayCost = _dispSpent;
         Lap(ResidencyPhase.Display, ref t);
         DrainEvictions();
     }
@@ -866,15 +924,100 @@ public sealed class ResidencyManager : IDisposable
 
     // ------------------------------------------------------------------------------------------------ layout changes
 
-    private void MarkLayout(uint mask)
+    /// <summary>An axis-aligned box of chunk coordinates, <c>[Min, Max)</c>; empty when any extent is not positive.</summary>
+    private readonly struct Box(Int3 min, Int3 max)
     {
-        _displayDirty = true;
+        public readonly Int3 Min = min, Max = max;
+        public bool Empty => Max.X <= Min.X || Max.Y <= Min.Y || Max.Z <= Min.Z;
+        public bool Contains(Int3 c) => c.X >= Min.X && c.X < Max.X && c.Y >= Min.Y && c.Y < Max.Y && c.Z >= Min.Z && c.Z < Max.Z;
+        public Box Grow(int d) => new(new Int3(Min.X - d, Min.Y - d, Min.Z - d), new Int3(Max.X + d, Max.Y + d, Max.Z + d));
+        public bool Same(in Box o) => Empty ? o.Empty : !o.Empty && Min == o.Min && Max == o.Max;
+    }
+
+    /// <summary>What a level wants: its box and the hole of the finer level inside it. A level that is switched off has neither.</summary>
+    private struct LevelBoxes
+    {
+        public Box Foot, Hole;
+        public bool Same(in LevelBoxes o) => Foot.Same(o.Foot) && Hole.Same(o.Hole);
+    }
+
+    /// <summary>A box of cells to reconcile; <c>SeamOnly</c> boxes (the ring around a change) only refresh the seam masks of wanted chunks.</summary>
+    private readonly record struct WorkBox(Box B, bool SeamOnly);
+
+    private LevelBoxes BoxesOf(int n)
+    {
+        var r = default(LevelBoxes);
+        if (n < _layout.MinLevel) return r;
+        _layout.Footprint(n, out Int3 a, out Int3 b);
+        r.Foot = new Box(a, b);
+        if (n > _layout.MinLevel)
+        {
+            _layout.Footprint(n - 1, out Int3 fa, out Int3 fb);
+            r.Hole = new Box(new Int3(fa.X >> 1, fa.Y >> 1, fa.Z >> 1), new Int3(fb.X >> 1, fb.Y >> 1, fb.Z >> 1));
+        }
+        return r;
+    }
+
+    /// <summary>Compares what the layout wants now with what the last diff of each level was made for and queues a diff for the levels that differ.
+    /// A diff in progress restarts against the new target (it is idempotent and still starts from what the records were last reconciled with).</summary>
+    private void ScheduleLayout()
+    {
         for (int n = 0; n < _levels; n++)
         {
-            if ((mask & 1u << n) == 0) continue;
+            LevelBoxes now = BoxesOf(n);
+            if (_lvTgt[n].Same(now)) continue;
+            _lvTgt[n] = now;
+            _displayDirty = true;
             if (_lvStage[n] == 0) { _lvPending++; _lvAge[n] = 0; }
-            _lvStage[n] = 1;        // a diff in progress restarts against the new box: the diff is idempotent
+            else if (_lvStage[n] == 2)
+            {
+                // restarted before it was done: the cells it queued may have been created or changed for the old target, so they stay on the list
+                foreach (WorkBox wb in _lvWork[n]) if (!wb.SeamOnly) _lvCarry[n].Add(wb);
+            }
+            _lvStage[n] = 1;
             _lvCur[n] = 0;
+            _lvBox[n] = 0;
+        }
+    }
+
+    /// <summary>Adds the cells of <paramref name="a"/> that are not in <paramref name="b"/> as up to six boxes.</summary>
+    private static void Subtract(Box a, Box b, bool seamOnly, List<WorkBox> into)
+    {
+        if (a.Empty) return;
+        if (b.Empty || a.Max.X <= b.Min.X || a.Min.X >= b.Max.X || a.Max.Y <= b.Min.Y || a.Min.Y >= b.Max.Y || a.Max.Z <= b.Min.Z || a.Min.Z >= b.Max.Z) { into.Add(new WorkBox(a, seamOnly)); return; }
+        Int3 lo = a.Min, hi = a.Max;
+        if (lo.X < b.Min.X) { into.Add(new WorkBox(new Box(lo, new Int3(b.Min.X, hi.Y, hi.Z)), seamOnly)); lo = new Int3(b.Min.X, lo.Y, lo.Z); }
+        if (hi.X > b.Max.X) { into.Add(new WorkBox(new Box(new Int3(b.Max.X, lo.Y, lo.Z), hi), seamOnly)); hi = new Int3(b.Max.X, hi.Y, hi.Z); }
+        if (lo.Y < b.Min.Y) { into.Add(new WorkBox(new Box(lo, new Int3(hi.X, b.Min.Y, hi.Z)), seamOnly)); lo = new Int3(lo.X, b.Min.Y, lo.Z); }
+        if (hi.Y > b.Max.Y) { into.Add(new WorkBox(new Box(new Int3(lo.X, b.Max.Y, lo.Z), hi), seamOnly)); hi = new Int3(hi.X, b.Max.Y, hi.Z); }
+        if (lo.Z < b.Min.Z) { into.Add(new WorkBox(new Box(lo, new Int3(hi.X, hi.Y, b.Min.Z)), seamOnly)); lo = new Int3(lo.X, lo.Y, b.Min.Z); }
+        if (hi.Z > b.Max.Z) { into.Add(new WorkBox(new Box(new Int3(lo.X, lo.Y, b.Max.Z), hi), seamOnly)); }
+    }
+
+    private void BuildWork(int n)
+    {
+        List<WorkBox> w = _lvWork[n];
+        w.Clear();
+        LevelBoxes rec = _lvRec[n], tgt = _lvTgt[n];
+        // cells that entered or left the box, and cells that entered or left the hole
+        Subtract(tgt.Foot, rec.Foot, false, w);
+        Subtract(rec.Foot, tgt.Foot, false, w);
+        Subtract(rec.Hole, tgt.Hole, false, w);
+        Subtract(tgt.Hole, rec.Hole, false, w);
+        List<WorkBox> carry = _lvCarry[n];
+        if (carry.Count > 0) { w.AddRange(carry); carry.Clear(); }
+        if (_o.LodSeams)
+        {
+            // the chunks next to a changed cell may need other walls
+            int m = w.Count;
+            for (int i = 0; i < m; i++)
+            {
+                if (w[i].SeamOnly) continue;
+                Box g = w[i].B.Grow(1);
+                _boxScratch.Clear();
+                Subtract(g, w[i].B, true, _boxScratch);
+                w.AddRange(_boxScratch);
+            }
         }
     }
 
@@ -885,6 +1028,30 @@ public sealed class ResidencyManager : IDisposable
         for (int n = 0; n < _levels; n++) if (_lvStage[n] != 0) _lvAge[n]++;
     }
 
+    /// <summary>Brings the record of one cell in line with the layout: wanted chunks get a record (and their walls), unwanted ones lose their
+    /// wanted flag, and a record outside the box is queued for eviction unless it is still displayed or being generated (those leave on their own).</summary>
+    private void ReconcileCell(int n, Int3 c, Dictionary<Int3, Rec> level)
+    {
+        level.TryGetValue(c, out Rec? r);
+        bool inFoot = _layout.InFootprint(n, c);
+        if (inFoot && !_layout.InHole(n, c))
+        {
+            if (r == null) Create(n, c);
+            else
+            {
+                if (!r.Wanted) MakeWanted(r);
+                if (_o.LodSeams) UpdateSeam(r);
+            }
+        }
+        else if (r != null)
+        {
+            if (r.Wanted) MakeUnwanted(r);
+            // a displayed chunk stays until what covers it is ready (EvaluateDisplay), a generating one is dropped when its result arrives;
+            // the rest is evicted later, within the budget
+            if (!inFoot && r.State is not (ResidencyState.Displayed or ResidencyState.Generating) && level.ContainsKey(c)) _evictQ.Enqueue(r);
+        }
+    }
+
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private void RunLayoutCore()
     {
@@ -892,56 +1059,30 @@ public sealed class ResidencyManager : IDisposable
         {
             if (_lvStage[n] == 0) continue;
             Dictionary<Int3, Rec> level = _recs[n];
-            if (_lvStage[n] == 1)
+            if (_lvStage[n] == 1) { BuildWork(n); _lvStage[n] = 2; _lvCur[n] = 0; _lvBox[n] = 0; }
+            List<WorkBox> work = _lvWork[n];
+            int bi = _lvBox[n], cur = _lvCur[n], ticks = 0;
+            for (; bi < work.Count; bi++, cur = 0)
             {
-                _layout.Footprint(n, out Int3 a, out Int3 b);
-                int dx = b.X - a.X, dy = b.Y - a.Y, total = dx * dy * (b.Z - a.Z);
-                int i = _lvCur[n];
+                WorkBox wb = work[bi];
+                Box b = wb.B;
+                int dx = b.Max.X - b.Min.X, dy = b.Max.Y - b.Min.Y, total = dx * dy * (b.Max.Z - b.Min.Z);
+                int i = cur;
                 for (; i < total; i++)
                 {
-                    if ((i & 63) == 63 && _lvAge[n] == 0 && !TimeLeft(0.35)) break;
-                    var c = new Int3(a.X + i % dx, a.Y + i / dx % dy, a.Z + i / (dx * dy));
-                    bool desired = n >= ClipmapLayout.ExpMinLevel && !_layout.InHole(n, c);
-                    level.TryGetValue(c, out Rec? r);
-                    if (desired)
+                    if ((++ticks & 63) == 0 && _lvAge[n] == 0 && !TimeLeft(0.35)) break;
+                    var c = new Int3(b.Min.X + i % dx, b.Min.Y + i / dx % dy, b.Min.Z + i / (dx * dy));
+                    if (wb.SeamOnly)
                     {
-                        if (r == null) Create(n, c);
-                        else
-                        {
-                            if (!r.Wanted) MakeWanted(r);
-                            if (_o.LodSeams) UpdateSeam(r);
-                        }
+                        if (level.TryGetValue(c, out Rec? r) && r.Wanted) UpdateSeam(r);
                     }
-                    else if (r != null && r.Wanted) MakeUnwanted(r);
+                    else ReconcileCell(n, c, level);
                 }
-                _lvCur[n] = i;
-                if (i < total) return;
-                // records outside the box: snapshot, then walk it
-                var snap = _lvSnap[n] ?? new List<Rec>();
-                snap.Clear();
-                foreach (Rec r in level.Values)
-                    if (!_layout.InFootprint(n, r.C)) snap.Add(r);
-                _lvSnap[n] = snap;
-                _lvStage[n] = 2;
-                _lvCur[n] = 0;
+                if (i < total) { _lvBox[n] = bi; _lvCur[n] = i; return; }
             }
-            List<Rec> outside = _lvSnap[n]!;
-            int j = _lvCur[n];
-            for (; j < outside.Count; j++)
-            {
-                if ((j & 31) == 31 && _lvAge[n] == 0 && !TimeLeft(0.35)) break;
-                Rec r = outside[j];
-                if (!level.TryGetValue(r.C, out Rec? cur) || !ReferenceEquals(cur, r) || _layout.InFootprint(n, r.C)) continue;      // (a recycled record may be back inside)
-                if (r.Wanted) MakeUnwanted(r);
-                // a displayed chunk stays until what covers it is ready (EvaluateDisplay), a generating one is dropped
-                // when its result arrives; the rest is evicted later, within the budget
-                if (r.State is ResidencyState.Displayed or ResidencyState.Generating) continue;
-                if (!level.ContainsKey(r.C)) continue;
-                _evictQ.Enqueue(r);
-            }
-            _lvCur[n] = j;
-            if (j < outside.Count) return;
-            outside.Clear();
+            // done: the records now match the target this work was built for
+            _lvRec[n] = _lvTgt[n];
+            work.Clear();
             _lvStage[n] = 0;
             _lvPending--;
         }
@@ -953,7 +1094,6 @@ public sealed class ResidencyManager : IDisposable
     {
         int done = 0;
         int floor = 16 + _evictQ.Count / 4;      // the backlog shrinks geometrically even with no time left
-        if (ExpEvictCap > 0) floor = Math.Min(floor, ExpEvictCap);
         while (_evictQ.Count > 0 && (done < floor || TimeLeft(1.0)))
         {
             Rec r = _evictQ.Dequeue();
@@ -973,7 +1113,7 @@ public sealed class ResidencyManager : IDisposable
     {
         Rec r = _recPool.Count > 0 ? _recPool.Pop() : new Rec();
         r.Lod = lod; r.C = c; r.Gen = _nextGen++; r.State = state; r.Wanted = wanted;
-        r.MeshPending = false; r.Air = false; r.Visible = false; r.Mesh = null;
+        r.MeshPending = false; r.Air = false; r.Visible = false; r.Mesh = null; r.Replacement = null; r.InReplaceQ = false;
         r.RequestedAt = _time; r.MeshCount = 0; r.BlockedEpoch = -1; r.Waiting = false; r.InstalledAt = 0; r.Pooled = false; r.Edited = false; r.Saved = 0; r.Conn = ChunkConnectivity.AllConnected; r.HasConn = false; r.Seam = 0;
         r.WhyAcc = 0; r.HasLast = false;
         return r;
@@ -985,6 +1125,7 @@ public sealed class ResidencyManager : IDisposable
         if (r.Pooled) return;
         r.Pooled = true;
         r.Mesh = null;
+        if (r.InReplaceQ || r.Replacement != null) DropReplacement(r);
         _recPool.Push(r);
     }
 
@@ -1039,6 +1180,7 @@ public sealed class ResidencyManager : IDisposable
     private void DropMesh(Rec r)
     {
         if (r.Mesh != null) { _sched.Return(r.Mesh); r.Mesh = null; }
+        if (r.InReplaceQ || r.Replacement != null) DropReplacement(r);
     }
 
     private void Evict(Rec r)
@@ -1421,15 +1563,6 @@ public sealed class ResidencyManager : IDisposable
                 r.WhyAcc |= why;
                 if (r.MeshCount > 0)
                 {
-                    // experiments: skip re-meshes whose only cause cannot change what must be drawn
-                    const byte evict = SparseVolume.DirtyNeighbourEvict | SparseVolume.DirtyDiagonalEvict, diag = SparseVolume.DirtyDiagonalInstall | SparseVolume.DirtyDiagonalEvict;
-                    if (ExpNoEvictRemesh && (why & ~evict) == 0) continue;
-                    if (ExpFaceOnlyRemesh && (why & ~diag) == 0) continue;
-                    if ((ExpClosed || ExpOpenMissing) && !v.IsChunkUniform(c, out _))
-                    {
-                        const byte own = SparseVolume.DirtySelfInstall | SparseVolume.DirtyEdit;
-                        if (ExpClosed ? (why & own) == 0 : (why & (own | SparseVolume.DirtyOpenFaces)) == 0) continue;
-                    }
                     DebugRemeshWhy[why & 127]++;
                     if (r.State == ResidencyState.Displayed) DebugRemeshWhyDisplayed[why & 127]++;
                 }
@@ -1444,6 +1577,14 @@ public sealed class ResidencyManager : IDisposable
         }
     }
 
+    /// <summary>Most refinement meshes (finer chunks waiting to replace a displayed coarser one) parked under the display budget; beyond it the workers' results stay in the scheduler.</summary>
+    private const int DeferredLimit = 192;
+
+    /// <summary>True for the first mesh of a wanted chunk that sits under a displayed coarser chunk: it only refines what is already on screen, so it may
+    /// wait for the display budget (a chunk that fills space nothing displays never does).</summary>
+    private bool IsRefinement(int lod, Int3 c) =>
+        _recs[lod].TryGetValue(c, out Rec? r) && r.Wanted && r.State == ResidencyState.Installed && r.MeshPending && DisplayedAncestor(r);
+
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private void TakeMeshes()
     {
@@ -1457,10 +1598,31 @@ public sealed class ResidencyManager : IDisposable
             }
             else i++;
         }
-        while (_sched.TryTakeResult(out Int3 key, out MeshData m))
+        // refinements that waited for the budget, oldest (nearest and coarsest first, the order the workers delivered them) first
+        int accepted = 0;
+        if (_deferred.Count > 0)
+        {
+            int i = 0;
+            for (; i < _deferred.Count; i++)
+            {
+                if (_dispLimited && accepted > 0 && _acceptSpent >= DisplayBudget) break;
+                var h = _deferred[i];
+                _acceptSpent += h.M.VertexCount;
+                accepted++;
+                AcceptMesh(h.Lod, h.C, h.M);
+            }
+            _deferred.RemoveRange(0, i);
+        }
+        while (!(_dispLimited && _deferred.Count >= DeferredLimit) && _sched.TryTakeResult(out Int3 key, out MeshData m))
         {
             int lod = LodChunkSource.Decode(key, out Int3 c);
             if (_o.AcceptMeshHook != null && !_o.AcceptMeshHook(lod, c)) { _held.Add((lod, c, m)); continue; }
+            if (_dispLimited && IsRefinement(lod, c))
+            {
+                if (accepted > 0 && _acceptSpent >= DisplayBudget) { _deferred.Add((lod, c, m)); continue; }
+                _acceptSpent += m.VertexCount;
+                accepted++;
+            }
             AcceptMesh(lod, c, m);
         }
     }
@@ -1478,9 +1640,11 @@ public sealed class ResidencyManager : IDisposable
         r.MeshPending = false;
         _meshesAccepted++; if (r.MeshCount++ == 0) _chunksMeshed++;
         _meshPendingCount--;
+        bool sameGeo = false;
         {
             int verts = m.IsEmpty ? 0 : m.VertexCount;
             ulong hash = m.HasGeometryHash ? m.GeometryHash : 0;
+            sameGeo = m.HasGeometryHash && r.HasLast && verts == r.LastVerts && hash == r.LastHash;
             if (r.MeshCount > 1 && r.HasLast)
             {
                 int w = r.WhyAcc & 127;
@@ -1515,22 +1679,61 @@ public sealed class ResidencyManager : IDisposable
                 break;
             case ResidencyState.Displayed:
                 AcceptedReplacedDisplayed++;
-                if (mesh != null)
+                if (_dispLimited)
                 {
-                    _events.Add(new DisplayEvent(true, r.C, r.Lod, mesh));
-                    _shown.Add(mesh);
-                    r.Visible = true;
+                    // under a display budget the replacement waits its turn (newest wins)
+                    if (r.Replacement != null) _sched.Return(r.Replacement);
+                    r.Replacement = mesh;
+                    r.ReplacementCost = mesh == null ? 0 : sameGeo ? Math.Min(mesh.VertexCount, 256) : mesh.VertexCount;
+                    if (!r.InReplaceQ) { r.InReplaceQ = true; _replaceQ.Enqueue(r); }
+                    break;
                 }
-                else if (r.Visible)
-                {
-                    _events.Add(new DisplayEvent(false, r.C, r.Lod, null));
-                    r.Visible = false;
-                }
+                EmitReplacement(r, mesh);
                 break;
         }
     }
 
     // ------------------------------------------------------------------------------------------------ display set
+
+    private void EmitReplacement(Rec r, MeshData? mesh)
+    {
+        if (mesh != null)
+        {
+            _events.Add(new DisplayEvent(true, r.C, r.Lod, mesh));
+            _shown.Add(mesh);
+            r.Visible = true;
+        }
+        else if (r.Visible)
+        {
+            _events.Add(new DisplayEvent(false, r.C, r.Lod, null));
+            r.Visible = false;
+        }
+    }
+
+    /// <summary>Releases waiting replacement meshes of displayed chunks while the display budget lasts (at least one unit with a cost per Update).</summary>
+    private void FlushReplacements()
+    {
+        while (_replaceQ.Count > 0)
+        {
+            Rec r = _replaceQ.Peek();
+            if (!r.InReplaceQ) { _replaceQ.Dequeue(); continue; }      // dropped while waiting
+            int cost = r.ReplacementCost;
+            if (cost > 0 && _dispLimited && _dispSpent >= DisplayBudget && _dispUnits > 0) break;
+            _replaceQ.Dequeue();
+            r.InReplaceQ = false;
+            MeshData? m = r.Replacement;
+            r.Replacement = null;
+            if (r.State != ResidencyState.Displayed || !r.Wanted) { if (m != null) _sched.Return(m); continue; }
+            EmitReplacement(r, m);
+            if (cost > 0) { _dispSpent += cost; _dispUnits++; }
+        }
+    }
+
+    private void DropReplacement(Rec r)
+    {
+        if (r.Replacement != null) { _sched.Return(r.Replacement); r.Replacement = null; }
+        r.InReplaceQ = false;       // the queue entry is skipped when it comes up
+    }
 
     private void ShowRec(Rec r)
     {
@@ -1550,9 +1753,9 @@ public sealed class ResidencyManager : IDisposable
         _hideEpoch[r.Lod]++;
         if (r.Visible) { _events.Add(new DisplayEvent(false, r.C, r.Lod, null)); r.Visible = false; }
         _obsolete.Remove(r);
+        if (r.InReplaceQ || r.Replacement != null) DropReplacement(r);
         if (_layout.InFootprint(r.Lod, r.C)) r.State = ResidencyState.Installed;   // kept resident for when it is wanted again
-        else if (ExpEvictCap > 0) { r.State = ResidencyState.Installed; _evictQ.Enqueue(r); }      // experiment: evicted later, within the cap, instead of inside the swap
-        else Evict(r);
+        else { r.State = ResidencyState.Installed; _evictQ.Enqueue(r); }      // evicted later with the time that is left, not inside the swap
     }
 
     /// <summary>The wanted ancestor of a chunk, or null.</summary>
@@ -1593,16 +1796,44 @@ public sealed class ResidencyManager : IDisposable
         return true;
     }
 
+    /// <summary>One swap that must reach the renderer in a single Update: a group of obsolete displayed chunks replaced by one coarser chunk
+    /// (<see cref="Parent"/>), or one obsolete chunk replaced by the finer chunks in <see cref="_unitLeaves"/>.</summary>
+    private struct DisplayUnit
+    {
+        public Rec Head;
+        public Rec? Parent;
+        public List<Rec>? Group;
+        public int LeafStart, LeafCount, Cost;
+        public float Key;
+    }
+
+    private struct ShowCand { public Rec R; public int Cost; }
+
+    private static readonly Comparison<DisplayUnit> UnitByKey = static (a, b) => a.Key.CompareTo(b.Key);
+
+    /// <summary>Distance of a chunk's centre from the focus in level-0 chunk units (ordering of units under the display budget: nearest first).</summary>
+    private float DisplayKey(int lod, Int3 c)
+    {
+        double chunk = 1.0 / (1 << lod) / 32.0;
+        double dx = (c.X + 0.5) - _led.X * chunk, dy = (c.Y + 0.5) - _led.Y * chunk, dz = (c.Z + 0.5) - _led.Z * chunk;
+        return (float)(Math.Sqrt(dx * dx + dy * dy + dz * dz) * (1 << lod));
+    }
+
+    private static int CostOf(Rec r) => r.Mesh?.VertexCount ?? 0;
+
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private void EvaluateDisplay()
     {
         _displayDirty = false;
+        bool deferred = false;
 
         // 1. displayed chunks that are no longer wanted: swap them for what covers them, or drop them
         if (_obsolete.Count > 0)
         {
             _scratch.Clear();
             _scratch.AddRange(_obsolete);
+            _units.Clear();
+            _unitLeaves.Clear();
             foreach (Rec a in _scratch)
             {
                 if (a.Wanted || a.State != ResidencyState.Displayed) { _obsolete.Remove(a); continue; }
@@ -1626,23 +1857,50 @@ public sealed class ResidencyManager : IDisposable
                     }
                     if (ok)
                     {
-                        HideRec(a);
-                        foreach (Rec l in _leaves) ShowRec(l);
+                        var u = new DisplayUnit { Head = a, LeafStart = _unitLeaves.Count, LeafCount = _leaves.Count, Cost = a.Visible ? a.LastVerts : 0, Key = _dispLimited ? DisplayKey(a.Lod, a.C) : 0 };
+                        foreach (Rec l in _leaves) { _unitLeaves.Add(l); u.Cost += CostOf(l); }
+                        _units.Add(u);
                     }
                 }
-                else HideRec(a);      // left the outermost level: nothing replaces it
+                else { if (a.Visible) _dispSpent += a.LastVerts; HideRec(a); }      // left the outermost level: nothing replaces it
             }
             foreach (var kv in _groups)
             {
                 if (kv.Key.State == ResidencyState.Meshed)
                 {
-                    foreach (Rec a in kv.Value) HideRec(a);
-                    ShowRec(kv.Key);
+                    int hides = 0;
+                    foreach (Rec a in kv.Value) if (a.Visible) hides += a.LastVerts;
+                    _units.Add(new DisplayUnit { Head = kv.Value[0], Parent = kv.Key, Group = kv.Value, Cost = CostOf(kv.Key) + hides, Key = _dispLimited ? DisplayKey(kv.Key.Lod, kv.Key.C) : 0 });
                 }
-                kv.Value.Clear();
-                _listPool.Push(kv.Value);
+                else { kv.Value.Clear(); _listPool.Push(kv.Value); }
             }
             _groups.Clear();
+            if (_dispLimited && _units.Count > 1) SortUnitsIfOverBudget();
+            for (int i = 0; i < _units.Count; i++)
+            {
+                DisplayUnit u = _units[i];
+                if (u.Cost > 0 && _dispLimited && _dispSpent >= DisplayBudget && _dispUnits > 0)
+                {
+                    deferred = true;
+                    if (u.Group != null) { u.Group.Clear(); _listPool.Push(u.Group); }
+                    continue;
+                }
+                if (u.Group != null)
+                {
+                    foreach (Rec a in u.Group) HideRec(a);
+                    ShowRec(u.Parent!);
+                    u.Group.Clear();
+                    _listPool.Push(u.Group);
+                }
+                else
+                {
+                    HideRec(u.Head);
+                    for (int k = 0; k < u.LeafCount; k++) ShowRec(_unitLeaves[u.LeafStart + k]);
+                }
+                if (u.Cost > 0) { _dispSpent += u.Cost; _dispUnits++; }
+            }
+            _units.Clear();
+            _unitLeaves.Clear();
         }
 
         // 2. wanted, meshed chunks with nothing displayed above them show up
@@ -1652,15 +1910,31 @@ public sealed class ResidencyManager : IDisposable
             for (int m = _levels - 1; m >= 0; m--) above[m] = above[m + 1] + (m + 1 < _levels ? _hideEpoch[m + 1] : 0);
             _scratch.Clear();
             _scratch.AddRange(_pendingShow);
+            _shows.Clear();
             foreach (Rec r in _scratch)
             {
                 if (!r.Wanted || r.State != ResidencyState.Meshed) { _pendingShow.Remove(r); continue; }
                 int e = above[r.Lod];
                 if (r.BlockedEpoch == e) continue;       // still blocked: nothing above it was hidden since the last check
                 if (DisplayedAncestor(r)) { r.BlockedEpoch = e; continue; }      // waits for its siblings (step 1 swaps them together)
-                ShowRec(r);
+                _shows.Add(new ShowCand { R = r, Cost = CostOf(r) });
             }
+            // chunks that fill space nothing displays yet (the leading edge of every level) are never held back: a hole is worse than a late detail
+            foreach (ShowCand c in _shows)
+            {
+                ShowRec(c.R);
+                if (c.Cost > 0) { _dispSpent += c.Cost; _dispUnits++; }
+            }
+            _shows.Clear();
         }
+        if (deferred) _displayDirty = true;       // the rest is released by the next Update
+    }
+
+    private void SortUnitsIfOverBudget()
+    {
+        long total = 0;
+        foreach (DisplayUnit u in _units) total += u.Cost;
+        if (_dispSpent + total > DisplayBudget) _units.Sort(UnitByKey);
     }
 
     // ------------------------------------------------------------------------------------------------ edits
@@ -1825,7 +2099,9 @@ internal sealed class LodChunkSource : IChunkSource, IReadEpochSource
 
     private readonly ChunkBufferPool? _pool;
 
-    public LodChunkSource(SparseVolume[] levels, ChunkBufferPool? pool = null) { _v = levels; _pool = pool; }
+    private readonly bool _closed;
+
+    public LodChunkSource(SparseVolume[] levels, ChunkBufferPool? pool = null, bool closed = false) { _v = levels; _pool = pool; _closed = closed; }
 
     int IReadEpochSource.ReadSlots => _pool?.ReaderSlots ?? 0;
     void IReadEpochSource.EnterRead(int slot) => _pool?.Enter(slot);
@@ -1862,15 +2138,10 @@ internal sealed class LodChunkSource : IChunkSource, IReadEpochSource
         SparseVolume? v = Pick(chunk, out Int3 c);
         if (v == null) return 0;
         uint m = v.OpenFaces(c);
-        if ((ResidencyManager.ExpClosed || ResidencyManager.ExpOpenMissing) && !v.IsChunkUniform(c, out _))
+        if (_closed && !v.IsChunkUniform(c, out _))
         {
-            if (ResidencyManager.ExpClosed) return 63;
-            if (!v.IsResident(new Int3(c.X + 1, c.Y, c.Z))) m |= 1;
-            if (!v.IsResident(new Int3(c.X - 1, c.Y, c.Z))) m |= 2;
-            if (!v.IsResident(new Int3(c.X, c.Y + 1, c.Z))) m |= 4;
-            if (!v.IsResident(new Int3(c.X, c.Y - 1, c.Z))) m |= 8;
-            if (!v.IsResident(new Int3(c.X, c.Y, c.Z + 1))) m |= 16;
-            if (!v.IsResident(new Int3(c.X, c.Y, c.Z - 1))) m |= 32;
+            // walls on every face; the AO border stays what the level borders (m) say, so the occlusion is what an open mesh would get
+            return 63 | IChunkSource.OpenFacesAoSplit | (m << 8);
         }
         return m;
     }

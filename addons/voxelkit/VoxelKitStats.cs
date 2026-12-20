@@ -68,8 +68,6 @@ public static class VoxelKitStats
     public static long TerrainShows, TerrainHides, TerrainShowVerts, TerrainRebuiltChunks, TerrainAoWrites, TerrainShowsNew, TerrainShowNewVerts;
     /// <summary>Root-cause instrumentation: Stopwatch timestamp at the end of the last renderer pre-draw callback (0 = none yet).</summary>
     public static long LastPreDrawEndTs;
-    /// <summary>Root-cause instrumentation (RegionSurface.DebugShadowCopy): ticks assembling a region's bytes by copying per-chunk slices and rebasing indices.</summary>
-    public static long ShadowCopyTicks;
 
     /// <summary>Clears every counter (leaves <see cref="Enabled"/> alone).</summary>
     public static void Reset()
@@ -86,7 +84,6 @@ public static class VoxelKitStats
         TerrainAllocRes = TerrainAllocEv = TerrainAllocCol = TerrainAllocPre = 0;
         SrvMeshClearTicks = SrvMeshAddTicks = SrvMeshMiscTicks = SrvTexTicks = SrvInstTicks = SrvFreeTicks = SurfaceVariantTicks = AoFillTicks = 0;
         SrvMeshAdds = SrvTexUpdates = SrvCreates = SrvFrees = SrvSlowPathAdds = 0;
-        ShadowCopyTicks = 0;
         TerrainShows = TerrainHides = TerrainShowVerts = TerrainRebuiltChunks = TerrainAoWrites = TerrainShowsNew = TerrainShowNewVerts = 0;
     }
 

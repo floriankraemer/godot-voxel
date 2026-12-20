@@ -58,6 +58,13 @@ public partial class PerfHarness : Node3D
             AddChild(new VisibilityTest());
             return;
         }
+        if (OS.GetCmdlineUserArgs().Contains("--scene=aoshots"))
+        {
+            // deterministic stills for pixel comparisons (see AoShotTest)
+            SetProcess(false);
+            AddChild(new AoShotTest());
+            return;
+        }
         if (OS.GetCmdlineUserArgs().Contains("--scene=seams"))
         {
             // LOD seam crack test (see SeamTest).

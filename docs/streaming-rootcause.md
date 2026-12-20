@@ -84,10 +84,10 @@ is among the first three verified uploads and the path stays on. So:
   installed or evicted, seam mask, edit); `ResidencyManager` counts re-mesh requests and re-mesh results by cause, and
   whether the result drew the same geometry or stayed empty.
 - `StreamTest`: `--csv=path` writes one row per flight frame (63 columns: the parts, residency phases with `--profile`,
-  counts, server-call times, GC pause, the time from the end of pre-draw to `frame_post_draw`). `--exp=a,b` sets the
-  experiment switches listed in section 5.
-- Experiment switches are `internal static` fields named `Exp*` or `Debug*` in `ResidencyManager`, `ClipmapLayout`,
-  `RegionSurface`, `ChunkColliders`. They exist to reproduce the numbers here and should be deleted as the fixes land.
+  counts, server-call times, GC pause, the time from the end of pre-draw to `frame_post_draw`). `--exp=a,b` set the
+  experiment switches listed in section 5 (removed).
+- (Deleted in the follow-up, section 6 item 8: the experiment switches were `internal static` fields named `Exp*` or `Debug*` in `ResidencyManager`, `ClipmapLayout`,
+  `RegionSurface`, `ChunkColliders`. They existed to reproduce the numbers here.)
 
 ## 3. Cost model of a frame (seams on, 50 m/s, Debug)
 
@@ -424,20 +424,39 @@ layout's region count would remove them.
 
 In this order; each step is measured with the stream harness in both builds, and with `--csv` for p99.
 
-1. **Harness.** Optimized-build switch for `run-perf.sh` (`--no-incremental -p:Optimize=true`, Debug rebuilt after); fail
+1. **Harness. DONE** (`OPT=1 tools/perf/run-perf.sh`, `NOBUILD=1`, fails on the array-path warning). Optimized-build switch for `run-perf.sh` (`--no-incremental -p:Optimize=true`, Debug rebuilt after); fail
    on the array-path warning. Report Debug and optimized side by side from now on.
-2. **Speed-dependent finest level** (cause 1). Largest gain, small code, mostly `ClipmapLayout` and the layout diff;
+2. **Speed-dependent finest level** (cause 1). **DONE** as opt-in `VoxelTerrain.AdaptiveDetail` (docs/streaming.md "Adaptive detail (measured)"). Largest gain, small code, mostly `ClipmapLayout` and the layout diff;
    decide the default `T` and what collision at speed should do.
-3. **Closed chunk meshes for streaming** (cause 3). Removes the seam and neighbour re-meshes, the seam work in the layout
+3. **Closed chunk meshes for streaming** (cause 3). **DONE, adopted** after the screenshot check (docs/streaming.md "Closed chunk meshes"); the AO-refreshing re-meshes stay (same geometry, texture write), so the gain is -10 to -20 % node time, less than the experiment. Removes the seam and neighbour re-meshes, the seam work in the layout
    scan and the neighbour bumps; add the occupancy-only refresh.
-4. **Swap units and one frame budget** (cause 4), with deferred evictions and an incremental layout diff (cause 5). This
+4. **Swap units and one frame budget** (cause 4) **DONE except as a default**: incremental layout diff and deferred evictions are in and on (-23 % / -49 % residency update avg / p99 in Debug); the swap-unit budget exists (`DisplayBudget`, `FrameBudgetMs`) but did not pay (docs/streaming.md "Incremental layout diff, deferred evictions, frame budget"), so it is off, with deferred evictions and an incremental layout diff (cause 5). This
    is what bounds p99 and max.
-5. **Array pooling by size class** (cause 7), to remove the collections that set every max frame.
-6. **Optimized add-on code for editor runs** (cause 2 b), if games are expected to hit the targets when run from the
+5. **Array pooling by size class** (cause 7) **DONE** (`SizeClassPool<T>`: allocation per flight 180 to 102 MB, 0 collections after warm-up), to remove the collections that set every max frame.
+6. **Optimized add-on code for editor runs** (cause 2 b) **DONE** (Core as its own optimized assembly: Debug node 5.4 to 3.9 ms; `Optimize` in the game's Debug config; more `AggressiveOptimization` measured no gain; docs/performance.md "Running from the editor"), if games are expected to hit the targets when run from the
    editor.
 7. **Worker-side final encoding and partial occupancy fill** (cause 6), only if rebuilds still matter after 2 to 4.
-8. Delete the `Exp*` switches used here as their fixes land.
+8. Delete the `Exp*` switches used here as their fixes land. **DONE**: `ExpMinLevel` became `ClipmapLayout.MinLevel`, `closed` / `openmissing` became `ClosedChunks`, the others (`strictaabb`, `slowpath`, `shadowcopy`, `noevict`, `faceonly`, `evictcap`, `spacelast`) and `--exp=` are gone from the code. Kept: the re-mesh counters by cause (`ResidencyManager.DebugRemesh*`), the per-frame CSV trace, the `VoxelKitStats` server-call timers and the hole-sample breakdown.
 
 Measured so far on the way there, as experiments: steps 1 and 2 give 0.61 / 3.20 / 8.18 at 50 m/s and 0.88 / 3.74 / 8.61
 at 300 m/s; with step 3 as well 0.49 / 2.91 / 11.61 and 0.66 / 3.00 / 8.72 (the 11.61 is a collection pause, step 5).
 Targets: p99 4, max 8.
+
+## 7. Status after the follow-up
+
+Done in the order of section 6 (details and measurements in [streaming.md](streaming.md): "Adaptive detail", "Closed chunk meshes", "Incremental layout diff, deferred evictions, frame budget", "Size-class array pooling"; [performance.md](performance.md) "Running from the editor"):
+1 harness (`OPT=1`, `NOBUILD=1`, `BUILD_ARGS`, fails on the array-path fallback), 2 `VoxelTerrain.AdaptiveDetail` (opt-in), 3 closed chunk meshes (adopted, `ClosedChunks`, after the screenshot check), 4 incremental layout diff and deferred evictions (in), swap-unit frame budget (built, measured, off), 5 size-class pooling, 6 Core as its own optimized assembly (documented, demo switch), 8 experiment switches deleted. 7 (worker-side final encoding) was not needed: with the other steps the region encode is about 0.2 ms per frame in an optimized build.
+
+Final numbers, 30 s flight, 8 cm voxels, 9 levels, seams on, closed meshes, node avg / p99 / max ms, holes, GC collections after the first 10 s (gen0 / gen2). Debug is the assembly Godot builds from the editor, optimized is `-p:Optimize=true` (what an exported game runs). Targets: p99 4, max 8, ~0 collections after warm-up, 0 holes.
+
+| | Debug | optimized |
+|---|---|---|
+| 50 m/s, AdaptiveDetail off | 5.62 / 12.09 / 28.7, 0 holes, 1 / 0 | 2.94 / 6.13 / 29.6, 0 holes, 2 / 1 |
+| 50 m/s, AdaptiveDetail on | 1.23 / 5.84 / 8.53, 0 holes, 0 / 0 | **0.52 / 2.86 / 6.82**, 0 holes, 0 / 0 |
+| 300 m/s, AdaptiveDetail off | 4.91 / 13.20 / 22.6, 0 holes, 2 / 1 | 2.99 / 7.33 / 21.6, 239 hole samples (level-8 chunks at the 4 km probe ring, not yet shown), 3 / 1 |
+| 300 m/s, AdaptiveDetail on | 0.89 / 6.37 / 13.8, 0 holes, 2 / 1 | **0.34 to 0.36 / 2.73 / 10.2 to 18.5**, 0 holes, 0 / 0 |
+
+For comparison, the start of this follow-up (Debug 50 m/s: 5.38 / 12.02 / 30.7; 300 m/s: 4.77 / 14.13 / 33.0; optimized 50 m/s 3.80 / 7.28 / 31.3). With adaptive detail the optimized build meets the targets at p99 (2.7 to 2.9 ms) and, at 50 m/s, at max (6.8 ms); at 300 m/s the max is one collection or level-switch burst (10 to 18 ms). Without it the optimized p99 is 6.1 to 7.3 ms: the streamer then has to build everything the focus sweeps, and nothing short of dropping the finest levels bounded that (the swap-unit budget did not). Static seam test: 0 crack pixels; crack test in flight (`--scene=seams --fly=N`) still shows transient cracks in 8 to 20 % of frames (open meshes: 10 to 25 %). In the optimized build at 300 m/s without adaptive detail holes remain at the outermost ring (a level-8 chunk wanted, loaded and not meshed yet), with open and closed meshes alike.
+
+What is left: the p99 of the always-everything mode (colliders 1.1 ms at 12 builds per frame, region uploads, level-8 meshing lag at the leading edge); the region encode could be done by the workers (step 7); the Godot-side upload code is still Debug in the editor (only Core can be split off); transient seam cracks while a border moves; a game that needs collision at speed needs a small level-0 bubble without rendering (separate feature).
+

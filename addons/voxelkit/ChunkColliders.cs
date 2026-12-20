@@ -40,7 +40,6 @@ internal sealed class ChunkColliders
     private int _maxPooled = 32;
     /// <summary>Face buffers kept for reuse (default 32). A streaming world turns over hundreds of colliders per second, so it raises this.</summary>
     public int PoolCapacity { get => _maxPooled; set => _maxPooled = Math.Max(0, value); }
-    private readonly List<Vector3[]> _pool = new();
     // One reused dictionary for PhysicsServer3D.ShapeSetData; only the "faces" entry is replaced per build.
     private readonly Godot.Collections.Dictionary _shapeData = new() { { "faces", new Variant() }, { "backface_collision", true } };
     private (int X, int Y, int Z) _orderCell;
@@ -74,21 +73,12 @@ internal sealed class ChunkColliders
     public Vector3[] Rent(int count)
     {
         if (count == 0) return Array.Empty<Vector3>();
-        // the newest buffers first, a few of them: the first one that is long enough (swap-remove)
-        for (int i = _pool.Count - 1, tries = 0; i >= 0 && tries < 16; i--, tries++)
-        {
-            var b = _pool[i];
-            if (b.Length < count) continue;
-            _pool[i] = _pool[^1];
-            _pool.RemoveAt(_pool.Count - 1);
-            return b;
-        }
-        return new Vector3[Math.Max(count + count / 4, 256)];
+        return SizeClassPool<Vector3>.Rent(count, 256);
     }
 
     private void Return(Vector3[] b)
     {
-        if (b.Length != 0 && _pool.Count < _maxPooled) _pool.Add(b);
+        if (b.Length != 0 && _maxPooled > 0) SizeClassPool<Vector3>.Return(b);
     }
 
     /// <summary>Queues new collision for a chunk (chunk-local triangles in the first <paramref name="count"/> entries of a buffer
@@ -204,9 +194,6 @@ internal sealed class ChunkColliders
         _orderDirty = false;
     }
 
-    /// <summary>Experiment switch (docs/streaming-rootcause.md): a new body is put into the space last, with its shape and transform already set.</summary>
-    internal static bool DebugSpaceLast;
-
     private void Build(Int3 chunk, Vector3[] faces, int count, int[]? cellEnds, Transform3D worldXf)
     {
         if (cellEnds != null) { BuildSplit(chunk, faces, count, cellEnds, worldXf); return; }
@@ -224,7 +211,7 @@ internal sealed class ChunkColliders
             e.Shape = PhysicsServer3D.ConcavePolygonShapeCreate();
             e.Body = PhysicsServer3D.BodyCreate();
             PhysicsServer3D.BodySetMode(e.Body, PhysicsServer3D.BodyMode.Static);
-            if (!DebugSpaceLast) PhysicsServer3D.BodySetSpace(e.Body, _space);
+            PhysicsServer3D.BodySetSpace(e.Body, _space);
             PhysicsServer3D.BodySetCollisionLayer(e.Body, _layer);
             PhysicsServer3D.BodySetCollisionMask(e.Body, 0);
             PhysicsServer3D.BodyAttachObjectInstanceId(e.Body, _objectId);
@@ -233,12 +220,6 @@ internal sealed class ChunkColliders
             shapeTicks += VoxelKitStats.Since(a);
             long b0 = VoxelKitStats.Now();
             PhysicsServer3D.BodyAddShape(e.Body, e.Shape);
-            if (DebugSpaceLast)
-            {
-                // experiment: the body enters the space once, complete (transform set first), instead of entering empty and being rebuilt
-                PhysicsServer3D.BodySetState(e.Body, PhysicsServer3D.BodyState.Transform, Variant.From(ChunkRenderer.ChunkTransform(chunk, worldXf, _voxelSize)));
-                PhysicsServer3D.BodySetSpace(e.Body, _space);
-            }
             if (b0 != 0) VoxelKitStats.ColliderAddTicks += VoxelKitStats.Since(b0);
         }
         else
@@ -394,7 +375,6 @@ internal sealed class ChunkColliders
         }
         _chunks.Clear();
         _pending.Clear();
-        _pool.Clear();
         _orderCount = 0;
         _orderCursor = 0;
         _orderDirty = true;

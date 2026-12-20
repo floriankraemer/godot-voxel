@@ -45,6 +45,7 @@ public sealed class ClipmapLayout
     private readonly float _band;
     private readonly Int3[] _centre;
     private bool _initialised;
+    private int _minLevel;
 
     /// <summary>Creates a layout. Call <see cref="Recentre"/> before any query.</summary>
     public ClipmapLayout(ClipmapOptions? options = null)
@@ -128,19 +129,36 @@ public sealed class ClipmapLayout
         max = new Int3(c.X + _rh, c.Y + _rv, c.Z + _rh);
     }
 
-    /// <summary>True when the chunk lies in the level's box (shell and hole).</summary>
+    /// <summary>
+    /// The finest level in use (default 0). Levels below it are switched off: they have no footprint, so nothing of them is wanted,
+    /// displayed or kept resident, and this level has no hole (it covers the whole of its box). The centres of the switched-off levels
+    /// still follow the focus, so they can be switched on again at once. Set it through <see cref="SetMinLevel"/>.
+    /// </summary>
+    public int MinLevel => _minLevel;
+
+    /// <summary>
+    /// Sets <see cref="MinLevel"/> (clamped to the existing levels) and returns the bit mask of the levels whose wanted set changes
+    /// (every level from the old to the new finest level; 0 when nothing changed): their layout diff has to run again.
+    /// </summary>
+    public uint SetMinLevel(int level)
+    {
+        level = Math.Clamp(level, 0, _levels - 1);
+        if (level == _minLevel) return 0;
+        int lo = Math.Min(level, _minLevel), hi = Math.Max(level, _minLevel);
+        _minLevel = level;
+        return (uint)(((1L << (hi + 1)) - 1) & ~((1L << lo) - 1));
+    }
+
+    /// <summary>True when the chunk lies in the level's box (shell and hole). Always false for a level below <see cref="MinLevel"/>.</summary>
     public bool InFootprint(int level, Int3 c)
     {
+        if (level < _minLevel) return false;
         Int3 o = _centre[level];
         return c.X >= o.X - _rh && c.X < o.X + _rh && c.Y >= o.Y - _rv && c.Y < o.Y + _rv && c.Z >= o.Z - _rh && c.Z < o.Z + _rh;
     }
 
     /// <summary>True when the whole chunk lies in the hole, i.e. it is covered by finer levels. Level 0 has no hole.</summary>
-    public bool InHole(int level, Int3 c) => level > ExpMinLevel && InFootprint(level - 1, new Int3(c.X << 1, c.Y << 1, c.Z << 1));
-
-    /// <summary>Experiment switch (docs/streaming-rootcause.md): levels below this one are not displayed and the level itself has no hole
-    /// (what a speed-dependent finest level would do). 0 = unchanged behaviour.</summary>
-    internal static int ExpMinLevel;
+    public bool InHole(int level, Int3 c) => level > _minLevel && InFootprint(level - 1, new Int3(c.X << 1, c.Y << 1, c.Z << 1));
 
     /// <summary>
     /// Seam mask of a chunk of a level: bit i (0 +X, 1 -X, 2 +Y, 3 -Y, 4 +Z, 5 -Z) is set when the face neighbour is shown by another
@@ -161,7 +179,7 @@ public sealed class ClipmapLayout
     }
 
     /// <summary>True when the chunk belongs to the displayed shell of its level.</summary>
-    public bool IsDesired(int level, Int3 c) => (uint)level < (uint)_levels && level >= ExpMinLevel && InFootprint(level, c) && !InHole(level, c);
+    public bool IsDesired(int level, Int3 c) => (uint)level < (uint)_levels && InFootprint(level, c) && !InHole(level, c);
 
     /// <summary>The level that displays a lod-0 voxel position, or -1 when it is outside the outermost level.</summary>
     public int LevelAt(long x, long y, long z)
@@ -174,6 +192,7 @@ public sealed class ClipmapLayout
     /// <summary>Calls <paramref name="visit"/> for every displayed chunk of a level (the shell).</summary>
     public void ForEachDesired(int level, Action<Int3> visit)
     {
+        if (level < _minLevel) return;
         Footprint(level, out Int3 a, out Int3 b);
         for (int z = a.Z; z < b.Z; z++)
             for (int y = a.Y; y < b.Y; y++)

@@ -35,7 +35,24 @@ default.
 - Perf harness: `--scene=stream` flies a camera over streamed terrain (docs/streaming.md, "Harness").
 - Streaming terrain main-thread and GC work (phase 2): the node's main-thread time at 50 m/s fell from 8.1 to 4.2 ms on average (p99 21.6 to 10.4 ms; at 300 m/s 8.3 to 3.7 ms, p99 28.9 to 12.8 ms), allocation from 1.1 GB to 126 MB per 30 s, gen0 collections from 20 to 4. New opt-in Core settings: `ResidencyOptions.MaxCollisionLevel` / `MeshScheduler.CollisionFilter` (collision triangles only for chosen levels), `ResidencyOptions.GeometryHash` / `MeshScheduler.GeometryHash` (hash of the drawn geometry so a renderer can skip an unchanged re-mesh), `ChunkColliders.PoolCapacity`, `VoxelTerrain.CoarseRegionShift` (default 1). Details and rejected ideas in docs/streaming.md, "Harness".
 
+- `VoxelTerrain.ClosedChunks` (default true; Core `ResidencyOptions.ClosedChunks`, `IChunkSource.OpenFacesAoSplit`): streamed chunks are meshed with walls on all six faces, so a
+  neighbour arriving or a level border moving no longer re-uploads meshes (replacement uploads 27 100 to 2 500 per 30 s flight); AO unchanged (screenshot diff: 0.006 % of pixels with shader AO).
+  Optimized build, 50 m/s: node avg 4.2 to 3.3 ms. Set false for the previous output.
+
+- Streaming residency: the layout diff after a recentre touches only the slabs that moved (was: every cell of the level and every record), evictions of hidden chunks are
+  deferred to the update budget. Debug build, 50 m/s: residency update 2.4 / 6.1 ms (avg / p99) to 1.9 / 3.3 ms.
+
+- Chunk copies and collider face buffers rent their arrays from a size-class pool (main-thread allocation of a 30 s streaming flight 140 to 63 MB, no collections after warm-up).
+
+- Documented ways to run the add-on optimized from the editor (docs/performance.md "Running from the editor"): `Optimize` in the Debug configuration, or `src/VoxelKit.Core` referenced as its own assembly
+  (the demo: `-p:VoxelKitCoreAssembly=true`; streaming node time in a Debug build 5.4 to 3.9 ms). `tools/perf/run-perf.sh`: `OPT=1`, `NOBUILD=1`, `BUILD_ARGS`.
+
 ### New, opt-in (off by default)
+- `ResidencyManager.DisplayBudget` / `VoxelTerrain.FrameBudgetMs` (default off): releases swaps, new chunks and replacement meshes in units under a vertex budget per update. Measured as not worth it
+  (docs/streaming.md).
+- `VoxelTerrain.AdaptiveDetail` / `AdaptiveDetailSeconds` (Core: `ResidencyOptions.FinestLevelSeconds`, `FinestLevelPolicy`, `ClipmapLayout.MinLevel`): a fast focus
+  drops the finest LOD levels and brings them back when it slows down. Node time at 50 m/s with seams, optimized build: 4.2 to 0.7 ms avg, 8.6 to 3.5 ms p99. Costs level-0
+  collision, edits and raycasts while the focus is fast: see docs/voxel-terrain.md.
 - `VoxelWorld.CompactVertices`: 16-byte world vertices (was 36) with material values from a palette texture; same
   pixels. Projects with custom world shaders keep it off or use the new `VOXEL_COMPACT` define.
 - `VoxelWorld.OcclusionCulling`: cave culling. Regions the camera cannot see through open space are drawn into shadow
