@@ -424,9 +424,9 @@ layout's region count would remove them.
 
 In this order; each step is measured with the stream harness in both builds, and with `--csv` for p99.
 
-1. **Harness.** Optimized-build switch for `run-perf.sh` (`--no-incremental -p:Optimize=true`, Debug rebuilt after); fail
+1. **Harness. DONE** (`OPT=1 tools/perf/run-perf.sh`, `NOBUILD=1`, fails on the array-path warning). Optimized-build switch for `run-perf.sh` (`--no-incremental -p:Optimize=true`, Debug rebuilt after); fail
    on the array-path warning. Report Debug and optimized side by side from now on.
-2. **Speed-dependent finest level** (cause 1). Largest gain, small code, mostly `ClipmapLayout` and the layout diff;
+2. **Speed-dependent finest level** (cause 1). **DONE** as opt-in `VoxelTerrain.AdaptiveDetail` (docs/streaming.md "Adaptive detail (measured)"). Largest gain, small code, mostly `ClipmapLayout` and the layout diff;
    decide the default `T` and what collision at speed should do.
 3. **Closed chunk meshes for streaming** (cause 3). Removes the seam and neighbour re-meshes, the seam work in the layout
    scan and the neighbour bumps; add the occupancy-only refresh.

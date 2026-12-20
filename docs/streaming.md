@@ -413,6 +413,19 @@ colliders 1.2 ms at 50 m/s (Jolt's BVH build, 5 to 7 builds per frame).
 caused by the allocation that remains (about 3 MB/s: chunk copies growing until the pools are warm, and at 300 m/s 75 MB per 30 s inside the
 residency update). About 0 gen0 collections after warm-up is not reached: 1 to 2 in the last 20 s (was 9 to 13).
 
+### Adaptive detail (measured)
+
+`VoxelTerrain.AdaptiveDetail` / `ResidencyOptions.FinestLevelSeconds` (see [voxel-terrain.md](voxel-terrain.md#adaptive-detail-fast-focus-drops-the-finest-levels), root cause 1 in [streaming-rootcause.md](streaming-rootcause.md)). `FinestLevelPolicy` (Core) picks the level from the speed with hysteresis; `ClipmapLayout.MinLevel` switches the levels below it off (no footprint, so nothing is wanted, displayed or kept) and gives the finest level no hole; the residency manager re-diffs only the levels between the old and the new finest level and skips the diff of switched-off levels afterwards. The display swap is the existing one: a displayed chunk stays until what replaces it is meshed (the coarser covering chunk when a level goes off, the finer children when it comes back). Tests: `FinestLevelPolicyTests`, `ClipmapLayoutTests.MinLevel_*`, `ResidencyManagerTests.AdaptiveFinestLevel_*` (random mesh delays, speed changes, no hole or overlap).
+
+Stream harness `--adaptive=1` (or `--adaptive=<seconds>`), seams on, node avg / p99 / max ms, 0 holes in every run:
+
+| | 50 m/s off | 50 m/s on | 300 m/s off | 300 m/s on |
+|---|---|---|---|---|
+| Debug | 5.62 / 12.66 / 31.56 | 1.54 / 5.78 / 12.54 | 4.90 / 14.65 / 37.31 | 1.11 / 5.61 / 23.44 |
+| optimized | 4.17 / 8.60 / 55.68 | 0.67 / 3.47 / 8.90 | 4.02 / 10.40 / 44.57 | 0.47 / 3.19 / 13.63 |
+
+Finest level during the flight: 2 at 50 m/s, 5 at 300 m/s (2 and 3 level switches). Fill after the camera stops: levels 0 and 1 in 1.1 s (50 m/s) and levels 0 to 3 in 1.7 s (300 m/s), the rest in 0.1 s.
+
 ### Frame-time round 3 (what was tried, what was kept)
 
 Node main-thread ms (incl. pre-draw), median of 3, 30 s, same machine as above, after merging the LOD seam walls:

@@ -107,7 +107,10 @@ public class ResidencyManagerTests
     [Fact]
     public void TinyUpdateBudget_StillNoHolesOrOverlap_AndWorkResumesNextFrame() => FlyAndTeleport(0.0005f);
 
-    private static void FlyAndTeleport(float budgetMs)
+    [Fact]
+    public void AdaptiveFinestLevel_SwitchesLevelsOffAndOn_WithoutHolesOrOverlap() => FlyAndTeleport(1.5f, adaptive: true);
+
+    private static void FlyAndTeleport(float budgetMs, bool adaptive = false)
     {
         var ex = new ManualExecutor();
         var rng = new System.Random(11);
@@ -120,7 +123,10 @@ public class ResidencyManagerTests
             held.Remove((lod, c));
             return true;
         }
-        using var m = new ResidencyManager(Gen(), Pal, Opts(ex, hook: Hook, budgetMs: budgetMs));
+        var o = Opts(ex, hook: Hook, budgetMs: budgetMs);
+        if (adaptive) o = new ResidencyOptions { Clipmap = o.Clipmap, VoxelSize = o.VoxelSize, MeshWorkers = o.MeshWorkers, Executor = ex, AcceptMeshHook = Hook, MaxGeneratorJobs = 64, UpdateBudgetMs = budgetMs, MeshNeighbourWaitSeconds = o.MeshNeighbourWaitSeconds, FinestLevelSeconds = 1.5f, FinestLevelRelaxSeconds = 0.2f };
+        using var m = new ResidencyManager(Gen(), Pal, o);
+        int minSeen = 0, maxSeen = 0, switches = 0, lastMin = 0;
 
         // fixed sample points around the whole route
         var pts = new List<(long x, long y, long z)>();
@@ -137,9 +143,16 @@ public class ResidencyManagerTests
             if (step == 300) focus = At(50000, 90, 20000);     // teleport
             else if (step == 600) focus = At(1000, 70, 1000);  // teleport back
             else focus += vel * 0.05f;
+            if (adaptive)
+            {
+                // fast, slow down to a stop, fast again, stop: the finest level goes up and comes back twice
+                vel = step < 150 ? new Vector3(120, 0, 40) : step < 330 ? Vector3.Zero : step < 480 ? new Vector3(40, 0, 10) : step < 700 ? new Vector3(120, 0, 40) : Vector3.Zero;
+            }
             ex.RunSome(rng.Next(0, 6), rng);                    // slow, out-of-order generation
             m.Update(focus, vel, 0.05f);
             frames++;
+            if (m.Layout.MinLevel != lastMin) { switches++; lastMin = m.Layout.MinLevel; }
+            minSeen = Math.Min(minSeen, m.Layout.MinLevel); maxSeen = Math.Max(maxSeen, m.Layout.MinLevel);
             foreach (var e in m.Events)
             {
                 if (e.Show) { Assert.NotNull(e.Mesh); Assert.True(m.IsDisplayed(e.Lod, e.Chunk)); shownByEvents.Add((e.Lod, e.Chunk)); }
@@ -158,6 +171,7 @@ public class ResidencyManagerTests
             }
         }
         Assert.Equal(900, frames);
+        if (adaptive) { Assert.True(maxSeen >= 2, $"finest level never rose (max {maxSeen})"); Assert.True(switches >= 3, $"finest level switched {switches} times"); }
         // events and state agree: a chunk the events left visible is a displayed chunk
         foreach (var (lod, c) in shownByEvents) Assert.True(m.IsDisplayed(lod, c));
     }

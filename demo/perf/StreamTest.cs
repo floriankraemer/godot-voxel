@@ -16,6 +16,8 @@ namespace VoxelKitDemo;
 public partial class StreamTest : Node3D
 {
     private float _speed = 50f, _seconds = 30f;
+    private bool _adaptive;
+    private float _adaptiveSeconds = 1.5f;
     private bool _ao = true, _occ, _compact, _seams = true, _coarseAo = true;
     private long _meshes0, _seamChanges0;
     private string? _shot;
@@ -23,7 +25,7 @@ public partial class StreamTest : Node3D
     private Camera3D _cam = null!;
     private HeightmapGenerator _gen = null!;
     private Vector3 _pos;
-    private int _frame;
+    private int _frame, _lastFinest, _levelSwitches, _finestAtEnd;
     private long _lastTs, _startTs, _flightStartTs;
     private bool _loaded, _flying, _done;
     private double _timeToDetail;
@@ -78,8 +80,6 @@ public partial class StreamTest : Node3D
         ResidencyManager.ExpEvictCap = 0;
         foreach (var e in _exps) if (e.StartsWith("evictcap")) ResidencyManager.ExpEvictCap = int.Parse(e[8..]);
         ChunkColliders.DebugSpaceLast = _exps.Contains("spacelast");
-        ClipmapLayout.ExpMinLevel = 0;
-        foreach (var e in _exps) if (e.StartsWith("minlevel")) ClipmapLayout.ExpMinLevel = int.Parse(e[8..]);
         if (_exps.Count > 0) GD.Print($"PERF | stream experiments: {string.Join(",", _exps)}");
     }
 
@@ -218,6 +218,7 @@ public partial class StreamTest : Node3D
         {
             if (a.StartsWith("--speed=")) _speed = float.Parse(a[8..], CultureInfo.InvariantCulture);
             else if (a.StartsWith("--seconds=")) _seconds = float.Parse(a[10..], CultureInfo.InvariantCulture);
+            else if (a.StartsWith("--adaptive=")) { _adaptive = a[11..] != "0"; if (_adaptive && float.TryParse(a[11..], NumberStyles.Float, CultureInfo.InvariantCulture, out var T) && T > 1) _adaptiveSeconds = T; }
             else if (a.StartsWith("--ao=")) _ao = a[5..] != "0";
             else if (a.StartsWith("--occlusion=")) _occ = a[12..] == "1";
             else if (a == "--compact=1") _compact = true;
@@ -240,7 +241,7 @@ public partial class StreamTest : Node3D
         if (_allocTypes) _typeListener = new StreamAllocListener();
         _gen = TerrainWorld.CreateGenerator();
         _selfPath = $"user://voxelkit_selftest_{Stopwatch.GetTimestamp()}";
-        _terrain = new VoxelTerrain { Name = "VoxelTerrain", ShaderAo = _ao, OcclusionCulling = _occ, CompactVertices = _compact, LodSeams = _seams, CoarseRegionShift = _coarseShift, CoarseShaderAo = _coarseAo, SavePath = _self ? _selfPath : null };
+        _terrain = new VoxelTerrain { Name = "VoxelTerrain", ShaderAo = _ao, OcclusionCulling = _occ, CompactVertices = _compact, LodSeams = _seams, CoarseRegionShift = _coarseShift, CoarseShaderAo = _coarseAo, SavePath = _self ? _selfPath : null, AdaptiveDetail = _adaptive, AdaptiveDetailSeconds = _adaptiveSeconds };
         AddChild(_terrain);
         AddChild(new DirectionalLight3D { RotationDegrees = new Vector3(-45, -35, 0), ShadowEnabled = true, DirectionalShadowMaxDistance = 150f });
         AddChild(new WorldEnvironment
@@ -261,7 +262,7 @@ public partial class StreamTest : Node3D
         _terrain.InitialDetailLoaded += OnLoaded;
         _startTs = Stopwatch.GetTimestamp();
         _terrain.Start(_gen, TerrainWorld.CreatePalette(), TerrainWorld.VoxelSize, _opts.Count > 0 ? MakeOptions() : null);
-        GD.Print($"PERF | stream: speed {_speed} m/s, {_seconds} s, ao={_ao} occlusion={_occ} compact={_compact}");
+        GD.Print($"PERF | stream: speed {_speed} m/s, {_seconds} s, ao={_ao} occlusion={_occ} compact={_compact} adaptive={_adaptive}{(_adaptive ? $" ({_adaptiveSeconds} s)" : "")}");
     }
 
     private void OnLoaded()
@@ -321,6 +322,7 @@ public partial class StreamTest : Node3D
         _flown += dt;
 
         if (_warmGc0 < 0 && _flown >= 10.0) { _warmGc0 = GC.CollectionCount(0); _warmGc2 = GC.CollectionCount(2); _warmAlloc = GC.GetTotalAllocatedBytes(); }
+        if (_terrain.FinestLevel != _lastFinest) { _lastFinest = _terrain.FinestLevel; _levelSwitches++; }
         _frameMs.Add(frameMs);
         TraceRow(frameMs);
         _resMs.Add(VoxelKitStats.Ms(VoxelKitStats.TerrainResidencyTicks - _pRes));
@@ -406,6 +408,7 @@ public partial class StreamTest : Node3D
         _allocE = GC.GetTotalAllocatedBytes() - _alloc0;
         _mainAllocE = GC.GetAllocatedBytesForCurrentThread() - _mainAlloc0;
         _flightEnded = true;
+        _finestAtEnd = _terrain.FinestLevel;
         _warmEnd0 = GC.CollectionCount(0) - _warmGc0; _warmEnd2 = GC.CollectionCount(2) - _warmGc2; _warmAllocEnd = GC.GetTotalAllocatedBytes() - _warmAlloc;
         if (_typeListener != null) lock (_typeListener.Bytes) GD.Print("PERF | stream GCs (since flight start): " + string.Join(", ", _typeListener.GcLog));
         if (_typeListener != null) lock (_typeListener.Bytes) foreach (var kv in _typeListener.Bytes.OrderByDescending(k => k.Value).Take(14)) GD.Print($"PERF | stream alloc type {kv.Key,-60} {kv.Value / 1048576.0,8:0.0} MB (sampled, all threads)");
@@ -518,6 +521,7 @@ public partial class StreamTest : Node3D
         }
         if (st != null)
             GD.Print($"PERF | stream resident {st.Resident.Sum()} ({string.Join("/", st.Resident)}), displayed {string.Join("/", st.Displayed)}, payload {st.PayloadBytes / 1048576.0:0.0} MB, colliders {_terrain.ColliderCount}, regions {_terrain.RenderCounts.Regions}, pending: requested {st.Requested} generating {st.Generating} meshing {st.MeshPending} evict backlog {st.EvictBacklog}; meshes accepted {st.MeshesAccepted} chunks meshed {st.ChunksMeshed} (same-geometry skips {VoxelKitStats.TerrainSameGeometry} of which occupancy-only {VoxelKitStats.TerrainAoOnly}; first {_terrain.Residency!.AcceptedFirst}, replaced pending {_terrain.Residency.AcceptedReplacedPending}, replaced displayed {_terrain.Residency.AcceptedReplacedDisplayed}, unwanted {_terrain.Residency.AcceptedUnwanted}, stale {st.StaleMeshes})");
+        GD.Print($"PERF | stream finest level at the end of the flight {_finestAtEnd}, level switches {_levelSwitches}");
         GD.Print($"PERF | stream holes {_holes} of {_probes} wanted ground samples ({_probeSets} probe sets)");
         if (_coverage.Count > 0)
         {

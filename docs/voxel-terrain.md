@@ -60,12 +60,19 @@ Read by `Start` unless marked live.
 | `Radius` | 8 | Horizontal half extent per level, in chunks of that level (even, at least 4). |
 | `VerticalRadius` | 4 | Vertical half extent per level (even, at least 4). |
 | `UpdateBudgetMs` | 1.5 | Main-thread budget of one residency update. |
+| `AdaptiveDetail`, `AdaptiveDetailSeconds` | false, 1.5 | Speed-dependent finest level, see [Adaptive detail](#adaptive-detail-fast-focus-drops-the-finest-levels). |
 | `CoarseRegionShift` | 1 | Chunks per region edge of levels 1 and up as a power of two (0 to 3); level 0 always uses 2x2x2. Smaller regions make each re-upload cheaper (measured: 4x4x4 regions cost 2x the pre-draw time at 50 m/s) for more instances. |
 | `ApplyBudgetMs` | 4 | Milliseconds per frame for non-atomic region uploads (live). |
 | `CoarseShadows`, `CoarseLevel` | true, 1 | Whether levels `>= CoarseLevel` cast shadows (live). |
 | `Layers` | 1 | Render layer mask (live). |
 
-Read-only: `Palette`, `Generator`, `VoxelSize`, `Residency` (the `ResidencyManager`, for statistics), `IsRunning`, `IsInitialDetailLoaded`, `PendingChunks`, `ColliderCount`, `RenderCounts`, `CullCounts`, `GetStreamStats()`.
+Read-only: `FinestLevel`, `Palette`, `Generator`, `VoxelSize`, `Residency` (the `ResidencyManager`, for statistics), `IsRunning`, `IsInitialDetailLoaded`, `PendingChunks`, `ColliderCount`, `RenderCounts`, `CullCounts`, `GetStreamStats()`.
+
+## Adaptive detail: fast focus drops the finest levels
+
+`AdaptiveDetail = true` (default **false**; read by `Start`) makes the streamer stop feeding levels that the focus outruns. The finest level kept is the first one the focus needs at least `AdaptiveDetailSeconds` (default 1.5) to cross: a level's half extent is `Radius * 32 * VoxelSize * 2^n` (20.5 m * 2^n with the defaults), so level 0 stays up to 13.6 m/s, level 1 to 27, level 2 to 55, level 3 to 109, level 4 to 218, level 5 to 437 m/s. The speed is the node's smoothed focus velocity. The level **rises at once** when the speed rises; it **drops** (finer levels return) only when a finer level would serve the speed with a 25 % margin for 0.5 s without a break, so hovering around a threshold does not flip levels. `FinestLevel` tells the current one. Without it a 50 m/s flight crosses level 0 every 0.8 s and the streamer is always behind, which costs 5 to 6 ms of main thread per frame in a Debug assembly; with it 1.5 (measured, see [streaming.md](streaming.md#adaptive-detail-measured)).
+
+**Gameplay trade-off: while a level is off there is nothing of it, in particular no level-0 collision, no edit or carve, no raycast hit, `IsSolidAt` is false and debris does not collide with the ground there.** Those exist only on resident level-0 chunks. The ground still draws, from the next coarser level (half the resolution per level of drop), and nothing opens a hole (a displayed chunk stays until what replaces it is meshed, in both directions). When the focus slows down the finer levels come back: level 0 about 1 to 2 s after a stop from 300 m/s (0.1 s for the coarse ones). A physics body that is inside level 0's region while it is off has no floor. Use it for flying cameras, vehicles and spectators; for a character that walks, jumps and digs, keep it off (speeds above 13 m/s with the default are above running anyway), or raise the speed at which level 0 goes by lowering `AdaptiveDetailSeconds` (0.5 keeps level 0 up to 41 m/s). With explicit `ResidencyOptions`, `FinestLevelSeconds` and `FinestLevelRelaxSeconds` are the Core settings behind it.
 
 ## Events
 

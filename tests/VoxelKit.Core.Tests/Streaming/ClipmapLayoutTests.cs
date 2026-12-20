@@ -139,6 +139,35 @@ public class ClipmapLayoutTests
         Assert.Throws<ArgumentOutOfRangeException>(() => new ClipmapLayout(new ClipmapOptions { RadiusV = 2 }));
         Assert.Throws<ArgumentOutOfRangeException>(() => new ClipmapLayout(new ClipmapOptions { Levels = 0 }));
     }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    [InlineData(5)]
+    public void MinLevel_SwitchesFinerLevelsOff_ShellsStillTile_AndFacesStayBalanced(int min)
+    {
+        var l = new ClipmapLayout(new ClipmapOptions { Levels = 7, RadiusH = 4, RadiusV = 4 });
+        l.Recentre(new System.Numerics.Vector3(1234, 400, -990));
+        uint mask = l.SetMinLevel(min);
+        Assert.Equal((1u << (min + 1)) - 1, mask);
+        Assert.Equal(0u, l.SetMinLevel(min));
+        Assert.False(l.InFootprint(0, l.Centre(0)));
+        Assert.True(l.InFootprint(min, l.Centre(min)));
+        Assert.False(l.InHole(min, l.Centre(min)));            // the finest level has no hole
+        Assert.True(l.FacesBalanced());
+        var rng = new System.Random(3);
+        for (int i = 0; i < 4000; i++)
+        {
+            long x = rng.NextInt64(-6000, 6000), y = rng.NextInt64(-1500, 1500), z = rng.NextInt64(-6000, 6000);
+            int covering = 0;
+            for (int n = 0; n < 7; n++) if (l.IsDesired(n, ClipmapLayout.ChunkOfVoxel(x, y, z, n))) covering++;
+            Assert.True(covering <= 1);
+            if (l.LevelAt(x, y, z) >= 0) Assert.True(l.LevelAt(x, y, z) >= min);
+        }
+        // back on: the same mask comes back and the layout is the old one
+        Assert.Equal((1u << (min + 1)) - 1, l.SetMinLevel(0));
+        Assert.True(l.IsDesired(0, l.Centre(0)));
+    }
 }
 
 public class LodDownsampleTests

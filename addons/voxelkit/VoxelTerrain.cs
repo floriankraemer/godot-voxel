@@ -76,6 +76,29 @@ public partial class VoxelTerrain : Node3D
     /// else this node's origin. Velocity is measured from the position change between frames.</summary>
     public Node3D? Focus { get; set; }
 
+    /// <summary>
+    /// Speed-dependent finest level (default <b>false</b>, opt-in; read by <see cref="Start"/>). When on, a fast <see cref="Focus"/> drops the
+    /// finest levels it would outrun: the finest level kept is the first one the focus needs at least <see cref="AdaptiveDetailSeconds"/> to
+    /// cross (<see cref="FinestLevelPolicy"/>; with the defaults level 0 up to 13.6 m/s, level 1 to 27, level 2 to 55, level 3 to 109, level 4 to 218,
+    /// level 5 to 437 m/s). The level rises at once when the speed rises and drops again only after the speed stayed low enough for a finer
+    /// level (with a 25 % margin) for 0.5 s. This is what keeps the main-thread cost of a fast flight at a fraction of the always-everything
+    /// cost (see docs/streaming.md "Adaptive detail").
+    /// <para><b>Gameplay trade-off.</b> While level 0 is off there is <b>no collision, no edit, no carve, no raycast hit and no
+    /// <see cref="IsSolidAt"/> result</b> in the region level 0 would cover, and no level-0 debris collision against terrain: these only exist
+    /// on resident level-0 chunks. The terrain still draws, one level coarser at a time (half the resolution per level of drop). Use it for flight, vehicles
+    /// and cameras, not for a character that must stand on and dig into the ground at speed; the speeds at which level 0 goes (above
+    /// about 13 m/s with <see cref="AdaptiveDetailSeconds"/> 1.5) are above running. A game that needs collision at speed keeps this off or
+    /// lowers <see cref="AdaptiveDetailSeconds"/> to keep level 0 longer. When the focus slows down the finer levels are back within
+    /// 0.2 to 0.9 s (as after a stop), and physics bodies that were inside level 0 fall until their colliders return.</para></summary>
+    public bool AdaptiveDetail { get; set; }
+
+    /// <summary>With <see cref="AdaptiveDetail"/>: seconds the focus must need at least to cross the finest level's half extent (default 1.5).
+    /// Higher values drop the finest levels earlier (cheaper, less collision at speed), lower ones keep them longer. Read by <see cref="Start"/>.</summary>
+    public float AdaptiveDetailSeconds { get; set; } = 1.5f;
+
+    /// <summary>The finest level that is streamed and drawn now: 0 unless <see cref="AdaptiveDetail"/> dropped finer levels because the focus is fast.</summary>
+    public int FinestLevel => _res?.Layout.MinLevel ?? 0;
+
     /// <summary>Shader AO (default true), as <see cref="VoxelWorld.ShaderAo"/>. Read by <see cref="Start"/>.</summary>
     public bool ShaderAo { get; set; } = true;
     /// <summary>With <see cref="ShaderAo"/>: also use shader AO on LOD levels above 0 (default true; false makes coarse levels use the AO baked by the mesher,
@@ -296,6 +319,8 @@ public partial class VoxelTerrain : Node3D
             UpdateBudgetMs = o?.UpdateBudgetMs ?? UpdateBudgetMs,
             MeshNeighbourWaitSeconds = o?.MeshNeighbourWaitSeconds ?? 0.25f,
             ProfilePhases = o?.ProfilePhases ?? DebugProfilePhases,
+            FinestLevelSeconds = AdaptiveDetail ? Math.Max(0.1f, AdaptiveDetailSeconds) : 0f,
+            FinestLevelRelaxSeconds = o?.FinestLevelRelaxSeconds ?? 0.5f,
             Store = _store ?? o?.Store,
             IoExecutor = o?.IoExecutor,
             PersistCoarseLevels = o?.PersistCoarseLevels ?? true,

@@ -144,6 +144,13 @@ public sealed class ResidencyOptions
     /// <summary>Time each phase of <see cref="ResidencyManager.Update"/> (see <see cref="ResidencyManager.PhaseTicks"/>). Default false; costs a few timer reads per Update.</summary>
     public bool ProfilePhases { get; init; }
 
+    /// <summary>Speed-dependent finest level (see <see cref="FinestLevelPolicy"/>): the finest level kept is the first one the focus needs at
+    /// least this many seconds to cross, so a fast focus does not stream levels it outruns. 0 (default) keeps every level always, as before.
+    /// A level below the finest has no chunks, no colliders and no edits until the focus slows down. About 1.5 is a good value.</summary>
+    public float FinestLevelSeconds { get; init; }
+    /// <summary>With <see cref="FinestLevelSeconds"/>: seconds the focus must be slow enough for a finer level before it comes back (default 0.5).</summary>
+    public float FinestLevelRelaxSeconds { get; init; } = 0.5f;
+
     /// <summary>Optional persistence (the manager does not dispose it). Null (default): edits are not saved. With a store, an edited
     /// LOD-0 chunk is written when it is evicted and read back instead of generated when it is requested again (saved data wins over
     /// the generator); see "Editing and persistence" in docs/streaming.md. All store access runs on one IO thread.</summary>
@@ -388,7 +395,7 @@ public sealed class ResidencyManager : IDisposable
     /// re-meshed when a neighbour arrives or leaves (level borders still re-mesh). EvictCap: at most this many forced evictions per Update (0 = off).</summary>
     internal static bool ExpNoEvictRemesh, ExpFaceOnlyRemesh, ExpClosed, ExpOpenMissing;
     internal static int ExpEvictCap;
-    private bool _expMinApplied;
+    private readonly FinestLevelPolicy? _finest;
     private readonly byte[] _childBuf = new byte[VoxelVolume.ChunkVolume];
     private int _inFlight, _requestedCount, _meshPendingCount, _nextGen = 1;
     private bool _displayDirty;
@@ -459,6 +466,8 @@ public sealed class ResidencyManager : IDisposable
         _gen = generator;
         _layout = new ClipmapLayout(_o.Clipmap);
         _levels = _layout.Levels;
+        if (_o.FinestLevelSeconds > 0)
+            _finest = new FinestLevelPolicy(_o.Clipmap.RadiusH * 32.0 * _o.VoxelSize, _levels, _o.FinestLevelSeconds, _o.FinestLevelRelaxSeconds);
         _vols = new SparseVolume[_levels];
         _pool = new ChunkBufferPool(_o.MeshWorkers);
         _meshPrio = MeshPriorityOfKey;
@@ -827,8 +836,13 @@ public sealed class ResidencyManager : IDisposable
         _budgetTicks = _o.UpdateBudgetMs > 0 ? (long)(_o.UpdateBudgetMs / 1000.0 * Stopwatch.Frequency) : 0;
 
         uint changed = _layout.Recentre(focusVox);
-        if (ClipmapLayout.ExpMinLevel > 0 && _expMinApplied) changed &= ~((1u << ClipmapLayout.ExpMinLevel) - 1);      // experiment: skipped levels are never diffed again
-        _expMinApplied = true;
+        if (_finest != null && deltaSeconds > 0)
+        {
+            // a fast focus switches the finest levels off, a slow one brings them back; only the levels between the old and the new finest level are diffed
+            uint moved = _layout.SetMinLevel(_finest.Update(velocity.Length(), deltaSeconds));
+            changed &= ~((1u << _layout.MinLevel) - 1);      // the centres of switched-off levels follow the focus, but nothing is diffed for them
+            changed |= moved;
+        }
         DebugRecentreMask = changed;
         if (changed != 0) MarkLayout(changed | changed << 1);
         // queued mesh jobs follow the camera once it crosses a level-0 chunk
@@ -895,13 +909,13 @@ public sealed class ResidencyManager : IDisposable
             if (_lvStage[n] == 1)
             {
                 _layout.Footprint(n, out Int3 a, out Int3 b);
-                int dx = b.X - a.X, dy = b.Y - a.Y, total = dx * dy * (b.Z - a.Z);
+                int dx = b.X - a.X, dy = b.Y - a.Y, total = n < _layout.MinLevel ? 0 : dx * dy * (b.Z - a.Z);      // a switched-off level has nothing wanted: only its records are walked
                 int i = _lvCur[n];
                 for (; i < total; i++)
                 {
                     if ((i & 63) == 63 && _lvAge[n] == 0 && !TimeLeft(0.35)) break;
                     var c = new Int3(a.X + i % dx, a.Y + i / dx % dy, a.Z + i / (dx * dy));
-                    bool desired = n >= ClipmapLayout.ExpMinLevel && !_layout.InHole(n, c);
+                    bool desired = !_layout.InHole(n, c);
                     level.TryGetValue(c, out Rec? r);
                     if (desired)
                     {
