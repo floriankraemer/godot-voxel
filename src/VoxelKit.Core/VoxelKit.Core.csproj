@@ -13,6 +13,9 @@
   <ItemGroup>
     <Compile Include="../../addons/voxelkit/Core/**/*.cs" LinkBase="Core" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="VoxelKit.Core.Tests" />
+  </ItemGroup>
   <!-- The core carries the hot paths (meshing, edits): compile it optimised in Debug as well. Symbols stay on. -->
   <PropertyGroup Condition="'$(Configuration)' == 'Debug'">
     <Optimize>true</Optimize>
