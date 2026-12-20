@@ -105,7 +105,7 @@ public partial class VoxelTerrain : Node3D
     /// <summary>Closed chunk meshes (default true; <see cref="ResidencyOptions.ClosedChunks"/>): every chunk that is not uniform gets walls on all six faces, so its
     /// geometry no longer depends on its neighbours or on level borders and a neighbour arriving or a level border moving costs a texture write
     /// instead of a mesh upload. Ambient occlusion is unchanged (verified with screenshot diffs, docs/streaming.md "Closed chunk meshes"); the price is
-    /// about 19 % more vertices in surface chunks, buried inside the ground. A camera or body inside the terrain sees or touches the extra walls.
+    /// about 14 % more vertices in surface chunks, buried inside the ground. A camera or body inside the terrain sees or touches the extra walls.
     /// Read by <see cref="Start"/>; needs <see cref="LodSeams"/>.</summary>
     public bool ClosedChunks { get; set; } = true;
 

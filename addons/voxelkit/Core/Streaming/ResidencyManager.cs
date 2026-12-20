@@ -178,7 +178,7 @@ public sealed class ResidencyOptions
     /// <summary>Mesh every chunk that is not uniform with walls on all six faces, so its mesh depends on the chunk alone: a neighbour arriving or leaving, or a
     /// level border moving, never changes its geometry (the faces between two solid chunks are buried inside the ground). With <see cref="LodSeams"/>.
     /// Ambient occlusion is unchanged (the mesher keeps the borders the level borders gave it for AO and occupancy, <see cref="IChunkSource.OpenFacesAoSplit"/>);
-    /// a neighbour or level border change still re-meshes the chunk, but with the same geometry, which costs a texture write with shader AO instead of a replacement upload. Costs about 19 % more vertices in surface chunks; saves the
+    /// a neighbour or level border change still re-meshes the chunk, but with the same geometry, which costs a texture write with shader AO instead of a replacement upload. Costs about 14 % more vertices in surface chunks; saves the
     /// replacement uploads for seam walls and neighbours (docs/streaming.md "Closed chunk meshes"). Uniform solid chunks keep the exact walls of
     /// <see cref="LodSeams"/>. Default false: meshes as before.</summary>
     public bool ClosedChunks { get; init; }

@@ -355,7 +355,7 @@ loaded and prints frame ms (avg, p99, max), the main-thread ms of the node (resi
 displays), GC counts and allocation, and, after the flight, how long each level takes to fill once the camera stops (seconds to 97 % of its
 stationary count). `--selftest` checks raycast, carve, physics ray, and that an edit survives `Stop()` / `Start()`.
 
-More flags: `--profile` (per-phase residency timers, worker job rates and allocation per job, region rebuilds per level, encode and
+More flags: `--adaptive=1|<seconds>` (`VoxelTerrain.AdaptiveDetail`), `--closed=0|1` (`ClosedChunks`, default 1), `--frame-budget=ms` (`FrameBudgetMs`, default 0), `--csv=path` (one row of counters per flight frame), `--profile` (per-phase residency timers, worker job rates and allocation per job, region rebuilds per level, encode and
 occupancy-texture time, the eight worst frames with their parts), `--alloc-types` (sampled allocations by type and every GC with its reason),
 `--coarse-shift=N` (`CoarseRegionShift`), `--opt=name=value` (workers, genworkers, genjobs, installs, meshreq, lead, maxlead, budget, wait: the
 node's own defaults with that one changed), `--gc-lowlat`.
@@ -447,7 +447,7 @@ Stream harness, seams on, node avg / p99 / max ms (`--closed=0|1`):
 | optimized | 4.17 / 8.60 / 55.68 | 3.32 / 7.53 / 45.88 | 3.51 to 4.02 / 7.9 to 10.9 | 3.23 to 3.43 / 8.9 to 10.4 |
 | optimized, adaptive | 0.67 / 3.47 / 8.90 | 0.61 / 3.31 / 11.26 | 0.47 / 3.19 / 13.63 | 0.27 / 2.80 / 12.64 |
 
-Replacement shows fell from 27 100 to 2 500 per flight and chunk shows to half; vertices at first show are +11 % (surface chunks). The gain is smaller than the `closed` experiment's (which also skipped the AO-refreshing re-meshes and so had wrong AO at borders): the residency update (2.4 ms in Debug) is now the largest part and the next steps address it.
+Replacement shows fell from 27 100 to 2 500 per flight and chunk shows to half; vertices at first show are +14 % (surface chunks). The gain is smaller than the `closed` experiment's (which also skipped the AO-refreshing re-meshes and so had wrong AO at borders): the residency update (2.4 ms in Debug) is now the largest part and the next steps address it.
 
 Holes: the 300 m/s optimized runs without adaptive detail show holes in some runs, with open and closed meshes alike (14 to 127 samples of 25 700); every one is a wanted level-8 chunk at the 4 km probe ring whose record is `Installed` (loaded, not meshed or shown yet): chunks entering the outermost level for the first time, which nothing covers. The harness now prints these (`hole samples by wanted level, state of its record and distance`). With adaptive detail on: 0.
 

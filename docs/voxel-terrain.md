@@ -60,7 +60,7 @@ Read by `Start` unless marked live.
 | `Radius` | 8 | Horizontal half extent per level, in chunks of that level (even, at least 4). |
 | `VerticalRadius` | 4 | Vertical half extent per level (even, at least 4). |
 | `UpdateBudgetMs` | 1.5 | Main-thread budget of one residency update. |
-| `ClosedChunks` | true | Chunks are meshed with walls on all six faces so neighbours and level borders never change their geometry; AO unchanged. See [streaming.md](streaming.md#closed-chunk-meshes-closedchunks-measured). Costs about 19 % more vertices in surface chunks (buried in the ground), more collision triangles at level 0 (buried walls), and a camera inside the terrain sees the walls. |
+| `ClosedChunks` | true | Chunks are meshed with walls on all six faces so neighbours and level borders never change their geometry; AO unchanged. See [streaming.md](streaming.md#closed-chunk-meshes-closedchunks-measured). Costs about 14 % more vertices in surface chunks (buried in the ground), more collision triangles at level 0 (buried walls), and a camera inside the terrain sees the walls. |
 | `AdaptiveDetail`, `AdaptiveDetailSeconds` | false, 1.5 | Speed-dependent finest level, see [Adaptive detail](#adaptive-detail-fast-focus-drops-the-finest-levels). |
 | `CoarseRegionShift` | 1 | Chunks per region edge of levels 1 and up as a power of two (0 to 3); level 0 always uses 2x2x2. Smaller regions make each re-upload cheaper (measured: 4x4x4 regions cost 2x the pre-draw time at 50 m/s) for more instances. |
 | `ApplyBudgetMs` | 4 | Milliseconds per frame for non-atomic region uploads (live). |
