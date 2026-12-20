@@ -1,0 +1,627 @@
+using System.Runtime.CompilerServices;
+
+namespace VoxelKit;
+
+/// <summary>What <see cref="SparseVolume"/> reports for a chunk that is not resident when a mesh reads across a border.</summary>
+public enum MissingNeighbor
+{
+    /// <summary>Empty, like the outside of a <see cref="VoxelVolume"/>. A chunk next to an unloaded one gets border faces
+    /// toward it (visible walls at the streaming boundary, rebuilt when the neighbour arrives).</summary>
+    Air,
+    /// <summary>One solid id. A chunk next to an unloaded one gets no border faces toward it: no wasted geometry at the
+    /// streaming boundary. Install uniform-air chunks for sky, or the top of the terrain loses its top faces.</summary>
+    Solid,
+}
+
+/// <summary>Counts and memory of a <see cref="SparseVolume"/>, from <see cref="SparseVolume.GetStats"/>.</summary>
+public readonly record struct SparseVolumeStats(int Resident, int Uniform, int PackedOnly, int Decoded, long PayloadBytes);
+
+/// <summary>
+/// One level of a streamed world: an unbounded, sparse set of 32³ chunks addressed by signed chunk coordinates.
+/// Chunks come and go through <see cref="InstallChunk"/>, <see cref="InstallUniform"/> and <see cref="EvictChunk"/>;
+/// a chunk that is not resident reads as empty (or solid, see <see cref="MissingNeighbor"/>). A later streaming layer
+/// creates one per level of detail. Implements <see cref="IChunkSource"/>, so <see cref="MeshScheduler"/> meshes it.
+///
+/// <para><b>Threading.</b> One writer thread (the main thread) calls everything that changes the volume
+/// (<c>Install*</c>, <c>EvictChunk</c>, <see cref="Set"/>, <see cref="TryDequeueDirty"/>, <see cref="TrimDecoded"/>, the
+/// enumerations and counts). Any thread may call <see cref="Get"/>, <see cref="ChunkRaw"/>, <see cref="ChunkVersion"/>,
+/// <see cref="ChunkInBounds"/> and <see cref="IsResident"/> while the writer writes, without a lock; a read returns the
+/// value from before or after a concurrent write, never garbage.</para>
+///
+/// <para><b>Concurrency design.</b>
+/// (1) Lookup: open addressing in a table of <c>Slot</c> references (one per resident chunk; the slot holds the
+/// coordinate, so a probe is one pointer read and three integer compares, nothing is boxed). Bucket writes are
+/// single reference stores (<see cref="Volatile"/>). Eviction leaves a tombstone or null. When the table grows, the
+/// writer builds a new table, fills it, and publishes it with one volatile store; the old table is never touched
+/// again, so a reader that holds it sees a consistent, slightly old picture. The picture can lack a chunk installed
+/// in the meantime, or still contain a chunk evicted in the meantime; both are caught by (3).
+/// (2) Slots are never reused. A slot's data is one immutable-shape <c>Payload</c> object replaced as a whole
+/// (uniform id, packed form, or 32 KB array); only the voxels of an array (edits) and the solid count change in place.
+/// A decoded array, created by a reader or the writer from the packed form, is published with a compare-exchange into
+/// the payload, so all threads end up with one array.
+/// (3) Sequence lock, same protocol as <see cref="VoxelVolume"/>: every write raises the version of each resident chunk
+/// whose mesh depends on it to an odd value before and the next even value after, and a reader that sees the same even
+/// version before and after its copy has a consistent picture. Install and evict write the 3x3x3 neighbourhood; the
+/// table change (insert, remove, resize) happens inside that window, so a stale table can never pass the check.
+/// (4) Versions are per coordinate and monotonic across evict and reinstall: an evicted chunk's last version is kept in
+/// a side table (writer only, capped at <see cref="MaxEvictedVersions"/> entries, beyond which it is cleared and a
+/// floor above every dropped version is kept), and a reinstalled slot starts above it. A non-resident chunk reads
+/// version 0 (also never equal to the version of a job that started while it was resident, which is at least 2).
+/// A mesh result for a chunk that was evicted meanwhile may still be delivered (version 0 before and after); the
+/// streaming layer must drop results for non-resident chunks.</para>
+///
+/// <para><b>Payload.</b> At rest a chunk is a uniform id (no array), or palette + 1/2/4-bit indices
+/// (<see cref="PackedChunk"/>, 4 to 16 KB), or, with more than 16 distinct ids, the plain 32 KB array (8 bits).
+/// <see cref="ChunkRaw"/> must return a 32 KB array, so a packed chunk is decoded on first read (about 15 to 60 us,
+/// see docs/streaming.md) and the array is kept with the chunk; <see cref="TrimDecoded"/> drops arrays that were not
+/// read for a while. An edit decodes the chunk and keeps the array until trimmed (the packed form is rebuilt then).
+/// Constructed with <c>packed: false</c> everything stays a plain array.</para>
+///
+/// <para><b>Coordinates.</b> Voxel coordinates are absolute and signed: chunk <c>c</c> covers voxels <c>c * 32</c> to
+/// <c>c * 32 + 31</c>, negative included. <see cref="Size"/> is <c>int.MaxValue</c> per axis (the box is unbounded);
+/// <see cref="Stamps"/> and <see cref="VoxelEdit"/> clip to 0..Size-1, so they only reach non-negative coordinates.
+/// Game code that edits negative space uses <see cref="Get"/>/<see cref="Set"/> or a ranged helper of its own.
+/// <see cref="Set"/> on a non-resident chunk does nothing: terrain chunks come from the generator through
+/// <c>Install*</c>. <see cref="ResidentBounds"/> gives the box of resident chunks.</para>
+/// </summary>
+public sealed class SparseVolume : IVoxelAccess, IChunkSource
+{
+    private const int Shift = 5;
+    private const int LocalMask = 31;
+    private const int Volume = VoxelVolume.ChunkVolume;
+
+    private sealed class Payload
+    {
+        public byte Uniform;            // the id when Decoded and Packed are both null
+        public int Solid;               // non-empty voxels (a uniform chunk: 0 or 32768)
+        public byte[]? Decoded;         // plain 32 KB array, CAS-published; the truth while non-null
+        public PackedChunk? Packed;     // immutable; stale when !PackedValid and Decoded != null
+        public bool PackedValid;        // writer only
+        public int Touch;               // tick of the last read that used Decoded (benign race)
+    }
+
+    private sealed class Slot
+    {
+        public readonly int X, Y, Z;
+        public uint Version;            // sequence lock, accessed with Volatile
+        public Payload Payload;         // replaced with Volatile.Write
+        public bool Dirty;              // writer only
+        public bool Dead;               // writer only
+        public Slot(int x, int y, int z, uint version, Payload payload) { X = x; Y = y; Z = z; Version = version; Payload = payload; }
+    }
+
+    private sealed class Table
+    {
+        public readonly Slot?[] B;
+        public readonly int Mask;
+        public Table(int capacity) { B = new Slot?[capacity]; Mask = capacity - 1; }
+    }
+
+    private static readonly Slot Tomb = new(int.MinValue, int.MinValue, int.MinValue, 0, new Payload());
+    private static readonly Payload EmptyPayload = new();
+
+    private readonly MissingNeighbor _missing;
+    private readonly byte _missingId;
+    private readonly bool _packed;
+    private Table _table = new(64);
+    private int _count, _tombs;                       // writer only
+    private int _tick;                                // read by readers (Touch), written by the writer
+    private readonly Slot?[] _hood = new Slot?[27];   // writer scratch
+    private int _hoodN;
+
+    private readonly Dictionary<Int3, uint> _evicted = new();
+    private uint _versionFloor;                       // above every version dropped from _evicted
+    private uint _maxVersionSeen;
+
+    private readonly List<Slot> _dirtyStack = new();
+    private int _dirtyCount;
+
+    /// <summary>Creates an empty volume.</summary>
+    /// <param name="missing">What a read of a non-resident chunk returns (see <see cref="MissingNeighbor"/>).</param>
+    /// <param name="packed">True (default): chunks at rest are palette + bit-packed; false: plain arrays only.</param>
+    /// <param name="missingSolidId">The id of a non-resident chunk when <paramref name="missing"/> is Solid (non-zero).</param>
+    public SparseVolume(MissingNeighbor missing = MissingNeighbor.Air, bool packed = true, byte missingSolidId = 1)
+    {
+        if (missing == MissingNeighbor.Solid && missingSolidId == 0) throw new ArgumentOutOfRangeException(nameof(missingSolidId));
+        _missing = missing;
+        _missingId = missing == MissingNeighbor.Solid ? missingSolidId : (byte)0;
+        _packed = packed;
+    }
+
+    /// <summary>Largest number of evicted coordinates whose last version is remembered individually.</summary>
+    public int MaxEvictedVersions { get; set; } = 1 << 16;
+
+    /// <summary>Unbounded: <c>int.MaxValue</c> on each axis. Valid voxel coordinates are all signed ints (see the class remarks).</summary>
+    public Int3 Size => new(int.MaxValue, int.MaxValue, int.MaxValue);
+
+    /// <summary>The value of a non-resident chunk when meshing.</summary>
+    public MissingNeighbor Missing => _missing;
+
+    /// <summary>Number of resident chunks (writer thread).</summary>
+    public int ResidentCount => _count;
+
+    // ================================================================ lookup
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int Hash(int x, int y, int z)
+    {
+        uint h = (uint)x * 0x9E3779B1u + (uint)y * 0x85EBCA77u + (uint)z * 0xC2B2AE3Du;
+        h ^= h >> 15;
+        h *= 0x2C1B3C6Du;
+        h ^= h >> 12;
+        return (int)h;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Slot? Find(Table t, int x, int y, int z)
+    {
+        Slot?[] b = t.B;
+        int mask = t.Mask;
+        int i = Hash(x, y, z) & mask;
+        while (true)
+        {
+            Slot? s = Volatile.Read(ref b[i]);
+            if (s == null) return null;
+            if (s.X == x && s.Y == y && s.Z == z) return s;
+            i = (i + 1) & mask;
+        }
+    }
+
+    private Slot? Find(Int3 c) => Find(Volatile.Read(ref _table), c.X, c.Y, c.Z);
+
+    // Writer only: puts a slot that is not in the table yet into it. Grows first when the table is getting full.
+    private void Insert(Slot s)
+    {
+        Table t = _table;
+        if ((_count + _tombs + 1) * 4 > t.B.Length * 3) t = Rebuild(Math.Max(64, (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)((_count + 1) * 3))));
+        Slot?[] b = t.B;
+        int i = Hash(s.X, s.Y, s.Z) & t.Mask;
+        int firstTomb = -1;
+        while (true)
+        {
+            Slot? o = b[i];
+            if (o == null) break;
+            if (ReferenceEquals(o, Tomb) && firstTomb < 0) firstTomb = i;
+            i = (i + 1) & t.Mask;
+        }
+        if (firstTomb >= 0) { i = firstTomb; _tombs--; }
+        Volatile.Write(ref b[i], s);
+        _count++;
+    }
+
+    private void Remove(Slot s)
+    {
+        Table t = _table;
+        Slot?[] b = t.B;
+        int i = Hash(s.X, s.Y, s.Z) & t.Mask;
+        while (true)
+        {
+            Slot? o = b[i];
+            if (o == null) return;
+            if (ReferenceEquals(o, s)) break;
+            i = (i + 1) & t.Mask;
+        }
+        if (b[(i + 1) & t.Mask] == null) Volatile.Write(ref b[i], null);
+        else { Volatile.Write(ref b[i], Tomb); _tombs++; }
+        _count--;
+    }
+
+    private Table Rebuild(int capacity)
+    {
+        var n = new Table(capacity);
+        foreach (Slot? s in _table.B)
+        {
+            if (s == null || ReferenceEquals(s, Tomb)) continue;
+            int i = Hash(s.X, s.Y, s.Z) & n.Mask;
+            while (n.B[i] != null) i = (i + 1) & n.Mask;
+            n.B[i] = s;
+        }
+        _tombs = 0;
+        Volatile.Write(ref _table, n);
+        return n;
+    }
+
+    // ================================================================ IChunkSource (any thread)
+
+    /// <summary>True for a resident chunk. A non-resident chunk is never meshed (<see cref="MeshScheduler.Request"/> ignores it).</summary>
+    public bool ChunkInBounds(Int3 chunk) => Find(chunk) != null;
+
+    /// <summary>True when the chunk is resident. Any thread.</summary>
+    public bool IsResident(Int3 chunk) => Find(chunk) != null;
+
+    /// <inheritdoc/>
+    public uint ChunkVersion(Int3 chunk)
+    {
+        Slot? s = Find(chunk);
+        return s == null ? 0u : Volatile.Read(ref s.Version);
+    }
+
+    /// <inheritdoc/>
+    public byte[]? ChunkRaw(Int3 chunk, out byte uniform, out int solid)
+    {
+        Slot? s = Find(Volatile.Read(ref _table), chunk.X, chunk.Y, chunk.Z);
+        if (s == null)
+        {
+            uniform = _missingId;
+            solid = _missingId != 0 ? Volume : 0;
+            return null;
+        }
+        Payload p = Volatile.Read(ref s.Payload);
+        byte[]? d = Volatile.Read(ref p.Decoded);
+        if (d == null)
+        {
+            PackedChunk? pk = Volatile.Read(ref p.Packed);
+            if (pk == null)
+            {
+                uniform = p.Uniform;
+                solid = p.Uniform != 0 ? Volume : 0;
+                return null;
+            }
+            d = Decode(p, pk);
+        }
+        p.Touch = _tick;
+        uniform = 0;
+        solid = p.Solid;
+        return d;
+    }
+
+    private static byte[] Decode(Payload p, PackedChunk pk)
+    {
+        byte[] arr = GC.AllocateUninitializedArray<byte>(Volume);
+        pk.Decode(arr);
+        return Interlocked.CompareExchange(ref p.Decoded, arr, null) ?? arr;
+    }
+
+    // ================================================================ single voxels
+
+    /// <summary>Material id at an absolute voxel coordinate; 0 when the chunk is not resident. Any thread.</summary>
+    public byte Get(int x, int y, int z)
+    {
+        Slot? s = Find(Volatile.Read(ref _table), x >> Shift, y >> Shift, z >> Shift);
+        if (s == null) return 0;
+        Payload p = Volatile.Read(ref s.Payload);
+        int li = (x & LocalMask) | ((y & LocalMask) << 5) | ((z & LocalMask) << 10);
+        byte[]? d = Volatile.Read(ref p.Decoded);
+        if (d != null) return d[li];
+        PackedChunk? pk = Volatile.Read(ref p.Packed);
+        return pk != null ? pk.Get(li) : p.Uniform;
+    }
+
+    /// <summary>Raw write at an absolute voxel coordinate (writer thread). Ignored when the chunk is not resident or the id
+    /// is unchanged. Bumps the versions and marks dirty the chunk and each neighbour whose 1-voxel border holds the voxel.</summary>
+    public void Set(int x, int y, int z, byte id)
+    {
+        int cx = x >> Shift, cy = y >> Shift, cz = z >> Shift;
+        Slot? s = Find(_table, cx, cy, cz);
+        if (s == null) return;
+        Payload p = s.Payload;
+        int li = (x & LocalMask) | ((y & LocalMask) << 5) | ((z & LocalMask) << 10);
+        byte old = p.Decoded != null ? p.Decoded[li] : p.Packed != null ? p.Packed.Get(li) : p.Uniform;
+        if (old == id) return;
+
+        byte[] arr = EnsureArray(s, ref p);
+        if ((((x + 1) & 30) != 0) && (((y + 1) & 30) != 0) && (((z + 1) & 30) != 0))
+        {
+            ref uint ver = ref s.Version;
+            Volatile.Write(ref ver, ver + 1);
+            Volatile.Write(ref arr[li], id);
+            p.PackedValid = false;
+            if (old == 0) p.Solid++;
+            else if (id == 0) p.Solid--;
+            Volatile.Write(ref ver, ver + 1);
+            MarkDirty(s);
+        }
+        else
+        {
+            GatherRange((x - 1) >> Shift, (y - 1) >> Shift, (z - 1) >> Shift, (x + 1) >> Shift, (y + 1) >> Shift, (z + 1) >> Shift);
+            Bump();
+            Volatile.Write(ref arr[li], id);
+            p.PackedValid = false;
+            if (old == 0) p.Solid++;
+            else if (id == 0) p.Solid--;
+            Bump();
+            DirtyHood();
+        }
+    }
+
+    /// <summary>The slot's payload with a plain array (decoding or expanding first). Changes no voxel.</summary>
+    private byte[] EnsureArray(Slot s, ref Payload p)
+    {
+        byte[]? d = p.Decoded;
+        if (d != null) return d;
+        if (p.Packed != null) return Decode(p, p.Packed);
+        d = GC.AllocateUninitializedArray<byte>(Volume);
+        d.AsSpan().Fill(p.Uniform);
+        var np = new Payload { Decoded = d, Solid = p.Uniform != 0 ? Volume : 0, Touch = _tick };
+        Volatile.Write(ref s.Payload, np);
+        p = np;
+        return d;
+    }
+
+    // ================================================================ writer API: chunks
+
+    /// <summary>Installs or replaces a chunk (writer thread). <paramref name="data"/> holds 32768 ids, index
+    /// x | y &lt;&lt; 5 | z &lt;&lt; 10, as <see cref="IVoxelGenerator.Generate"/> fills it; it is copied (or packed) before the call returns.
+    /// A chunk of one id becomes uniform. Bumps the versions of the chunk and its resident neighbours and marks them dirty.</summary>
+    public void InstallChunk(Int3 chunk, ReadOnlySpan<byte> data)
+    {
+        if (data.Length < Volume) throw new ArgumentException("data needs 32768 ids.", nameof(data));
+        data = data.Slice(0, Volume);
+        byte first = data[0];
+        Payload p;
+        if (data.IndexOfAnyExcept(first) < 0)
+        {
+            p = new Payload { Uniform = first, Solid = first != 0 ? Volume : 0 };
+        }
+        else
+        {
+            p = new Payload { Solid = Volume - data.Count((byte)0), Touch = _tick };
+            PackedChunk? pk = _packed ? PackedChunk.TryEncode(data) : null;
+            if (pk != null) { p.Packed = pk; p.PackedValid = true; }
+            else p.Decoded = data.ToArray();
+        }
+        Commit(chunk, p);
+    }
+
+    /// <summary>Installs or replaces a chunk that holds one id throughout (0 = sky). Writer thread.</summary>
+    public void InstallUniform(Int3 chunk, byte id) =>
+        Commit(chunk, new Payload { Uniform = id, Solid = id != 0 ? Volume : 0 });
+
+    private void Commit(Int3 chunk, Payload p)
+    {
+        Slot? s = Find(_table, chunk.X, chunk.Y, chunk.Z);
+        GatherRange(chunk.X - 1, chunk.Y - 1, chunk.Z - 1, chunk.X + 1, chunk.Y + 1, chunk.Z + 1);
+        Bump();
+        Thread.MemoryBarrier();
+        if (s != null)
+        {
+            Volatile.Write(ref s.Payload, p);
+        }
+        else
+        {
+            uint v0 = StartVersion(chunk);
+            s = new Slot(chunk.X, chunk.Y, chunk.Z, v0, p);
+            Insert(s);
+            _evicted.Remove(chunk);
+            if (v0 > _maxVersionSeen) _maxVersionSeen = v0;
+            _hood[_hoodN++] = s; // dirty the new chunk too (its own version is already even)
+            DirtyHood();
+            Bump(_hoodN - 1);
+            return;
+        }
+        Bump();
+        DirtyHood();
+    }
+
+    /// <summary>Removes a chunk (writer thread). Its last version is remembered so a reinstall continues above it.
+    /// Resident neighbours are bumped and marked dirty (their border changed). No-op when not resident.</summary>
+    public void EvictChunk(Int3 chunk)
+    {
+        Slot? s = Find(_table, chunk.X, chunk.Y, chunk.Z);
+        if (s == null) return;
+        GatherRange(chunk.X - 1, chunk.Y - 1, chunk.Z - 1, chunk.X + 1, chunk.Y + 1, chunk.Z + 1);
+        Bump();
+        Thread.MemoryBarrier();
+        Remove(s);
+        s.Dead = true;
+        Volatile.Write(ref s.Payload, EmptyPayload);
+        if (s.Dirty) { s.Dirty = false; _dirtyCount--; }
+        Bump();
+        uint v = Volatile.Read(ref s.Version);
+        if (v > _maxVersionSeen) _maxVersionSeen = v;
+        if (_evicted.Count >= MaxEvictedVersions)
+        {
+            _versionFloor = Math.Max(_versionFloor, _maxVersionSeen);
+            _evicted.Clear();
+        }
+        _evicted[chunk] = v;
+        // the evicted chunk is in the hood (self); do not queue it
+        for (int i = 0; i < _hoodN; i++) if (!ReferenceEquals(_hood[i], s)) MarkDirty(_hood[i]!);
+    }
+
+    private uint StartVersion(Int3 chunk)
+    {
+        uint v = _versionFloor;
+        if (_evicted.TryGetValue(chunk, out uint e) && e > v) v = e;
+        return v + 2; // even, above anything a job started before can hold
+    }
+
+    // ================================================================ dirty set
+
+    /// <summary>Takes one chunk out of the dirty set (writer thread). A chunk written many times appears once; an evicted
+    /// chunk never. Order is unspecified. Returns false when empty.</summary>
+    public bool TryDequeueDirty(out Int3 chunk)
+    {
+        while (_dirtyStack.Count > 0)
+        {
+            Slot s = _dirtyStack[^1];
+            _dirtyStack.RemoveAt(_dirtyStack.Count - 1);
+            if (s.Dead || !s.Dirty) continue;
+            s.Dirty = false;
+            _dirtyCount--;
+            chunk = new Int3(s.X, s.Y, s.Z);
+            return true;
+        }
+        chunk = default;
+        return false;
+    }
+
+    /// <summary>Number of resident chunks waiting in the dirty set.</summary>
+    public int DirtyCount => _dirtyCount;
+
+    private void MarkDirty(Slot s)
+    {
+        if (s.Dirty || s.Dead) return;
+        s.Dirty = true;
+        _dirtyCount++;
+        _dirtyStack.Add(s);
+    }
+
+    private void DirtyHood()
+    {
+        for (int i = 0; i < _hoodN; i++) MarkDirty(_hood[i]!);
+    }
+
+    // ================================================================ version windows (writer)
+
+    private void GatherRange(int x0, int y0, int z0, int x1, int y1, int z1)
+    {
+        Table t = _table;
+        int n = 0;
+        for (int z = z0; z <= z1; z++)
+        for (int y = y0; y <= y1; y++)
+        for (int x = x0; x <= x1; x++)
+        {
+            Slot? s = Find(t, x, y, z);
+            if (s != null) _hood[n++] = s;
+        }
+        _hoodN = n;
+    }
+
+    /// <summary>Adds one to the version of every gathered chunk (called in pairs around a write), or of one entry.</summary>
+    private void Bump()
+    {
+        for (int i = 0; i < _hoodN; i++)
+        {
+            ref uint ver = ref _hood[i]!.Version;
+            Volatile.Write(ref ver, ver + 1);
+        }
+    }
+
+    private void Bump(int only)
+    {
+        // used for a freshly inserted slot, whose version needs no window: the neighbours (all but the last) get theirs
+        for (int i = 0; i < only; i++)
+        {
+            ref uint ver = ref _hood[i]!.Version;
+            Volatile.Write(ref ver, ver + 1);
+        }
+    }
+
+    // ================================================================ memory
+
+    /// <summary>
+    /// Drops the decoded array of every chunk that was not read for more than <paramref name="maxAgeTicks"/> calls of
+    /// this method (writer thread). The packed form is rebuilt first for a chunk that was edited. A chunk that turned out
+    /// to be uniform becomes uniform. Safe while meshers read: a reader that holds an array keeps it. Returns the
+    /// number of arrays dropped. Does nothing when constructed with <c>packed: false</c>.
+    /// </summary>
+    public int TrimDecoded(int maxAgeTicks)
+    {
+        int tick = ++_tick;
+        if (!_packed) return 0;
+        int dropped = 0;
+        foreach (Slot? s in _table.B)
+        {
+            if (s == null || ReferenceEquals(s, Tomb)) continue;
+            Payload p = s.Payload;
+            byte[]? d = p.Decoded;
+            if (d == null || tick - p.Touch <= maxAgeTicks) continue;
+            if (!p.PackedValid)
+            {
+                if (p.Solid == 0 || p.Solid == Volume)
+                {
+                    if (d.AsSpan().IndexOfAnyExcept(d[0]) < 0)
+                    {
+                        Volatile.Write(ref s.Payload, new Payload { Uniform = d[0], Solid = p.Solid });
+                        dropped++;
+                        continue;
+                    }
+                }
+                PackedChunk? pk = PackedChunk.TryEncode(d);
+                if (pk == null)
+                {
+                    if (d.AsSpan().IndexOfAnyExcept(d[0]) < 0)
+                    {
+                        Volatile.Write(ref s.Payload, new Payload { Uniform = d[0], Solid = p.Solid });
+                        dropped++;
+                    }
+                    continue; // more than 16 ids: stays a plain array
+                }
+                Volatile.Write(ref p.Packed, pk);
+                p.PackedValid = true;
+            }
+            Volatile.Write(ref p.Decoded, null);
+            dropped++;
+        }
+        return dropped;
+    }
+
+    /// <summary>Counts and approximate payload bytes (arrays and packed data, without object headers). Writer thread.</summary>
+    public SparseVolumeStats GetStats()
+    {
+        int uniform = 0, packedOnly = 0, decoded = 0;
+        long bytes = 0;
+        foreach (Slot? s in _table.B)
+        {
+            if (s == null || ReferenceEquals(s, Tomb)) continue;
+            Payload p = s.Payload;
+            if (p.Decoded != null) { decoded++; bytes += Volume; }
+            else if (p.Packed != null) packedOnly++;
+            else uniform++;
+            if (p.Packed != null) bytes += p.Packed.ByteSize;
+        }
+        return new SparseVolumeStats(_count, uniform, packedOnly, decoded, bytes);
+    }
+
+    // ================================================================ queries (writer thread)
+
+    /// <summary>Every resident chunk, in no particular order. Do not install or evict while enumerating.</summary>
+    public IEnumerable<Int3> ResidentChunks()
+    {
+        foreach (Slot? s in _table.B)
+            if (s != null && !ReferenceEquals(s, Tomb)) yield return new Int3(s.X, s.Y, s.Z);
+    }
+
+    /// <summary>Inclusive chunk-coordinate box of the resident chunks; false when there are none.</summary>
+    public bool ResidentBounds(out Int3 min, out Int3 max)
+    {
+        min = new Int3(int.MaxValue, int.MaxValue, int.MaxValue);
+        max = new Int3(int.MinValue, int.MinValue, int.MinValue);
+        bool any = false;
+        foreach (Slot? s in _table.B)
+        {
+            if (s == null || ReferenceEquals(s, Tomb)) continue;
+            var c = new Int3(s.X, s.Y, s.Z);
+            min = Int3.Min(min, c);
+            max = Int3.Max(max, c);
+            any = true;
+        }
+        return any;
+    }
+
+    /// <summary>True when the resident chunk holds one id throughout; <paramref name="id"/> is that id. False for a
+    /// non-resident chunk or a chunk with several ids (an edited chunk that became uniform counts after <see cref="TrimDecoded"/>).</summary>
+    public bool IsChunkUniform(Int3 chunk, out byte id)
+    {
+        id = 0;
+        Slot? s = Find(chunk);
+        if (s == null) return false;
+        Payload p = s.Payload;
+        if (p.Decoded != null || p.Packed != null) return false;
+        id = p.Uniform;
+        return true;
+    }
+
+    /// <summary>Number of non-empty voxels of a resident chunk; 0 when not resident.</summary>
+    public int ChunkSolidCount(Int3 chunk)
+    {
+        Slot? s = Find(chunk);
+        if (s == null) return 0;
+        Payload p = s.Payload;
+        return p.Decoded != null || p.Packed != null ? p.Solid : (p.Uniform != 0 ? Volume : 0);
+    }
+
+    /// <summary>Copies a resident chunk's 32768 ids (for saving). False when not resident.</summary>
+    public bool ReadChunk(Int3 chunk, Span<byte> destination)
+    {
+        if (destination.Length < Volume) throw new ArgumentException("Destination needs 32768 bytes.", nameof(destination));
+        Slot? s = Find(chunk);
+        if (s == null) return false;
+        Payload p = s.Payload;
+        if (p.Decoded != null) p.Decoded.CopyTo(destination);
+        else if (p.Packed != null) p.Packed.Decode(destination);
+        else destination.Slice(0, Volume).Fill(p.Uniform);
+        return true;
+    }
+}
