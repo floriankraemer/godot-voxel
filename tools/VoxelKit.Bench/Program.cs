@@ -734,7 +734,8 @@ internal static class Program
             using var m = new ResidencyManager(gen, _pal, popts);
             var f = focus;
             var vel = new Vector3((float)speed, 0, (float)(speed * 0.3));
-            int frames = _quick ? 1500 : 4000;
+            int frames = int.TryParse(Environment.GetEnvironmentVariable("VK_FRAMES"), out int fr) ? fr : _quick ? 1500 : 4000;
+            int skip = int.TryParse(Environment.GetEnvironmentVariable("VK_SKIP"), out int sk) ? sk : 300;      // frames before measuring starts (warm-up: pools fill, code is jitted)
             int resMax = 0;
             long bytes = 0;
             var tot = new List<double>();
@@ -744,8 +745,14 @@ internal static class Program
             var cyc = new List<double>();
             var gpa = new List<(double, long)>();
             var frameNo = new List<int>();
+            var phAlloc = new double[(int)ResidencyPhase.Count];
+            int c0g0 = 0, c0g1 = 0, c0g2 = 0, l0g0 = 0, l0g1 = 0, l0g2 = 0; long c0alloc = 0, l0alloc = 0; var swRun = new Stopwatch();
+            StreamingAllocProbe.Enabled = true;
+            using var typeListener = Environment.GetEnvironmentVariable("VK_ALLOCTYPES") != null ? new AllocTypeListener() : null;
             for (int i = 0; i < frames; i++)
             {
+                if (i == frames - 1200) { l0g0 = GC.CollectionCount(0); l0g1 = GC.CollectionCount(1); l0g2 = GC.CollectionCount(2); l0alloc = GC.GetTotalAllocatedBytes(); }
+                if (i == skip) { if (typeListener != null) lock (typeListener.Bytes) typeListener.Bytes.Clear(); StreamingAllocProbe.Reset(); c0g0 = GC.CollectionCount(0); c0g1 = GC.CollectionCount(1); c0g2 = GC.CollectionCount(2); c0alloc = GC.GetTotalAllocatedBytes(); swRun.Restart(); }
                 f += vel * (1f / 60f);
                 int g0 = GC.CollectionCount(0), g2 = GC.CollectionCount(2);
                 long a = Stopwatch.GetTimestamp();
@@ -753,7 +760,7 @@ internal static class Program
                 m.Update(f, vel, 1f / 60f);
                 double mcyc = (Cycles() - cy0) / 1e6; double gpUs = (GC.GetTotalPauseDuration() - gp0).TotalMicroseconds; long ab = GC.GetAllocatedBytesForCurrentThread() - ab0;
                 double us = (Stopwatch.GetTimestamp() - a) * 1e6 / Stopwatch.Frequency;
-                if (i >= 300)                             // skip the start-up
+                if (i >= skip)                            // skip the start-up
                 {
                     tot.Add(us);
                     var p = new double[(int)ResidencyPhase.Count];
@@ -762,17 +769,29 @@ internal static class Program
                     ph.Add(p);
                     gcs.Add((GC.CollectionCount(0) - g0) + 100 * (GC.CollectionCount(2) - g2));
                     cyc.Add(mcyc); gpa.Add((gpUs, ab));
+                    var pa = m.PhaseAllocBytes; for (int k = 0; k < phAlloc.Length; k++) phAlloc[k] += pa[k];
                     frameNo.Add(i);
                 }
                 if (Environment.GetEnvironmentVariable("VK_TRACE") != null && i % 100 == 0) { var s0 = m.GetStats(); Console.WriteLine($"   f{i} upd {us:0}us res {s0.Resident.Sum()} rec {s0.Records} req {s0.Requested} gen {s0.Generating} meshPend {s0.MeshPending} pshow {s0.WaitingToShow} obs {s0.Obsolete} evq {s0.EvictBacklog} wn {s0.WaitingForNeighbours} displayed {s0.Displayed.Sum()} acc {s0.MeshesAccepted}"); }
-                if (i % 60 == 0 && i >= 300)
+                if (i % 60 == 0 && i >= skip)
                 {
                     var st = m.GetStats();
                     resMax = Math.Max(resMax, st.Resident.Sum());
                     bytes = Math.Max(bytes, st.PayloadBytes);
                 }
-                { long c0 = Stopwatch.GetTimestamp(); long ce = c0 + Stopwatch.Frequency / 2000; double sink = 0; while (Stopwatch.GetTimestamp() < ce) sink += 1; if (i >= 300) ctl.Add((Stopwatch.GetTimestamp() - c0) * 1e6 / Stopwatch.Frequency - 500 + (sink < 0 ? 1 : 0)); }
+                { long c0 = Stopwatch.GetTimestamp(); long ce = c0 + Stopwatch.Frequency / 2000; double sink = 0; while (Stopwatch.GetTimestamp() < ce) sink += 1; if (i >= skip) ctl.Add((Stopwatch.GetTimestamp() - c0) * 1e6 / Stopwatch.Frequency - 500 + (sink < 0 ? 1 : 0)); }
                 Thread.Sleep(0);
+            }
+            swRun.Stop();
+            if (typeListener != null) lock (typeListener.Bytes) foreach (var kv in typeListener.Bytes.OrderByDescending(k => k.Value).Take(12)) Console.WriteLine($"   alloc type {kv.Key,-60} {kv.Value / 1024.0,10:0} KB (sampled)");
+            StreamingAllocProbe.Enabled = false;
+            {
+                double mins = swRun.Elapsed.TotalMinutes, simMin = (frames - skip) / 60.0 / 60.0;
+                Console.WriteLine($"-- Allocation at {speed:0} m/s over {frames - skip} frames ({simMin * 60:0} s simulated, {swRun.Elapsed.TotalSeconds:0.0} s wall): gen0 {GC.CollectionCount(0) - c0g0} gen1 {GC.CollectionCount(1) - c0g1} gen2 {GC.CollectionCount(2) - c0g2} (per simulated minute: {(GC.CollectionCount(0) - c0g0) / simMin:0} / {(GC.CollectionCount(1) - c0g1) / simMin:0} / {(GC.CollectionCount(2) - c0g2) / simMin:0}), total allocated {(GC.GetTotalAllocatedBytes() - c0alloc) / 1048576.0:0.0} MB");
+                Console.WriteLine($"   last 1200 frames (20 s simulated, after warm-up): gen0 {GC.CollectionCount(0) - l0g0} gen1 {GC.CollectionCount(1) - l0g1} gen2 {GC.CollectionCount(2) - l0g2}, total allocated {(GC.GetTotalAllocatedBytes() - l0alloc) / 1048576.0:0.0} MB");
+                foreach (AllocKind k in Enum.GetValues<AllocKind>()) { if (k == AllocKind.Count) continue; var (b, n) = StreamingAllocProbe.Get(k); Console.WriteLine($"   worker {k,-12} jobs {n,7} alloc {b / 1024.0,9:0.0} KB total, {(n > 0 ? b / (double)n : 0),9:0} B/job"); }
+                Console.WriteLine("   mesh buffer pool misses by class (16 KB << class): " + string.Join(" ", StreamingAllocProbe.MeshBufferMisses().Select((c, k) => c > 0 ? $"{k}:{c}" : "").Where(x => x != "")));
+                Console.WriteLine($"   main per Update (KB, mean) by phase: " + string.Join(" ", Enumerable.Range(0, (int)ResidencyPhase.Count).Select(k => $"{(ResidencyPhase)k}={phAlloc[k] / tot.Count / 1024:0.00}")) + $"; total {phAlloc.Sum() / tot.Count / 1024:0.00}");
             }
             var t = new List<double>(tot);
             t.Sort();
@@ -1090,5 +1109,27 @@ internal static class Program
         rows.Add(BenchRow.Measure("Island detach after pillar cut", "ms", Median(detach), budgetMs, BudgetKind.Max,
             $"{reps} run(s); carve itself {Median(cut):0.###} ms; budget = {Budgets.CarveVisibleFrames} frames at {Budgets.TargetFps} fps"));
         rows.Add(BenchRow.Info("Island count", "", islandCount, $"grid volume of detached part {islandVoxels:N0} voxels"));
+    }
+}
+
+
+/// <summary>Counts sampled allocations by type (GC AllocationTick events, one per ~100 KB): VK_ALLOCTYPES=1.</summary>
+internal sealed class AllocTypeListener : System.Diagnostics.Tracing.EventListener
+{
+    public readonly Dictionary<string, long> Bytes = new();
+    protected override void OnEventSourceCreated(System.Diagnostics.Tracing.EventSource source)
+    {
+        if (source.Name == "Microsoft-Windows-DotNETRuntime") EnableEvents(source, System.Diagnostics.Tracing.EventLevel.Verbose, (System.Diagnostics.Tracing.EventKeywords)0x1);
+    }
+    protected override void OnEventWritten(System.Diagnostics.Tracing.EventWrittenEventArgs e)
+    {
+        if (e.EventName == null || !e.EventName.StartsWith("GCAllocationTick") || e.Payload == null) return;
+        string? type = null; long amount = 100_000;
+        for (int i = 0; i < e.PayloadNames!.Count; i++)
+        {
+            if (e.PayloadNames[i] == "TypeName") type = e.Payload[i] as string;
+            else if (e.PayloadNames[i] == "AllocationAmount64" && e.Payload[i] is long a) amount = a;
+        }
+        lock (Bytes) Bytes[type ?? "?"] = Bytes.GetValueOrDefault(type ?? "?") + amount;
     }
 }

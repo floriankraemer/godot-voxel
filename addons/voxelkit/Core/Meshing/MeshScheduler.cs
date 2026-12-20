@@ -63,6 +63,7 @@ public sealed class MeshScheduler : IDisposable
     private readonly float _voxelSize;
     private readonly bool _shaderAo;
     private readonly Thread[] _threads;
+    private readonly IReadEpochSource? _epochSrc;   // non-null when the source recycles buffers: each worker announces its reads in a slot
 
     // ---- guarded by _gate ----
     // Bookkeeping is keyed by chunk coordinate (any int range, negatives included). A Job lives in _jobs while the chunk is
@@ -147,13 +148,19 @@ public sealed class MeshScheduler : IDisposable
         _voxelSize = voxelSize;
         _shaderAo = shaderAo;
         workers = Math.Max(1, workers);
+        if (source is IReadEpochSource es && es.ReadSlots > 0)
+        {
+            if (workers > es.ReadSlots) throw new ArgumentException($"the source recycles buffers and has {es.ReadSlots} reader slots, fewer than {workers} workers", nameof(workers));
+            _epochSrc = es;
+        }
 
         for (int k = 0; k < ClassCount; k++) _pools[k] = new Stack<MeshData>(k < 8 ? 32 : 4);
 
         _threads = new Thread[workers];
         for (int i = 0; i < workers; i++)
         {
-            _threads[i] = new Thread(WorkerLoop) { IsBackground = true, Name = "VoxelKit mesher " + i, Priority = ThreadPriority.BelowNormal };
+            int slot = i;
+            _threads[i] = new Thread(() => WorkerLoop(slot)) { IsBackground = true, Name = "VoxelKit mesher " + i, Priority = ThreadPriority.BelowNormal };
             _threads[i].Start();
         }
     }
@@ -357,7 +364,7 @@ public sealed class MeshScheduler : IDisposable
 
     // ---------------------------------------------------------------- workers
 
-    private void WorkerLoop()
+    private void WorkerLoop(int slot)
     {
         var ctx = new MesherContext();
         var scratch = new MeshData();
@@ -368,7 +375,7 @@ public sealed class MeshScheduler : IDisposable
         {
             lock (_gate)
             {
-                if (done != null) Complete(job!, done, doneVersion);
+                if (done != null) Complete(job!, done, doneVersion, slot);
                 while (!_stop && (_heapCount == 0 || _readyMeshes >= ReadyMeshLimit || _readyBytes >= ReadyByteLimit))
                 {
                     _waiting++;
@@ -379,15 +386,17 @@ public sealed class MeshScheduler : IDisposable
                 job = HeapPop();
                 job.State = Meshing;
             }
+            long a0 = StreamingAllocProbe.Begin();
             done = _volume != null
-                ? MeshOne(new VolumeChunkSource(_volume), ctx, ref scratch, job.Chunk, out doneVersion)
-                : MeshOne(_src, ctx, ref scratch, job.Chunk, out doneVersion);
+                ? MeshOne(new VolumeChunkSource(_volume), ctx, ref scratch, job.Chunk, slot, out doneVersion)
+                : MeshOne(_src, ctx, ref scratch, job.Chunk, slot, out doneVersion);
+            StreamingAllocProbe.End(AllocKind.Mesh, a0);
             if (done == null) return; // stopping
         }
     }
 
     /// <summary>Copies and meshes one chunk outside the lock. Returns null only when the scheduler is stopping.</summary>
-    private MeshData? MeshOne<TSrc>(TSrc src, MesherContext ctx, ref MeshData scratch, Int3 chunk, out uint version) where TSrc : IChunkSource
+    private MeshData? MeshOne<TSrc>(TSrc src, MesherContext ctx, ref MeshData scratch, Int3 chunk, int slot, out uint version) where TSrc : IChunkSource
     {
         var spin = new SpinWait();
         bool anySolid;
@@ -398,13 +407,21 @@ public sealed class MeshScheduler : IDisposable
                 version = 0;
                 return null;
             }
-            version = src.ChunkVersion(chunk);
-            if ((version & 1) == 0)
+            bool ok = false;
+            _epochSrc?.EnterRead(slot);           // slots and buffers the source recycles stay put until ExitRead
+            try
             {
-                anySolid = ctx.LoadChunk(src, chunk);
-                Thread.MemoryBarrier(); // every load of the copy happens before the version is read again
-                if (src.ChunkVersion(chunk) == version) break;
+                version = src.ChunkVersion(chunk);
+                anySolid = false;
+                if ((version & 1) == 0)
+                {
+                    anySolid = ctx.LoadChunk(src, chunk);
+                    Thread.MemoryBarrier(); // every load of the copy happens before the version is read again
+                    ok = src.ChunkVersion(chunk) == version;
+                }
             }
+            finally { _epochSrc?.ExitRead(slot); }
+            if (ok) break;
             spin.SpinOnce(); // the writer is in the middle of an edit; edits are short
         }
 
@@ -477,9 +494,13 @@ public sealed class MeshScheduler : IDisposable
     }
 
     /// <summary>Called under _gate when a worker has finished a chunk.</summary>
-    private void Complete(Job job, MeshData data, uint version)
+    private void Complete(Job job, MeshData data, uint version, int slot)
     {
-        if (_src.ChunkVersion(job.Chunk) != version)
+        _epochSrc?.EnterRead(slot);
+        uint now;
+        try { now = _src.ChunkVersion(job.Chunk); }
+        finally { _epochSrc?.ExitRead(slot); }
+        if (now != version)
         {
             // Stale: the chunk or its border changed after the copy was taken.
             Return(data);
@@ -554,6 +575,7 @@ public sealed class MeshScheduler : IDisposable
                 return pooled;
             }
         }
+        if (StreamingAllocProbe.Enabled) StreamingAllocProbe.NoteMeshBufferMiss(k);
         var data = new MeshData();
         data.EnsureVertexCapacity(Math.Max(ClassVertices << k, vertices));
         data.EnsureIndexCapacity(Math.Max(ClassIndices << k, vertices / 4 * 6));

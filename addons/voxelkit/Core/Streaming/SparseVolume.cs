@@ -64,7 +64,7 @@ public readonly record struct SparseVolumeStats(int Resident, int Uniform, int P
 /// <see cref="Set"/> on a non-resident chunk does nothing: terrain chunks come from the generator through
 /// <c>Install*</c>. <see cref="ResidentBounds"/> gives the box of resident chunks.</para>
 /// </summary>
-public sealed class SparseVolume : IVoxelAccess, IChunkSource
+public sealed class SparseVolume : IVoxelAccess, IChunkSource, IReadEpochSource
 {
     private const int Shift = 5;
     private const int LocalMask = 31;
@@ -78,31 +78,55 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource
         public PackedChunk? Packed;     // immutable; stale when !PackedValid and Decoded != null
         public bool PackedValid;        // writer only
         public int Touch;               // tick of the last read that used Decoded (benign race)
+        public bool Shared;             // a static payload (uniform ids, the evicted marker): never changed, never recycled
+
+        /// <summary>Back to a fresh payload (a recycled one, after no reader can hold it).</summary>
+        public void Reset() { Uniform = 0; Solid = 0; Decoded = null; Packed = null; PackedValid = false; Touch = 0; }
     }
 
-    private sealed class Slot
+    internal sealed class Slot
     {
-        public readonly int X, Y, Z;
+        public int Owner;               // pooled volumes: which volume's free list the slot returns to
+        public int X, Y, Z;             // fixed for the slot's life unless the volume recycles slots through a pool
         public uint Version;            // sequence lock, accessed with Volatile
         public Payload Payload;         // replaced with Volatile.Write
         public bool Dirty;              // writer only
         public bool Dead;               // writer only
         public Slot(int x, int y, int z, uint version, Payload payload) { X = x; Y = y; Z = z; Version = version; Payload = payload; }
+
+        /// <summary>Writer thread, pooled volumes: a slot that left the table and passed the reclaim grace starts a new life.</summary>
+        public void Reinit(int x, int y, int z, uint version, Payload payload)
+        {
+            X = x; Y = y; Z = z; Version = version; Payload = payload; Dirty = false; Dead = false;
+        }
     }
 
-    private sealed class Table
+    private static readonly Payload[] UniformPayloads = new Payload[256];
+
+    /// <summary>The shared payload of a chunk of one id. Never mutated: a write expands to a payload of its own.</summary>
+    private static Payload UniformPayload(byte id)
+    {
+        Payload? p = Volatile.Read(ref UniformPayloads[id]);
+        if (p != null) return p;
+        var np = new Payload { Uniform = id, Solid = id != 0 ? Volume : 0, Shared = true };
+        return Interlocked.CompareExchange(ref UniformPayloads[id], np, null) ?? np;
+    }
+
+    internal sealed class Table
     {
         public readonly Slot?[] B;
         public readonly int Mask;
         public Table(int capacity) { B = new Slot?[capacity]; Mask = capacity - 1; }
     }
 
-    private static readonly Slot Tomb = new(int.MinValue, int.MinValue, int.MinValue, 0, new Payload());
-    private static readonly Payload EmptyPayload = new();
+    private static readonly Slot Tomb = new(int.MinValue, int.MinValue, int.MinValue, 0, new Payload { Shared = true });
+    private static readonly Payload EmptyPayload = new() { Shared = true };
 
     private readonly MissingNeighbor _missing;
     private readonly byte _missingId;
     private readonly bool _packed;
+    private readonly int _poolId;
+    private readonly ChunkBufferPool? _pool;          // recycled decoded arrays and packed payloads (a ResidencyManager's volumes); null: plain allocation
     private Table _table = new(64);
     private int _count, _tombs;                       // writer only
     private int _tick;                                // read by readers (Touch), written by the writer
@@ -126,6 +150,32 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource
         _missing = missing;
         _missingId = missing == MissingNeighbor.Solid ? missingSolidId : (byte)0;
         _packed = packed;
+    }
+
+    /// <summary>Volume whose arrays are recycled through a pool shared with the other levels (see <see cref="ChunkBufferPool"/>).
+    /// Arrays returned by <see cref="ChunkRaw"/> are then only valid until the reader's <see cref="IReadEpochSource.ExitRead"/>.</summary>
+    internal SparseVolume(MissingNeighbor missing, bool packed, byte missingSolidId, ChunkBufferPool pool) : this(missing, packed, missingSolidId)
+    {
+        _pool = pool;
+        _poolId = pool.RegisterVolume();
+        // a growing dictionary of this size lands on the large object heap and starts a full collection: size it once, small enough not to
+        MaxEvictedVersions = 3000;
+        _evicted.EnsureCapacity(3000);
+    }
+
+    int IReadEpochSource.ReadSlots => _pool?.ReaderSlots ?? 0;
+    void IReadEpochSource.EnterRead(int slot) => _pool?.Enter(slot);
+    void IReadEpochSource.ExitRead(int slot) => _pool?.Exit(slot);
+
+    private byte[] Rent32K() => _pool != null ? _pool.Rent32K() : GC.AllocateUninitializedArray<byte>(Volume);
+
+    /// <summary>Writer thread: the payload was unlinked from the store; its arrays go back to the pool once no reader holds them.</summary>
+    private void RetirePayload(Payload p)
+    {
+        if (_pool == null) return;
+        _pool.Retire(p.Decoded);
+        _pool.Retire(p.Packed);
+        if (!p.Shared) _pool.Retire(p);
     }
 
     /// <summary>Largest number of evicted coordinates whose last version is remembered individually.</summary>
@@ -208,7 +258,8 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource
 
     private Table Rebuild(int capacity)
     {
-        var n = new Table(capacity);
+        Table old = _table;
+        Table n = _pool?.RentTable(capacity) ?? new Table(capacity);
         foreach (Slot? s in _table.B)
         {
             if (s == null || ReferenceEquals(s, Tomb)) continue;
@@ -218,6 +269,7 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource
         }
         _tombs = 0;
         Volatile.Write(ref _table, n);
+        _pool?.Retire(old);       // readers that hold the old table finish on it; it is cleared and reused after they are gone
         return n;
     }
 
@@ -265,11 +317,16 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource
         return d;
     }
 
-    private static byte[] Decode(Payload p, PackedChunk pk)
+    private byte[] Decode(Payload p, PackedChunk pk)
     {
-        byte[] arr = GC.AllocateUninitializedArray<byte>(Volume);
+        long a0 = StreamingAllocProbe.Begin();
+        byte[] arr = Rent32K();
         pk.Decode(arr);
-        return Interlocked.CompareExchange(ref p.Decoded, arr, null) ?? arr;
+        StreamingAllocProbe.End(AllocKind.DecodeOnRead, a0);
+        byte[]? won = Interlocked.CompareExchange(ref p.Decoded, arr, null);
+        if (won == null) return arr;
+        _pool?.ReleaseUnpublished(arr);       // another thread published first; ours was never visible
+        return won;
     }
 
     // ================================================================ single voxels
@@ -277,14 +334,35 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource
     /// <summary>Material id at an absolute voxel coordinate; 0 when the chunk is not resident. Any thread.</summary>
     public byte Get(int x, int y, int z)
     {
-        Slot? s = Find(Volatile.Read(ref _table), x >> Shift, y >> Shift, z >> Shift);
-        if (s == null) return 0;
-        Payload p = Volatile.Read(ref s.Payload);
+        int cx = x >> Shift, cy = y >> Shift, cz = z >> Shift;
         int li = (x & LocalMask) | ((y & LocalMask) << 5) | ((z & LocalMask) << 10);
-        byte[]? d = Volatile.Read(ref p.Decoded);
-        if (d != null) return d[li];
-        PackedChunk? pk = Volatile.Read(ref p.Packed);
-        return pk != null ? pk.Get(li) : p.Uniform;
+        while (true)
+        {
+            Table t = Volatile.Read(ref _table);
+            Slot? s = Find(t, cx, cy, cz);
+            if (s == null)
+            {
+                // a recycled table may be cleared for reuse: "absent" only counts if the table was still the live one
+                if (_pool == null || ReferenceEquals(t, Volatile.Read(ref _table))) return 0;
+                continue;
+            }
+            Payload p = Volatile.Read(ref s.Payload);
+            byte[]? d = Volatile.Read(ref p.Decoded);
+            byte v;
+            PackedChunk? pk = null;
+            if (d != null) v = d[li];
+            else
+            {
+                pk = Volatile.Read(ref p.Packed);
+                v = pk == null ? p.Uniform : pk.Get(li);
+            }
+            if (_pool == null) return v;
+            // recycled objects: the value counts only if everything it came from was still linked afterwards (an object is reused only after unlinking)
+            Interlocked.MemoryBarrier();
+            if (ReferenceEquals(t, Volatile.Read(ref _table)) && s.X == cx && s.Y == cy && s.Z == cz &&
+                ReferenceEquals(Volatile.Read(ref s.Payload), p) && ReferenceEquals(Volatile.Read(ref p.Decoded), d) &&
+                (d != null || ReferenceEquals(Volatile.Read(ref p.Packed), pk))) return v;
+        }
     }
 
     /// <summary>Raw write at an absolute voxel coordinate (writer thread). Ignored when the chunk is not resident or the id
@@ -330,9 +408,10 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource
         byte[]? d = p.Decoded;
         if (d != null) return d;
         if (p.Packed != null) return Decode(p, p.Packed);
-        d = GC.AllocateUninitializedArray<byte>(Volume);
+        d = Rent32K();
         d.AsSpan().Fill(p.Uniform);
-        var np = new Payload { Decoded = d, Solid = p.Uniform != 0 ? Volume : 0, Touch = _tick };
+        Payload np = _pool?.RentPayload() ?? new Payload();
+        np.Decoded = d; np.Solid = p.Uniform != 0 ? Volume : 0; np.Touch = _tick;
         Volatile.Write(ref s.Payload, np);
         p = np;
         return d;
@@ -344,27 +423,47 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource
     public sealed class PreparedChunk
     {
         internal Payload P = null!;
+        internal bool Pooled;          // wrapper rented from a ChunkBufferPool: returned to it once installed or discarded
         /// <summary>True when the chunk holds one id throughout (then <paramref name="id"/> is that id).</summary>
         public bool IsUniform(out byte id) { id = P.Uniform; return P.Decoded == null && P.Packed == null; }
     }
 
     /// <summary>Builds the payload of a chunk (uniform detection, palette + bit packing) without touching any volume. Any thread.
     /// <paramref name="data"/> holds 32768 ids as for <see cref="InstallChunk"/>; it is copied or packed before the call returns.</summary>
-    public static PreparedChunk Prepare(ReadOnlySpan<byte> data, bool packed = true)
+    public static PreparedChunk Prepare(ReadOnlySpan<byte> data, bool packed = true) => Prepare(data, packed, null);
+
+    /// <summary>As <see cref="Prepare(ReadOnlySpan{byte}, bool)"/>, taking the payload arrays from <paramref name="pool"/>.</summary>
+    internal static PreparedChunk Prepare(ReadOnlySpan<byte> data, bool packed, ChunkBufferPool? pool)
     {
         if (data.Length < Volume) throw new ArgumentException("data needs 32768 ids.", nameof(data));
-        return new PreparedChunk { P = MakePayload(data.Slice(0, Volume), packed) };
+        PreparedChunk? pc = pool?.RentPrepared();
+        if (pc == null) return new PreparedChunk { P = MakePayload(data.Slice(0, Volume), packed, pool), Pooled = pool != null };
+        pc.P = MakePayload(data.Slice(0, Volume), packed, pool);
+        return pc;
     }
 
-    private static Payload MakePayload(ReadOnlySpan<byte> data, bool packed)
+    private static Payload MakePayload(ReadOnlySpan<byte> data, bool packed, ChunkBufferPool? pool)
     {
         byte first = data[0];
-        if (data.IndexOfAnyExcept(first) < 0) return new Payload { Uniform = first, Solid = first != 0 ? Volume : 0 };
-        var p = new Payload { Solid = Volume - data.Count((byte)0) };
-        PackedChunk? pk = packed ? PackedChunk.TryEncode(data) : null;
+        if (data.IndexOfAnyExcept(first) < 0) return UniformPayload(first);
+        Payload p = pool?.RentPayload() ?? new Payload();
+        p.Solid = Volume - data.Count((byte)0);
+        PackedChunk? pk = packed ? PackedChunk.TryEncode(data, pool) : null;
         if (pk != null) { p.Packed = pk; p.PackedValid = true; }
+        else if (pool != null) { byte[] a = pool.Rent32K(); data.CopyTo(a); p.Decoded = a; }
         else p.Decoded = data.ToArray();
         return p;
+    }
+
+    /// <summary>Gives the arrays of a prepared chunk that was never installed back to the pool (any thread).</summary>
+    internal void DiscardPrepared(PreparedChunk prepared)
+    {
+        if (_pool == null) return;
+        Payload p = prepared.P;
+        _pool.ReleaseUnpublished(p.Decoded);
+        _pool.ReleaseUnpublished(p.Packed);
+        if (!p.Shared) _pool.ReleaseUnpublished(p);
+        if (prepared.Pooled) { prepared.P = null!; _pool.ReturnPrepared(prepared); }
     }
 
     /// <summary>Installs or replaces a chunk with a payload from <see cref="Prepare"/> (writer thread; the cheap half of
@@ -372,8 +471,10 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource
     public void InstallPrepared(Int3 chunk, PreparedChunk prepared)
     {
         ArgumentNullException.ThrowIfNull(prepared);
-        prepared.P.Touch = _tick;
-        Commit(chunk, prepared.P);
+        Payload p = prepared.P;
+        if (p.Decoded != null || p.Packed != null) p.Touch = _tick;
+        Commit(chunk, p);
+        if (prepared.Pooled && _pool != null) { prepared.P = null!; _pool.ReturnPrepared(prepared); }
     }
 
     /// <summary>Makes the lookup table big enough for <paramref name="chunkCount"/> resident chunks now, so growth does not land
@@ -391,25 +492,13 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource
     {
         if (data.Length < Volume) throw new ArgumentException("data needs 32768 ids.", nameof(data));
         data = data.Slice(0, Volume);
-        byte first = data[0];
-        Payload p;
-        if (data.IndexOfAnyExcept(first) < 0)
-        {
-            p = new Payload { Uniform = first, Solid = first != 0 ? Volume : 0 };
-        }
-        else
-        {
-            p = new Payload { Solid = Volume - data.Count((byte)0), Touch = _tick };
-            PackedChunk? pk = _packed ? PackedChunk.TryEncode(data) : null;
-            if (pk != null) { p.Packed = pk; p.PackedValid = true; }
-            else p.Decoded = data.ToArray();
-        }
+        Payload p = MakePayload(data, _packed, _pool);
+        if (p.Decoded != null || p.Packed != null) p.Touch = _tick;
         Commit(chunk, p);
     }
 
     /// <summary>Installs or replaces a chunk that holds one id throughout (0 = sky). Writer thread.</summary>
-    public void InstallUniform(Int3 chunk, byte id) =>
-        Commit(chunk, new Payload { Uniform = id, Solid = id != 0 ? Volume : 0 });
+    public void InstallUniform(Int3 chunk, byte id) => Commit(chunk, UniformPayload(id));
 
     private void Commit(Int3 chunk, Payload p)
     {
@@ -419,12 +508,14 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource
         Thread.MemoryBarrier();
         if (s != null)
         {
+            Payload old = s.Payload;
             Volatile.Write(ref s.Payload, p);
+            RetirePayload(old);
         }
         else
         {
             uint v0 = StartVersion(chunk);
-            s = new Slot(chunk.X, chunk.Y, chunk.Z, v0, p);
+            s = _pool != null ? _pool.RentSlot(_poolId, chunk.X, chunk.Y, chunk.Z, v0, p) : new Slot(chunk.X, chunk.Y, chunk.Z, v0, p);
             Insert(s);
             _evicted.Remove(chunk);
             if (v0 > _maxVersionSeen) _maxVersionSeen = v0;
@@ -448,7 +539,10 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource
         Thread.MemoryBarrier();
         Remove(s);
         s.Dead = true;
+        Payload gone = s.Payload;
         Volatile.Write(ref s.Payload, EmptyPayload);
+        RetirePayload(gone);
+        _pool?.Retire(s);
         if (s.Dirty) { s.Dirty = false; _dirtyCount--; }
         Bump();
         uint v = Volatile.Read(ref s.Version);
@@ -567,25 +661,30 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource
                 {
                     if (d.AsSpan().IndexOfAnyExcept(d[0]) < 0)
                     {
-                        Volatile.Write(ref s.Payload, new Payload { Uniform = d[0], Solid = p.Solid });
+                        Volatile.Write(ref s.Payload, UniformPayload(d[0]));
+                        RetirePayload(p);
                         dropped++;
                         continue;
                     }
                 }
-                PackedChunk? pk = PackedChunk.TryEncode(d);
+                PackedChunk? pk = PackedChunk.TryEncode(d, _pool);
                 if (pk == null)
                 {
                     if (d.AsSpan().IndexOfAnyExcept(d[0]) < 0)
                     {
-                        Volatile.Write(ref s.Payload, new Payload { Uniform = d[0], Solid = p.Solid });
+                        Volatile.Write(ref s.Payload, UniformPayload(d[0]));
+                        RetirePayload(p);
                         dropped++;
                     }
                     continue; // more than 16 ids: stays a plain array
                 }
+                PackedChunk? stale = p.Packed;
                 Volatile.Write(ref p.Packed, pk);
                 p.PackedValid = true;
+                _pool?.Retire(stale);
             }
             Volatile.Write(ref p.Decoded, null);
+            _pool?.Retire(d);
             dropped++;
         }
         return dropped;
@@ -660,12 +759,27 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource
     public bool ReadChunk(Int3 chunk, Span<byte> destination)
     {
         if (destination.Length < Volume) throw new ArgumentException("Destination needs 32768 bytes.", nameof(destination));
-        Slot? s = Find(chunk);
-        if (s == null) return false;
-        Payload p = s.Payload;
-        if (p.Decoded != null) p.Decoded.CopyTo(destination);
-        else if (p.Packed != null) p.Packed.Decode(destination);
-        else destination.Slice(0, Volume).Fill(p.Uniform);
-        return true;
+        while (true)
+        {
+            Table t = Volatile.Read(ref _table);
+            Slot? s = Find(t, chunk.X, chunk.Y, chunk.Z);
+            if (s == null)
+            {
+                if (_pool == null || ReferenceEquals(t, Volatile.Read(ref _table))) return false;
+                continue;
+            }
+            Payload p = Volatile.Read(ref s.Payload);
+            byte[]? d = Volatile.Read(ref p.Decoded);
+            PackedChunk? pk = d == null ? Volatile.Read(ref p.Packed) : null;
+            if (d != null) d.CopyTo(destination);
+            else if (pk != null) pk.Decode(destination);
+            else destination.Slice(0, Volume).Fill(p.Uniform);
+            if (_pool == null) return true;
+            // recycled objects (any thread): the copy counts only if everything it came from was still linked afterwards
+            Interlocked.MemoryBarrier();
+            if (ReferenceEquals(t, Volatile.Read(ref _table)) && s.X == chunk.X && s.Y == chunk.Y && s.Z == chunk.Z &&
+                ReferenceEquals(Volatile.Read(ref s.Payload), p) && ReferenceEquals(Volatile.Read(ref p.Decoded), d) &&
+                (d != null || pk == null || ReferenceEquals(Volatile.Read(ref p.Packed), pk))) return true;
+        }
     }
 }

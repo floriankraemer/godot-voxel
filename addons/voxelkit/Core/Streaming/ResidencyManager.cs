@@ -237,6 +237,7 @@ public sealed class ResidencyManager : IDisposable
         public int BlockedEpoch = -1;   // step 2 of EvaluateDisplay found a displayed ancestor while no chunk above this level had been hidden since
         public bool Waiting;        // Installed, queued behind neighbours that are still arriving
         public float InstalledAt;
+        public bool Pooled;         // sitting in the record pool (no longer in any table; stale queue entries may still name it)
     }
 
     private struct Entry { public Rec R; public int Gen; public double Key; }
@@ -256,14 +257,15 @@ public sealed class ResidencyManager : IDisposable
         public readonly SparseVolume.PreparedChunk Prep = prep;
     }
 
-    private readonly struct RederiveDone(ChunkKey key, Rec? rec, SparseVolume.PreparedChunk? prep)
+    private readonly struct RederiveDone(ChunkKey key, Rec? rec, int recGen, SparseVolume.PreparedChunk? prep)
     {
         public readonly ChunkKey Key = key;
         public readonly Rec? Rec = rec;
+        public readonly int RecGen = recGen;
         public readonly SparseVolume.PreparedChunk? Prep = prep;      // null: the job found nothing to do (retry later)
     }
 
-    private readonly ConcurrentQueue<RederiveDone> _rdDone = new();
+    private readonly MultiProducerQueue<RederiveDone> _rdDone = new();
     private readonly HashSet<ChunkKey> _rdActive = [];
     private readonly int[] _rdInFlight;
     // time budget of the current Update
@@ -290,8 +292,14 @@ public sealed class ResidencyManager : IDisposable
     private readonly IGenerationExecutor _exec;
     private readonly bool _ownsExec;
     private readonly Dictionary<Int3, Rec>[] _recs;
-    private readonly ConcurrentQueue<GenDone> _done = new();
-    private readonly ConcurrentQueue<byte[]> _bufPool = new();
+    private readonly MultiProducerQueue<GenDone> _done = new();
+    private readonly Stack<byte[]> _bufPool = new();      // generator scratch buffers (lock)
+    private readonly Stack<Rec> _recPool = new();
+    private readonly Stack<RdJob> _rdJobs = new();
+    private readonly List<ChunkKey> _keyScratch = [];
+    private readonly Stack<GenJob> _genJobs = new();      // reusable generator job objects (lock)
+    private readonly ChunkBufferPool _pool;
+    private readonly Func<Int3, int> _meshPrio;
     private readonly PriList[] _unprobed, _ready;      // per level: coarse levels are served first, so no global sort is needed
     private readonly bool[] _listDirty;
     private readonly Int3[] _lastSort;
@@ -308,6 +316,8 @@ public sealed class ResidencyManager : IDisposable
     private readonly Stack<List<Rec>> _listPool = new();
     private readonly byte[] _rederive = new byte[VoxelVolume.ChunkVolume];
     private readonly long[] _phase = new long[(int)ResidencyPhase.Count];
+    private readonly long[] _phaseAlloc = new long[(int)ResidencyPhase.Count];
+    private long _allocMark;
     private readonly bool _prof;
     private int _faultReported;
     internal int StaleGenerationsDropped, StaleMeshesDropped;
@@ -322,6 +332,45 @@ public sealed class ResidencyManager : IDisposable
 
     private readonly record struct ChunkKey(int Lod, Int3 C);
 
+    /// <summary>One generator dispatch. Pooled with its delegate, so posting a job allocates nothing.</summary>
+    private sealed class GenJob
+    {
+        private readonly ResidencyManager _m;
+        public readonly Action Run;
+        public Rec R = null!;
+        public int Gen, Lod;
+        public Int3 C;
+
+        public GenJob(ResidencyManager m) { _m = m; Run = Execute; }
+
+        private void Execute()
+        {
+            ResidencyManager m = _m;
+            byte[]? buf;
+            lock (m._bufPool) m._bufPool.TryPop(out buf);
+            buf ??= new byte[VoxelVolume.ChunkVolume];
+            long a0 = StreamingAllocProbe.Begin();
+            try { m._gen.Generate(C, Lod, buf); }
+            catch (Exception e)
+            {
+                if (Interlocked.Exchange(ref m._faultReported, 1) == 0)
+                    Console.Error.WriteLine($"VoxelKit: generator failed for chunk {C} at level {Lod}; it is empty. {e}");
+                Array.Clear(buf);
+            }
+            StreamingAllocProbe.End(AllocKind.Generate, a0);
+            // pack on this worker: the main thread only publishes the finished payload
+            a0 = StreamingAllocProbe.Begin();
+            SparseVolume.PreparedChunk prep = SparseVolume.Prepare(buf, m._o.PackedStorage, m._pool);
+            StreamingAllocProbe.End(AllocKind.Prepare, a0);
+            lock (m._bufPool) m._bufPool.Push(buf);
+            Rec r = R;
+            int gen = Gen;
+            R = null!;
+            lock (m._genJobs) m._genJobs.Push(this);
+            m._done.Enqueue(new GenDone(r, gen, prep));
+        }
+    }
+
     /// <summary>Creates the manager. Nothing is requested until the first <see cref="Update"/>.</summary>
     /// <param name="generator">Terrain source, called from worker threads.</param>
     /// <param name="palette">Materials for meshing.</param>
@@ -335,6 +384,8 @@ public sealed class ResidencyManager : IDisposable
         _layout = new ClipmapLayout(_o.Clipmap);
         _levels = _layout.Levels;
         _vols = new SparseVolume[_levels];
+        _pool = new ChunkBufferPool(_o.MeshWorkers);
+        _meshPrio = MeshPriorityOfKey;
         _unprobed = new PriList[_levels];
         _ready = new PriList[_levels];
         _listDirty = new bool[_levels];
@@ -349,11 +400,11 @@ public sealed class ResidencyManager : IDisposable
         int footprint = 8 * _o.Clipmap.RadiusH * _o.Clipmap.RadiusH * _o.Clipmap.RadiusV;
         for (int n = 0; n < _levels; n++)
         {
-            _vols[n] = new SparseVolume(MissingNeighbor.Solid, _o.PackedStorage, _o.MissingSolidId);
+            _vols[n] = new SparseVolume(MissingNeighbor.Solid, _o.PackedStorage, _o.MissingSolidId, _pool);
             _vols[n].Reserve(footprint * 2);      // growth would land on a busy frame
             _recs[n] = new Dictionary<Int3, Rec>(footprint * 2);
         }
-        _src = new LodChunkSource(_vols);
+        _src = new LodChunkSource(_vols, _pool);
         _sched = new MeshScheduler(_src, palette, _o.VoxelSize, _o.MeshWorkers);
         _exec = _o.Executor ?? new GenerationWorkers(_o.GenerationWorkers);
         _ownsExec = _o.Executor == null;
@@ -366,6 +417,8 @@ public sealed class ResidencyManager : IDisposable
     /// <summary>Stopwatch ticks spent per <see cref="ResidencyPhase"/> by the last <see cref="Update"/> (all zero unless
     /// <see cref="ResidencyOptions.ProfilePhases"/> is set). Evict and Sort are included in the phase that called them (Layout, Uniform, Dispatch).</summary>
     public ReadOnlySpan<long> PhaseTicks => _phase;
+    /// <summary>Managed bytes the main thread allocated per phase in the last Update (needs <see cref="ResidencyOptions.ProfilePhases"/>).</summary>
+    public ReadOnlySpan<long> PhaseAllocBytes => _phaseAlloc;
 
     private long Now() => _prof ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
     private void Lap(ResidencyPhase p, ref long t)
@@ -374,6 +427,9 @@ public sealed class ResidencyManager : IDisposable
         long n = System.Diagnostics.Stopwatch.GetTimestamp();
         _phase[(int)p] += n - t;
         t = n;
+        long al = GC.GetAllocatedBytesForCurrentThread();
+        _phaseAlloc[(int)p] += al - _allocMark;
+        _allocMark = al;
     }
 
     /// <summary>Changes of the display set made by the last <see cref="Update"/>. Replaced by the next call.</summary>
@@ -450,6 +506,8 @@ public sealed class ResidencyManager : IDisposable
         _tick++;
         _time += Math.Max(0, deltaSeconds);
 
+        _pool.Reclaim();      // buffers unlinked earlier that no reader can hold any more go back to the pool
+
         // meshes handed out last time are uploaded by now
         foreach (MeshData m in _shown) _sched.Return(m);
         _shown.Clear();
@@ -463,6 +521,8 @@ public sealed class ResidencyManager : IDisposable
         _led = focusVox + lead * inv;
 
         Array.Clear(_phase);
+        Array.Clear(_phaseAlloc);
+        if (_prof) _allocMark = GC.GetAllocatedBytesForCurrentThread();
         long t = Now();
         _t0 = Stopwatch.GetTimestamp();
         _budgetTicks = _o.UpdateBudgetMs > 0 ? (long)(_o.UpdateBudgetMs / 1000.0 * Stopwatch.Frequency) : 0;
@@ -474,7 +534,7 @@ public sealed class ResidencyManager : IDisposable
         if (fc != _focusChunk0)
         {
             _focusChunk0 = fc;
-            _sched.Reprioritize(MeshPriorityOfKey);
+            _sched.Reprioritize(_meshPrio);
         }
         if (_lvPending != 0) RunLayout();
         Lap(ResidencyPhase.Layout, ref t);
@@ -512,7 +572,6 @@ public sealed class ResidencyManager : IDisposable
             if (_lvStage[n] == 0) { _lvPending++; _lvAge[n] = 0; }
             _lvStage[n] = 1;        // a diff in progress restarts against the new box: the diff is idempotent
             _lvCur[n] = 0;
-            _lvSnap[n] = null;
         }
     }
 
@@ -523,6 +582,7 @@ public sealed class ResidencyManager : IDisposable
         for (int n = 0; n < _levels; n++) if (_lvStage[n] != 0) _lvAge[n]++;
     }
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private void RunLayoutCore()
     {
         for (int n = 0; n < _levels; n++)
@@ -564,7 +624,7 @@ public sealed class ResidencyManager : IDisposable
             {
                 if ((j & 31) == 31 && _lvAge[n] == 0 && !TimeLeft(0.35)) break;
                 Rec r = outside[j];
-                if (!level.TryGetValue(r.C, out Rec? cur) || !ReferenceEquals(cur, r)) continue;
+                if (!level.TryGetValue(r.C, out Rec? cur) || !ReferenceEquals(cur, r) || _layout.InFootprint(n, r.C)) continue;      // (a recycled record may be back inside)
                 if (r.Wanted) MakeUnwanted(r);
                 // a displayed chunk stays until what covers it is ready (EvaluateDisplay), a generating one is dropped
                 // when its result arrives; the rest is evicted later, within the budget
@@ -581,6 +641,7 @@ public sealed class ResidencyManager : IDisposable
     }
 
     /// <summary>Evicts queued chunks with the time that is left (at least 16 per Update so the backlog cannot grow without bound).</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private void DrainEvictions()
     {
         int done = 0;
@@ -596,9 +657,31 @@ public sealed class ResidencyManager : IDisposable
     }
 
 
+    // Records are recycled: a (chunk, level) comes and goes at the rate the focus moves, and an allocation per record is
+    // what the collector then has to promote. A recycled record gets a new generation number, so every queue entry,
+    // generator result and mesh result that still names it by (record, generation) is rejected as before; entries that
+    // only name the record are re-validated against the tables (identity and state) where they are consumed.
+    private Rec NewRec(int lod, Int3 c, ResidencyState state, bool wanted)
+    {
+        Rec r = _recPool.Count > 0 ? _recPool.Pop() : new Rec();
+        r.Lod = lod; r.C = c; r.Gen = _nextGen++; r.State = state; r.Wanted = wanted;
+        r.MeshPending = false; r.Air = false; r.Visible = false; r.Mesh = null;
+        r.RequestedAt = _time; r.MeshCount = 0; r.BlockedEpoch = -1; r.Waiting = false; r.InstalledAt = 0; r.Pooled = false;
+        return r;
+    }
+
+    /// <summary>The record left every table and holds nothing (state Evicting): park it for reuse.</summary>
+    private void Recycle(Rec r)
+    {
+        if (r.Pooled) return;
+        r.Pooled = true;
+        r.Mesh = null;
+        _recPool.Push(r);
+    }
+
     private void Create(int lod, Int3 c)
     {
-        var r = new Rec { Lod = lod, C = c, Gen = _nextGen++, State = ResidencyState.Requested, Wanted = true, RequestedAt = _time };
+        Rec r = NewRec(lod, c, ResidencyState.Requested, true);
         _recs[lod].Add(c, r);
         _requestedCount++;
         _unprobed[lod].L.Add(new Entry { R = r, Gen = r.Gen, Key = 0 });
@@ -631,6 +714,7 @@ public sealed class ResidencyManager : IDisposable
                 _requestedCount--;
                 _recs[r.Lod].Remove(r.C);   // queue entries are skipped lazily (the record is gone)
                 r.State = ResidencyState.Evicting;
+                Recycle(r);
                 break;
             case ResidencyState.Meshed:
                 DropMesh(r);
@@ -668,6 +752,7 @@ public sealed class ResidencyManager : IDisposable
         _recs[r.Lod].Remove(r.C);
         // a pending mesh job is delivered later and dropped: no record, or a record without MeshPending
         if (r.MeshPending) { r.MeshPending = false; _meshPendingCount--; }
+        Recycle(r);
     }
 
     // ------------------------------------------------------------------------------------------------ generation
@@ -684,6 +769,7 @@ public sealed class ResidencyManager : IDisposable
         return d2;
     }
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private void SortList(PriList l)
     {
         // drop entries whose chunk is gone (evicted, re-requested) while we are at it, then order by priority
@@ -696,15 +782,11 @@ public sealed class ResidencyManager : IDisposable
             l.L[w++] = e;
         }
         l.L.RemoveRange(w, l.L.Count - w);
-        l.L.Sort(0, l.L.Count, EntryComparer.Instance);
+        System.Runtime.InteropServices.CollectionsMarshal.AsSpan(l.L).Sort(EntryByKey);
         l.Head = 0;
     }
 
-    private sealed class EntryComparer : IComparer<Entry>
-    {
-        public static readonly EntryComparer Instance = new();
-        public int Compare(Entry x, Entry y) => x.Key.CompareTo(y.Key);
-    }
+    private static readonly Comparison<Entry> EntryByKey = static (x, y) => x.Key.CompareTo(y.Key);      // cached: a sort call must not allocate a delegate
 
     private void SortIfNeeded(int n)
     {
@@ -713,6 +795,7 @@ public sealed class ResidencyManager : IDisposable
         if (_prof) _phase[(int)ResidencyPhase.Sort] += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
     }
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private void SortIfNeededCore(int n)
     {
         var chunk = new Int3((int)MathF.Floor(_led.X / (32f * (1 << n))), (int)MathF.Floor(_led.Y / (32f * (1 << n))), (int)MathF.Floor(_led.Z / (32f * (1 << n))));
@@ -724,6 +807,7 @@ public sealed class ResidencyManager : IDisposable
         SortList(_ready[n]);
     }
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private void ProbeAndDispatch()
     {
         long t = Now();
@@ -772,30 +856,21 @@ public sealed class ResidencyManager : IDisposable
                 r.State = ResidencyState.Generating;
                 _requestedCount--;
                 _inFlight++;
-                int gen = e.Gen;
-                Int3 c = r.C;
-                int lod = r.Lod;
-                _exec.Post(() =>
-                {
-                    if (!_bufPool.TryDequeue(out byte[]? buf)) buf = new byte[VoxelVolume.ChunkVolume];
-                    try { _gen.Generate(c, lod, buf); }
-                    catch (Exception e)
-                    {
-                        if (Interlocked.Exchange(ref _faultReported, 1) == 0)
-                            Console.Error.WriteLine($"VoxelKit: generator failed for chunk {c} at level {lod}; it is empty. {e}");
-                        Array.Clear(buf);
-                    }
-                    // pack on this worker: the main thread only publishes the finished payload
-                    SparseVolume.PreparedChunk prep = SparseVolume.Prepare(buf, _o.PackedStorage);
-                    _bufPool.Enqueue(buf);
-                    _done.Enqueue(new GenDone(r, gen, prep));
-                });
+                GenJob? job;
+                lock (_genJobs) _genJobs.TryPop(out job);
+                job ??= new GenJob(this);
+                job.R = r;
+                job.Gen = e.Gen;
+                job.C = r.C;
+                job.Lod = r.Lod;
+                _exec.Post(job.Run);
             }
             rd.Compact();
         }
         Lap(ResidencyPhase.Dispatch, ref t);
     }
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private void ProcessGenerated()
     {
         int budget = _o.MaxInstallsPerUpdate;
@@ -805,12 +880,14 @@ public sealed class ResidencyManager : IDisposable
             _inFlight--;
             Rec r = d.Rec;
             bool valid = r.Gen == d.Gen && r.State == ResidencyState.Generating && _recs[r.Lod].TryGetValue(r.C, out Rec? cur) && ReferenceEquals(cur, r);
-            if (!valid) { StaleGenerationsDropped++; continue; }          // evicted or re-requested meanwhile
+            if (!valid) { StaleGenerationsDropped++; _vols[0].DiscardPrepared(d.Prep); continue; }          // evicted or re-requested meanwhile
             if (!r.Wanted && !_layout.InFootprint(r.Lod, r.C))
             {
                 _recs[r.Lod].Remove(r.C);
                 r.State = ResidencyState.Evicting;
+                Recycle(r);
                 StaleGenerationsDropped++;
+                _vols[0].DiscardPrepared(d.Prep);
                 continue;
             }
             budget--;
@@ -886,6 +963,7 @@ public sealed class ResidencyManager : IDisposable
         return true;
     }
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private void RequestMeshes()
     {
         int budget = _o.MaxMeshRequestsPerUpdate;
@@ -940,6 +1018,7 @@ public sealed class ResidencyManager : IDisposable
         }
     }
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private void TakeMeshes()
     {
         for (int i = 0; i < _held.Count;)
@@ -1067,6 +1146,7 @@ public sealed class ResidencyManager : IDisposable
         return true;
     }
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private void EvaluateDisplay()
     {
         _displayDirty = false;
@@ -1138,6 +1218,7 @@ public sealed class ResidencyManager : IDisposable
 
     // ------------------------------------------------------------------------------------------------ edits
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private void Rederive()
     {
         // 1. publish finished jobs
@@ -1149,11 +1230,12 @@ public sealed class ResidencyManager : IDisposable
             _rdActive.Remove(d.Key);
             _recs[n].TryGetValue(d.Key.C, out Rec? cur);
             // valid when the chunk is still the one the job started from (resident record, or still no record at all)
-            bool same = d.Rec == null ? cur == null : ReferenceEquals(cur, d.Rec) && cur.State >= ResidencyState.Installed && cur.State != ResidencyState.Evicting;
+            bool same = d.Rec == null ? cur == null : ReferenceEquals(cur, d.Rec) && cur.Gen == d.RecGen && cur.State >= ResidencyState.Installed && cur.State != ResidencyState.Evicting;
             if (d.Prep == null || !same || !_layout.InFootprint(n, d.Key.C))
             {
                 if (d.Prep == null || same) { }       // nothing to publish
                 else _stale.Add(d.Key);                 // the chunk changed under the job: derive again from what is there now
+                if (d.Prep != null) _vols[0].DiscardPrepared(d.Prep);
                 continue;
             }
             _vols[n].InstallPrepared(d.Key.C, d.Prep);
@@ -1161,7 +1243,8 @@ public sealed class ResidencyManager : IDisposable
             if (d.Rec == null)
             {
                 // kept resident (not wanted: it lies under finer levels) so the edit survives until it is needed
-                rec = new Rec { Lod = n, C = d.Key.C, Gen = _nextGen++, State = ResidencyState.Installed, Wanted = false, RequestedAt = _time, InstalledAt = _time };
+                rec = NewRec(n, d.Key.C, ResidencyState.Installed, false);
+                rec.InstalledAt = _time;
                 _recs[n].Add(d.Key.C, rec);
             }
             rec.Air = _vols[n].IsChunkUniform(d.Key.C, out byte id) && id == 0;
@@ -1174,11 +1257,13 @@ public sealed class ResidencyManager : IDisposable
         for (int n = 1; n < _levels && budget > 0; n++)
         {
             if (_rdInFlight[n - 1] > 0) return;      // level n reads level n-1: wait for its jobs
-            ChunkKey[] keys = _stale.Where(k => k.Lod == n).ToArray();
-            if (keys.Length == 0) continue;
+            _keyScratch.Clear();
+            foreach (ChunkKey sk in _stale) if (sk.Lod == n) _keyScratch.Add(sk);
+            if (_keyScratch.Count == 0) continue;
             SparseVolume child = _vols[n - 1];
-            foreach (ChunkKey k in keys)
+            for (int ki = 0; ki < _keyScratch.Count; ki++)
             {
+                ChunkKey k = _keyScratch[ki];
                 if (budget <= 0) return;
                 if (_rdActive.Contains(k)) continue;      // one job per chunk at a time; the next edit is picked up afterwards
                 if (!_layout.InFootprint(n, k.C)) { _stale.Remove(k); continue; }
@@ -1193,41 +1278,74 @@ public sealed class ResidencyManager : IDisposable
                 _rdActive.Add(k);
                 _rdInFlight[n]++;
                 budget--;
-                SparseVolume childVol = child, parentVol = _vols[n];
-                ChunkKey key = k;
-                bool packed = _o.PackedStorage;
+                RdJob? job;
+                lock (_rdJobs) _rdJobs.TryPop(out job);
+                job ??= new RdJob(this);
+                job.Key = k;
+                job.Rec = rec;
+                job.RecGen = rec?.Gen ?? 0;
+                job.Child = child;
+                job.Parent = _vols[n];
                 // the parent's current data (resident chunk, or the generator's when it was not resident), then each resident
                 // child downsampled into its octant: all on a worker, the main thread only publishes
-                _exec.Post(() =>
-                {
-                    SparseVolume.PreparedChunk? prep = null;
-                    try
-                    {
-                        var parent = new byte[VoxelVolume.ChunkVolume];
-                        var childBuf = new byte[VoxelVolume.ChunkVolume];
-                        bool ok = true;
-                        if (rec == null) _gen.Generate(key.C, key.Lod, parent);
-                        else ok = parentVol.ReadChunk(key.C, parent);
-                        if (ok)
-                        {
-                            for (int i = 0; i < 8; i++)
-                            {
-                                var cc = new Int3((key.C.X << 1) | (i & 1), (key.C.Y << 1) | ((i >> 1) & 1), (key.C.Z << 1) | (i >> 2));
-                                if (!childVol.ReadChunk(cc, childBuf)) continue;
-                                LodDownsample.DownsampleInto(childBuf, parent, (i & 1) * 16, ((i >> 1) & 1) * 16, (i >> 2) * 16);
-                            }
-                            prep = SparseVolume.Prepare(parent, packed);
-                        }
-                    }
-                    catch (Exception e)
-                    {
-                        if (Interlocked.Exchange(ref _faultReported, 1) == 0)
-                            Console.Error.WriteLine($"VoxelKit: re-deriving chunk {key.C} at level {key.Lod} failed. {e}");
-                    }
-                    _rdDone.Enqueue(new RederiveDone(key, rec, prep));
-                });
+                _exec.Post(job.Run);
             }
-            if (_stale.Any(k => k.Lod == n) || _rdInFlight[n] > 0) return;
+            if (HasStale(n) || _rdInFlight[n] > 0) return;
+        }
+    }
+
+    private bool HasStale(int n)
+    {
+        foreach (ChunkKey k in _stale) if (k.Lod == n) return true;
+        return false;
+    }
+
+    /// <summary>One re-derive dispatch, pooled with its delegate and two scratch chunks.</summary>
+    private sealed class RdJob
+    {
+        private readonly ResidencyManager _m;
+        public readonly Action Run;
+        public ChunkKey Key;
+        public Rec? Rec;
+        public int RecGen;
+        public SparseVolume Child = null!, Parent = null!;
+        private readonly byte[] _parent = new byte[VoxelVolume.ChunkVolume], _childBuf = new byte[VoxelVolume.ChunkVolume];
+
+        public RdJob(ResidencyManager m) { _m = m; Run = Execute; }
+
+        private void Execute()
+        {
+            ResidencyManager m = _m;
+            SparseVolume.PreparedChunk? prep = null;
+            long a0 = StreamingAllocProbe.Begin();
+            try
+            {
+                byte[] parent = _parent, childBuf = _childBuf;
+                bool ok = true;
+                if (Rec == null) m._gen.Generate(Key.C, Key.Lod, parent);
+                else ok = Parent.ReadChunk(Key.C, parent);
+                if (ok)
+                {
+                    for (int i = 0; i < 8; i++)
+                    {
+                        var cc = new Int3((Key.C.X << 1) | (i & 1), (Key.C.Y << 1) | ((i >> 1) & 1), (Key.C.Z << 1) | (i >> 2));
+                        if (!Child.ReadChunk(cc, childBuf)) continue;
+                        LodDownsample.DownsampleInto(childBuf, parent, (i & 1) * 16, ((i >> 1) & 1) * 16, (i >> 2) * 16);
+                    }
+                    prep = SparseVolume.Prepare(parent, m._o.PackedStorage, m._pool);
+                }
+            }
+            catch (Exception e)
+            {
+                if (Interlocked.Exchange(ref m._faultReported, 1) == 0)
+                    Console.Error.WriteLine($"VoxelKit: re-deriving chunk {Key.C} at level {Key.Lod} failed. {e}");
+            }
+            StreamingAllocProbe.End(AllocKind.Rederive, a0);
+            var done = new RederiveDone(Key, Rec, RecGen, prep);
+            Rec = null;
+            Child = Parent = null!;
+            lock (m._rdJobs) m._rdJobs.Push(this);
+            m._rdDone.Enqueue(done);
         }
     }
 
@@ -1244,13 +1362,19 @@ public sealed class ResidencyManager : IDisposable
 }
 
 /// <summary>Presents the per-level stores as one <see cref="IChunkSource"/> with key <c>(x, y + lod * 2^24, z)</c>.</summary>
-internal sealed class LodChunkSource : IChunkSource
+internal sealed class LodChunkSource : IChunkSource, IReadEpochSource
 {
     private const int Band = 1 << 24;
     private const long Bias = 1 << 23;
     private readonly SparseVolume[] _v;
 
-    public LodChunkSource(SparseVolume[] levels) => _v = levels;
+    private readonly ChunkBufferPool? _pool;
+
+    public LodChunkSource(SparseVolume[] levels, ChunkBufferPool? pool = null) { _v = levels; _pool = pool; }
+
+    int IReadEpochSource.ReadSlots => _pool?.ReaderSlots ?? 0;
+    void IReadEpochSource.EnterRead(int slot) => _pool?.Enter(slot);
+    void IReadEpochSource.ExitRead(int slot) => _pool?.Exit(slot);
 
     public static Int3 Key(int lod, Int3 c) => new(c.X, c.Y + lod * Band, c.Z);
 

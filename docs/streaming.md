@@ -212,26 +212,69 @@ p99 and five worst frames, with thread CPU cycles, GC pause and allocation of ea
 `ResidencyStats` also has `MeshesAccepted`, `ChunksMeshed` (their ratio is remeshes per chunk), `StaleMeshes`, `WaitingToShow`,
 `Obsolete`, `EvictBacklog`, `WaitingForNeighbours`.
 
-**What limits the tail.** The long frames of the old numbers (one 15 to 19 ms spike at 50 m/s) were not work in `Update`: the thread had
-used 2 to 6 M cycles (about 1 ms) while 12 to 17 ms passed. They are GC pauses (gen0 and gen1 collections of 7 to 15 ms,
-1 to 2% of the frames; the mesher decodes a 32 KB array per resident chunk it reads and the heap holds 20 000 live chunks) and
-OS descheduling (the control spin overshoots by up to 9 ms on a busy desktop). With the default GC settings p99 is therefore a
-GC pause. Settings that remove most of it, in the game's runtime config: `System.GC.Concurrent=false` and a larger gen0 budget
-(`DOTNET_GCgen0size=0x10000000`, or `GCgen0size` in `runtimeconfig.json`). On the test machine this gives p99 1.4 ms at 50 m/s and 2.9 ms at 300 m/s;
-the worst frame stays at one GC or scheduler hiccup.
+**What limited the tail, and the fix.** The long frames of the old numbers (12 to 17 ms at p99/max) were not work in `Update`: the
+thread had used 2 to 6 M cycles while 12 to 17 ms passed. They were GC pauses. A collection stops every thread, so garbage made on
+a worker hurts the game frame as much as garbage made on the main thread, and the streaming threads made 3 GB a minute: the mesher
+decoded a fresh 32 KB array for every chunk it read, the generator jobs allocated 4 to 16 KB of packed data per chunk, and the main
+thread allocated a record, a table slot and a payload per chunk. All of that is now recycled (see *Allocation* below). With the
+**default GC settings and no tuning** the steady state allocates 0 to 2 MB per 20 s, the 100 s runs below had no collection at all,
+and the worst frames are the work itself. The old advice (`System.GC.Concurrent=false`, a larger gen0 budget) is no longer needed
+and does not change the numbers noticeably. What remains is the one-time growth of the pools while the world fills (see below); a game
+that wants that off its first minute can start streaming behind a loading screen and let it settle.
+
+**Allocation.** Per thread and job, bytes allocated (`GC.GetAllocatedBytesForCurrentThread`, sampled around every job by
+`StreamingAllocProbe`; the bench prints it; 62 s at 60 Hz, default settings):
+
+| thread / job | 50 m/s before | 50 m/s after | 300 m/s before | 300 m/s after |
+|---|---|---|---|---|
+| generator: `Generate` | 0 | 0 | 0 | 0 |
+| generator: pack (`Prepare`), per job | 7.1 KB | 54 B | 8.4 KB | 0 B |
+| mesher: job, decode-on-read included | 6.8 KB (32.8 KB per decode) | 31 B | 3.0 KB (32.8 KB per decode) | 118 B (pool warm-up, see below) |
+| main: `Update` | 23 KB | 0.07 KB | 117 KB | 1.4 KB |
+| total allocated, 62 s | 3220 MB | 17 MB | 3537 MB | 110 MB |
+| collections gen0 / gen1 / gen2 | 89 / 89 / 17 | 0 / 0 / 0 | 93 / 93 / 11 | 3 / 3 / 1 (all in the first 40 s; 0 in the last 20 s) |
+
+What is recycled, and the rule that makes it safe:
+
+- `ChunkBufferPool` (internal, one per manager, shared by the level stores) keeps the 32 KB decoded arrays, the `PackedChunk`s (by
+  bit width), table slots, payload objects, the lookup tables and the prepared-chunk wrappers. Chunks of one id share one immutable
+  payload per id. The manager's own records, generator and re-derive jobs (with their delegates and scratch chunks), the finished-job
+  queues, the keyed `Reprioritize` delegate and the priority sort comparison are reused too, and `Update` contains no LINQ.
+- **A buffer is never reused while a reader may hold it.** The writer only *retires* what it unlinks (evict, replace, trim, table
+  rebuild), stamped with an epoch (one per `Update`). Mesher workers announce a read in a slot of their own
+  (`IReadEpochSource.EnterRead/ExitRead`, around each load attempt and the completion check); a retired buffer is reused when every
+  announced reader started after the retirement. Readers that take one value (`Get`, `ReadChunk`) re-validate instead: the value
+  counts only if the table, slot and payload they read from are still the linked ones afterwards. The list of retired buffers is a
+  plain array on the writer thread. `ChunkBufferPoolTests` hold an array across an eviction, race four readers against a churning
+  writer (and fail when the epoch check is removed).
+- A `SparseVolume` created by game code (the public constructors) allocates as before and never recycles, so arrays it returns from
+  `ChunkRaw` stay valid; only the volumes a `ResidencyManager` owns recycle, and their `ChunkRaw` arrays are valid inside a reader's
+  scope (which `MeshScheduler` provides).
+- The manager keeps decoded arrays for the life of the chunk, as before (`TrimDecoded` is still available to game code that wants the
+  memory back; it now returns the arrays to the pool).
+
+What still allocates: the pools grow while the world fills (a resident chunk that has never been read yet needs a new 32 KB array;
+mesh buffers of rare large chunks, 256 KB each at the worst, 390 of them in the first minute at 300 m/s), a payload when the
+free list is empty, and a few bytes per frame (`_evicted` and list growth). After a minute of flight the steady-state allocation is
+about 0.1 MB per 20 s at 50 m/s and 2 to 7 MB per 20 s at 300 m/s. Methods of the per-frame path are marked
+`AggressiveOptimization`: tier-0 code made the first big layout diff a 13 ms frame.
 
 **Measured** (`dotnet run -c Release --project tools/VoxelKit.Bench -- --residency`, 16 cores, `HeightmapGenerator`, 0.08 m voxels,
-9 levels, 3700 frames at 60 Hz; before = Phase 2.3a, after = this change, default GC / tuned GC):
+9 levels, 3700 frames at 60 Hz, default GC; `VK_FRAMES=9000 VK_SKIP=3000` measures 100 s after a 50 s warm-up; `VK_ALLOCTYPES=1`
+lists the sampled allocations by type):
 
-| | before | after (default GC) | after (concurrent GC off, gen0 256 MB) |
+| | before | now (62 s) | now (100 s after 50 s warm-up) |
 |---|---|---|---|
-| Update median, 50 m/s | 0.68 ms | 0.35 ms | 0.36 ms |
-| Update p99 / max, 50 m/s | 7.2 / 15 ms | 6.2 / 12 ms | 1.4 / 25 ms |
-| Update median, 300 m/s | 2.03 ms | 1.58 ms | 1.59 ms |
-| Update p99 / max, 300 m/s | 9.8 / 19 ms | 9.4 / 16 ms | 2.9 / 34 ms |
-| Cold start to full display | 567 to 610 ms | 590 to 660 ms (run to run noise) | 587 ms |
-| Remeshes per chunk, 50 / 300 m/s | 2.49 / 1.56 | 2.14 / 1.66 | 2.14 / 1.65 |
-| Main-thread allocation per Update, 50 / 300 m/s | 130 / 224 KB | 23 / 121 KB | |
+| Update median, 50 / 300 m/s | 0.35 / 1.57 ms | 0.36 / 1.67 ms | 0.32 / 1.69 ms |
+| Update p99, 50 / 300 m/s | 6.2 / 9.4 ms | 1.5 / 2.4 ms | 1.1 / 2.4 ms |
+| Update max, 50 / 300 m/s | 14.4 / 17.8 ms | 2.4 / 4.8 ms | 1.7 / 3.1 ms |
+| control spin (500 us) overshoot max | 7.4 / 0.5 ms | 0.3 / 0.5 ms | 0.4 / 0.6 ms |
+| gen0 / gen1 collections per run, 50 / 300 m/s | 89 / 93 | 0 / 3 | 0 / 0 |
+| Cold start to full display | 590 to 660 ms | within noise | |
+| Remeshes per chunk, 50 / 300 m/s | 2.14 / 1.66 | 2.14 / 1.66 | |
+
+The p99 at 300 m/s (2.4 ms) is the work of the frame (budget 1.5 ms, median 1.7 ms: every stage still makes progress when over
+budget), not a pause.
 
 Resident chunks at 300 m/s stay about 19 000. A stationary `Update` is about 1 us.
 9 levels): cold start to full display of a stationary focus 165 to 185 ms (16 384 chunks, 2048 at level 0 and 1792 on each
