@@ -596,6 +596,9 @@ public partial class VoxelWorld : Node3D
         return Xf * new Aabb(Vector3.Zero, new Vector3(s.X, s.Y, s.Z) * _voxelSize);
     }
 
+    /// <summary>Test hook (perf harness): the renderer has nothing left to upload or merge.</summary>
+    internal bool RenderIdle => _renderer == null || _renderer.IsIdle;
+
     /// <summary>Chunks waiting for a mesh or a collider. 0 means picture and physics match the voxel data.</summary>
     public int PendingChunks =>
         (_scheduler?.Pending ?? 0) + (_colliders?.PendingCount ?? 0) + (_volume?.DirtyCount ?? 0);

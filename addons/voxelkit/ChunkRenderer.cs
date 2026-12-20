@@ -75,6 +75,8 @@ internal sealed class ChunkRenderer
     internal bool HotChunks { get; set; } = true;
     /// <summary>Test hook: merge every hot chunk back as soon as possible (so a hash covers the merged state).</summary>
     internal static bool DebugMergeAll;
+    /// <summary>Test hook (perf harness): no region is waiting for a re-upload and no chunk is hot (all merged back).</summary>
+    internal bool IsIdle => _dirty.Count == 0 && _hotRegions.Count == 0;
     /// <summary>Measurement hooks: server instances alive now, the most seen, hot chunks created, merge-backs done.</summary>
     internal static int DebugInstances, DebugMaxInstances, DebugHotCreated, DebugMerged;
     private static void InstanceDelta(int d) { DebugInstances += d; if (DebugInstances > DebugMaxInstances) DebugMaxInstances = DebugInstances; }

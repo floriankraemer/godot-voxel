@@ -34,7 +34,7 @@ public partial class PerfHarness : Node3D
     private long _statApplyStart;
     private long _loadStartTs;
     private long _carveStartTs;
-    private int _settleFrames;
+    private int _settleFrames, _mergeFrames;
 
     public override void _Ready()
     {
@@ -99,7 +99,11 @@ public partial class PerfHarness : Node3D
                 if (_quiet >= 20) Finish();
                 break;
             case Phase.Merge:
-                if (++_quiet >= 120) FinishHash();
+                // Settled: the scheduler has no pending or in-flight job, the renderer has nothing dirty and every hot chunk
+                // is merged back, for 30 frames in a row (and at least 120 frames since the carves ended).
+                _mergeFrames++;
+                if (_world.PendingChunks == 0 && _world.RenderIdle) _quiet++; else _quiet = 0;
+                if (_quiet >= 30 && _mergeFrames >= 120) FinishHash();
                 break;
         }
     }
@@ -219,8 +223,8 @@ public partial class PerfHarness : Node3D
         GD.Print($"PERF | frame time avg {_frameMs.Average():0.00} ms, p99 {Percentile(_frameMs, 0.99):0.00} ms, max {_frameMs.Max():0.00} ms; apply-per-frame p99 {Percentile(_applyMs, 0.99):0.000} ms");
         GD.Print($"PERF | AO array growths {ChunkRenderer.DebugAoGrowths} ({ChunkRenderer.DebugAoGrowMs:0.00} ms)");
         GD.Print($"PERF | instances now {ChunkRenderer.DebugInstances}, max {ChunkRenderer.DebugMaxInstances}, hot chunks created {ChunkRenderer.DebugHotCreated}, merged back {ChunkRenderer.DebugMerged}");
-        if (_hash != 0) ChunkRenderer.DebugMergeAll = true;
-        if (_hash != 0) { _phase = Phase.Merge; _quiet = 0; return; }
+        if (_hash != 0 || _shotPath != null) ChunkRenderer.DebugMergeAll = true;
+        if (_hash != 0 || _shotPath != null) { _phase = Phase.Merge; _quiet = 0; _mergeFrames = 0; return; }
         FinishHash();
     }
 
