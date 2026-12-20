@@ -79,6 +79,24 @@ Threading:
 - For a `VoxelGrid` the caller must not write to the grid during the call.
 - For a `VoxelVolume` the writer may write during the call. The result may then mix old and new voxels. A direct caller must check the chunk version (see below) and build again when it changed.
 
+### Closing a box: `BoxFaces`
+
+```csharp
+public static void Build(IVoxelAccess src, Int3 min, Int3 size, VoxelPalette pal, float voxelSize,
+    MeshData output, bool withCollision, BoxFaces closedFaces, bool bakeAo = true, int collisionSplit = 1);
+// [Flags] enum BoxFaces : byte { None, PosX = 1, NegX = 2, PosY = 4, NegY = 8, PosZ = 16, NegZ = 32, All = 63 }
+GreedyMesher.Build(grid, boxMin, new Int3(32, 32, 32), pal, 0.1f, mesh, true, BoxFaces.All);
+```
+
+Meshing a box out of a bigger volume normally reads the one-voxel border through `src` for both culling and AO, so a box whose neighbours are solid has no faces on its sides. With `closedFaces` the two are separate:
+
+- **Culling (walls):** for each side in the mask, voxels just outside the box count as empty. Solid voxels on that edge get a wall toward the outside, so the box mesh is closed there. Sides not in the mask behave as before.
+- **AO:** always reads the real voxels outside the box. The wall faces and their neighbours get the AO a seamless larger mesh would give.
+- **Collision:** follows the walls (boundary walls are in `CollisionTris`).
+- **Occupancy:** `Build` does not produce `MeshData.Occupancy`; `MeshScheduler` does, and there `IChunkSource.OpenFacesAoSplit` is the equivalent (occupancy follows the AO context).
+- `BoxFaces.None` gives output byte-identical to the overload without the parameter. A side of the box that lies outside `src` is empty anyway.
+- Cost: only 32-cubed tiles that touch a closed side copy the 34 x 34 solidity masks (about 9 KB); the walls themselves add faces. Threading as for the plain overload.
+
 ### Meshing a volume chunk
 
 ```csharp
