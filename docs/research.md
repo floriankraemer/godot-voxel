@@ -164,6 +164,19 @@ Details belong in the implementation plan. This is the shape.
 **Tier 3: experimental GPU far field.** Either a compute ray march over a 64-tree built from LOD data, or a
 Voxy-style indirect-draw path. It is a separate, clearly experimental module, and the CPU path stays the default.
 
+**After phase 2: consumer requests.** Raised by a game that bakes static scenes with `GreedyMesher.Build` and
+`Conversions.FillMesh`. All additive; output of existing paths unchanged.
+
+- Public, worker-thread-safe `MeshData` to surface encoder, so baking off the main thread does not pay `FillMesh`'s
+  ~120 ns per vertex on the main thread. Needs a stable contract on top of the runtime-calibrated direct encoder
+  (`RegionSurface` / `RegionSurfaceCompact`), with the array path as fallback.
+- `VoxelWorld` per-region or per-chunk visibility as public API (today only node `Visible` / `Layers` and the internal
+  cave-culling hooks).
+- Custom material / shader override on `VoxelWorld` (and `VoxelTerrain`), compatible with the shader variants
+  (`VOXEL_SHADER_AO_ARRAY`, `VOXEL_COMPACT`).
+- Mesher option that separates the cull context from the AO context: emit faces on the box boundary while still reading
+  AO from the neighbours outside the box.
+
 ### Compatibility rule
 
 - **Public API is additive.** Existing types, members and signatures keep their meaning. New behavior comes with new
