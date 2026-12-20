@@ -59,12 +59,12 @@ public readonly record struct SparseVolumeStats(int Resident, int Uniform, int P
 ///
 /// <para><b>Coordinates.</b> Voxel coordinates are absolute and signed: chunk <c>c</c> covers voxels <c>c * 32</c> to
 /// <c>c * 32 + 31</c>, negative included. <see cref="Size"/> is <c>int.MaxValue</c> per axis (the box is unbounded);
-/// <see cref="Stamps"/> and <see cref="VoxelEdit"/> clip to 0..Size-1, so they only reach non-negative coordinates.
-/// Game code that edits negative space uses <see cref="Get"/>/<see cref="Set"/> or a ranged helper of its own.
+/// <see cref="Stamps"/> and <see cref="VoxelEdit"/> clip to the box of the resident chunks (<see cref="IVoxelBounds"/>), negative coordinates included; writes into non-resident chunks are no-ops.
+/// The bounds cost one pass over the chunk table per edit call.
 /// <see cref="Set"/> on a non-resident chunk does nothing: terrain chunks come from the generator through
 /// <c>Install*</c>. <see cref="ResidentBounds"/> gives the box of resident chunks.</para>
 /// </summary>
-public sealed class SparseVolume : IVoxelAccess, IChunkSource, IReadEpochSource
+public sealed class SparseVolume : IVoxelAccess, IChunkSource, IReadEpochSource, IVoxelBounds
 {
     private const int Shift = 5;
     private const int LocalMask = 31;
@@ -183,6 +183,11 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource, IReadEpochSource
 
     /// <summary>Unbounded: <c>int.MaxValue</c> on each axis. Valid voxel coordinates are all signed ints (see the class remarks).</summary>
     public Int3 Size => new(int.MaxValue, int.MaxValue, int.MaxValue);
+
+    /// <summary>Lowest voxel of the box of resident chunks (writer thread). With no resident chunk the box is empty.</summary>
+    Int3 IVoxelBounds.Min => ResidentBounds(out Int3 lo, out _) ? lo * Constants.ChunkSize : Int3.Zero;
+    /// <summary>One past the highest voxel of the box of resident chunks (writer thread).</summary>
+    Int3 IVoxelBounds.MaxExclusive => ResidentBounds(out _, out Int3 hi) ? (hi + Int3.One) * Constants.ChunkSize : Int3.Zero;
 
     /// <summary>The value of a non-resident chunk when meshing.</summary>
     public MissingNeighbor Missing => _missing;

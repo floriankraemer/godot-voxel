@@ -20,7 +20,7 @@ namespace VoxelKit;
 /// again: when the first value was even and the second is equal, the copy is a consistent picture of the chunk and its
 /// 1-voxel border. The writer never waits for a reader and takes no lock.
 /// </summary>
-public sealed class VoxelVolume : IVoxelAccess, IChunkSource
+public sealed class VoxelVolume : IVoxelAccess, IChunkSource, IVoxelBounds
 {
     /// <summary>Voxels per chunk edge.</summary>
     public const int ChunkSize = 32;
@@ -75,6 +75,8 @@ public sealed class VoxelVolume : IVoxelAccess, IChunkSource
 
     /// <inheritdoc/>
     public Int3 Size { get; }
+    Int3 IVoxelBounds.Min => Int3.Zero;
+    Int3 IVoxelBounds.MaxExclusive => Size;
 
     /// <summary>Number of chunks that currently hold a 32 KB array (the volume's memory is about this times 32 KB).</summary>
     public int ExpandedChunkCount => _expanded;

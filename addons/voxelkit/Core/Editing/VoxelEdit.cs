@@ -32,14 +32,14 @@ public static class VoxelEdit
         if (!BuildCarvable(pal, power, carvable)) return res;
 
         var acc = new Accumulator(res, Seed(centerVoxels, centerVoxels, radiusVoxels, power));
-        Int3 size = t.Size;
+        Stamps.GetBounds(t, out Int3 bmin, out Int3 bmax);
         float r2 = radiusVoxels * radiusVoxels;
         Vector3 c = centerVoxels;
 
-        int z0 = CeilClamp(c.Z - radiusVoxels - 0.5f, 0, size.Z);
-        int z1 = FloorClamp(c.Z + radiusVoxels - 0.5f, -1, size.Z - 1);
-        int y0 = CeilClamp(c.Y - radiusVoxels - 0.5f, 0, size.Y);
-        int y1 = FloorClamp(c.Y + radiusVoxels - 0.5f, -1, size.Y - 1);
+        int z0 = CeilClamp(c.Z - radiusVoxels - 0.5f, bmin.Z, bmax.Z);
+        int z1 = FloorClamp(c.Z + radiusVoxels - 0.5f, bmin.Z - 1, bmax.Z - 1);
+        int y0 = CeilClamp(c.Y - radiusVoxels - 0.5f, bmin.Y, bmax.Y);
+        int y1 = FloorClamp(c.Y + radiusVoxels - 0.5f, bmin.Y - 1, bmax.Y - 1);
 
         for (int z = z0; z <= z1; z++)
         {
@@ -52,8 +52,8 @@ public static class VoxelEdit
                 float rem = remZ - dy * dy;
                 if (rem < 0f) continue;
                 float h = MathF.Sqrt(rem);
-                int x0 = CeilClamp(c.X - h - 0.5f, 0, size.X);
-                int x1 = FloorClamp(c.X + h - 0.5f, -1, size.X - 1);
+                int x0 = CeilClamp(c.X - h - 0.5f, bmin.X, bmax.X);
+                int x1 = FloorClamp(c.X + h - 0.5f, bmin.X - 1, bmax.X - 1);
                 for (int x = x0; x <= x1; x++)
                 {
                     byte id = t.Get(x, y, z);
@@ -83,7 +83,7 @@ public static class VoxelEdit
         if (!BuildCarvable(pal, power, carvable)) return res;
 
         var acc = new Accumulator(res, Seed(a, b, radiusVoxels, power));
-        Int3 size = t.Size;
+        Stamps.GetBounds(t, out Int3 bmin, out Int3 bmax);
         double r = radiusVoxels, r2 = r * r;
         double ax = a.X, ay = a.Y, az = a.Z;
         double dx = d.X, dy = d.Y, dz = d.Z;
@@ -93,8 +93,8 @@ public static class VoxelEdit
         const double Eps = 1e-3;
 
         double minZ = Math.Min(a.Z, b.Z) - r, maxZ = Math.Max(a.Z, b.Z) + r;
-        int z0 = CeilClamp(minZ - 0.5, 0, size.Z);
-        int z1 = FloorClamp(maxZ - 0.5, -1, size.Z - 1);
+        int z0 = CeilClamp(minZ - 0.5, bmin.Z, bmax.Z);
+        int z1 = FloorClamp(maxZ - 0.5, bmin.Z - 1, bmax.Z - 1);
 
         for (int z = z0; z <= z1; z++)
         {
@@ -115,8 +115,8 @@ public static class VoxelEdit
                 if (s0 > s1) continue;
             }
             double ya = ay + s0 * dy, yb = ay + s1 * dy;
-            int y0 = CeilClamp(Math.Min(ya, yb) - r - 0.5, 0, size.Y);
-            int y1 = FloorClamp(Math.Max(ya, yb) + r - 0.5, -1, size.Y - 1);
+            int y0 = CeilClamp(Math.Min(ya, yb) - r - 0.5, bmin.Y, bmax.Y);
+            int y1 = FloorClamp(Math.Max(ya, yb) + r - 0.5, bmin.Y - 1, bmax.Y - 1);
 
             for (int y = y0; y <= y1; y++)
             {
@@ -176,8 +176,8 @@ public static class VoxelEdit
                 }
                 if (lo > hi) continue;
 
-                int x0 = CeilClamp(lo - 0.5 - Eps, 0, size.X);
-                int x1 = FloorClamp(hi - 0.5 + Eps, -1, size.X - 1);
+                int x0 = CeilClamp(lo - 0.5 - Eps, bmin.X, bmax.X);
+                int x1 = FloorClamp(hi - 0.5 + Eps, bmin.X - 1, bmax.X - 1);
                 for (int x = x0; x <= x1; x++)
                 {
                     // Exact test (the interval above is widened slightly against rounding).

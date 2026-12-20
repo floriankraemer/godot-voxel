@@ -16,10 +16,17 @@ namespace VoxelKit;
 /// </summary>
 public static class Stamps
 {
+    /// <summary>The box [min, maxExclusive) a target accepts: its <see cref="IVoxelBounds"/> when it has them, else 0 to Size.</summary>
+    internal static void GetBounds(IVoxelAccess t, out Int3 min, out Int3 maxExclusive)
+    {
+        if (t is IVoxelBounds b) { min = b.Min; maxExclusive = b.MaxExclusive; }
+        else { min = Int3.Zero; maxExclusive = t.Size; }
+    }
+
     internal static bool Clip(IVoxelAccess t, ref Int3 min, ref Int3 max)
     {
-        var s = t.Size;
-        min = new Int3(Math.Max(min.X, 0), Math.Max(min.Y, 0), Math.Max(min.Z, 0));
+        GetBounds(t, out Int3 lo, out Int3 s);
+        min = new Int3(Math.Max(min.X, lo.X), Math.Max(min.Y, lo.Y), Math.Max(min.Z, lo.Z));
         max = new Int3(Math.Min(max.X, s.X), Math.Min(max.Y, s.Y), Math.Min(max.Z, s.Z));
         return min.X < max.X && min.Y < max.Y && min.Z < max.Z;
     }
@@ -64,21 +71,21 @@ public static class Stamps
     public static void Cylinder(IVoxelAccess t, Vector3 baseCenter, float radius, int length, Axis axis, byte id)
     {
         if (length <= 0 || radius <= 0) return;
-        var s = t.Size;
+        GetBounds(t, out Int3 bmin, out Int3 s);
         float ca, cb, cl;
-        int la, lb, ll;
+        int la, lb, ll, oa, ob, ol;
         switch (axis)
         {
-            case Axis.X: ca = baseCenter.Y; cb = baseCenter.Z; cl = baseCenter.X; la = s.Y; lb = s.Z; ll = s.X; break;
-            case Axis.Y: ca = baseCenter.X; cb = baseCenter.Z; cl = baseCenter.Y; la = s.X; lb = s.Z; ll = s.Y; break;
-            default: ca = baseCenter.X; cb = baseCenter.Y; cl = baseCenter.Z; la = s.X; lb = s.Y; ll = s.Z; break;
+            case Axis.X: ca = baseCenter.Y; cb = baseCenter.Z; cl = baseCenter.X; la = s.Y; lb = s.Z; ll = s.X; oa = bmin.Y; ob = bmin.Z; ol = bmin.X; break;
+            case Axis.Y: ca = baseCenter.X; cb = baseCenter.Z; cl = baseCenter.Y; la = s.X; lb = s.Z; ll = s.Y; oa = bmin.X; ob = bmin.Z; ol = bmin.Y; break;
+            default: ca = baseCenter.X; cb = baseCenter.Y; cl = baseCenter.Z; la = s.X; lb = s.Y; ll = s.Z; oa = bmin.X; ob = bmin.Y; ol = bmin.Z; break;
         }
         // voxels i with centre i+0.5 in [cl, cl+length)
-        int l0 = Math.Max(0, (int)MathF.Ceiling(cl - 0.5f));
+        int l0 = Math.Max(ol, (int)MathF.Ceiling(cl - 0.5f));
         int l1 = Math.Min(ll, (int)MathF.Ceiling(cl + length - 0.5f));
         if (l0 >= l1) return;
-        int a0 = Math.Max(0, (int)MathF.Floor(ca - radius)), a1 = Math.Min(la - 1, (int)MathF.Ceiling(ca + radius));
-        int b0 = Math.Max(0, (int)MathF.Floor(cb - radius)), b1 = Math.Min(lb - 1, (int)MathF.Ceiling(cb + radius));
+        int a0 = Math.Max(oa, (int)MathF.Floor(ca - radius)), a1 = Math.Min(la - 1, (int)MathF.Ceiling(ca + radius));
+        int b0 = Math.Max(ob, (int)MathF.Floor(cb - radius)), b1 = Math.Min(lb - 1, (int)MathF.Ceiling(cb + radius));
         float r2 = radius * radius;
         for (int b = b0; b <= b1; b++)
         {
@@ -105,9 +112,9 @@ public static class Stamps
     public static void Ellipsoid(IVoxelAccess t, Vector3 center, Vector3 radii, byte id)
     {
         if (radii.X <= 0 || radii.Y <= 0 || radii.Z <= 0) return;
-        var s = t.Size;
-        int y0 = Math.Max(0, (int)MathF.Floor(center.Y - radii.Y)), y1 = Math.Min(s.Y - 1, (int)MathF.Ceiling(center.Y + radii.Y));
-        int z0 = Math.Max(0, (int)MathF.Floor(center.Z - radii.Z)), z1 = Math.Min(s.Z - 1, (int)MathF.Ceiling(center.Z + radii.Z));
+        GetBounds(t, out Int3 bmin, out Int3 s);
+        int y0 = Math.Max(bmin.Y, (int)MathF.Floor(center.Y - radii.Y)), y1 = Math.Min(s.Y - 1, (int)MathF.Ceiling(center.Y + radii.Y));
+        int z0 = Math.Max(bmin.Z, (int)MathF.Floor(center.Z - radii.Z)), z1 = Math.Min(s.Z - 1, (int)MathF.Ceiling(center.Z + radii.Z));
         for (int z = z0; z <= z1; z++)
         {
             float dz = (z + 0.5f - center.Z) / radii.Z;
@@ -117,7 +124,7 @@ public static class Stamps
                 float rem = 1f - dy * dy - dz * dz;
                 if (rem < 0) continue;
                 float xr = radii.X * MathF.Sqrt(rem);
-                int xa = Math.Max(0, (int)MathF.Ceiling(center.X - xr - 0.5f));
+                int xa = Math.Max(bmin.X, (int)MathF.Ceiling(center.X - xr - 0.5f));
                 int xb = Math.Min(s.X, (int)MathF.Floor(center.X + xr - 0.5f) + 1);
                 FillClipped(t, xa, y, z, xb, y + 1, z + 1, id);
             }
@@ -182,12 +189,12 @@ public static class Stamps
     public static void Pipe(IVoxelAccess t, Vector3 a, Vector3 b, float outerRadius, float innerRadius, byte id)
     {
         if (outerRadius <= 0) return;
-        var s = t.Size;
+        GetBounds(t, out Int3 bmin, out Int3 s);
         var lo = Vector3.Min(a, b) - new Vector3(outerRadius);
         var hi = Vector3.Max(a, b) + new Vector3(outerRadius);
-        int x0 = Math.Max(0, (int)MathF.Floor(lo.X)), x1 = Math.Min(s.X - 1, (int)MathF.Ceiling(hi.X));
-        int y0 = Math.Max(0, (int)MathF.Floor(lo.Y)), y1 = Math.Min(s.Y - 1, (int)MathF.Ceiling(hi.Y));
-        int z0 = Math.Max(0, (int)MathF.Floor(lo.Z)), z1 = Math.Min(s.Z - 1, (int)MathF.Ceiling(hi.Z));
+        int x0 = Math.Max(bmin.X, (int)MathF.Floor(lo.X)), x1 = Math.Min(s.X - 1, (int)MathF.Ceiling(hi.X));
+        int y0 = Math.Max(bmin.Y, (int)MathF.Floor(lo.Y)), y1 = Math.Min(s.Y - 1, (int)MathF.Ceiling(hi.Y));
+        int z0 = Math.Max(bmin.Z, (int)MathF.Floor(lo.Z)), z1 = Math.Min(s.Z - 1, (int)MathF.Ceiling(hi.Z));
         var ab = b - a;
         float len2 = ab.LengthSquared();
         float or2 = outerRadius * outerRadius, ir2 = innerRadius * innerRadius;

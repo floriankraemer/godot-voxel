@@ -132,3 +132,18 @@ public sealed class VoxelIsland
         Origin = origin;
     }
 }
+
+/// <summary>
+/// Optional addition to <see cref="IVoxelAccess"/> for targets whose valid voxels are not simply 0 to <see cref="IVoxelAccess.Size"/>:
+/// the box [<see cref="Min"/>, <see cref="MaxExclusive"/>) is where <see cref="VoxelEdit"/> and <see cref="Stamps"/> read and write
+/// (anything outside is clipped). <see cref="VoxelVolume"/> reports (0, 0, 0) to <see cref="IVoxelAccess.Size"/>, so nothing changes
+/// for it; <see cref="SparseVolume"/> reports the box of its resident chunks and may have negative coordinates. A target that does
+/// not implement it is clipped to 0 to Size as before.
+/// </summary>
+public interface IVoxelBounds
+{
+    /// <summary>Lowest voxel coordinate, inclusive.</summary>
+    Int3 Min { get; }
+    /// <summary>One past the highest voxel coordinate, exclusive.</summary>
+    Int3 MaxExclusive { get; }
+}
