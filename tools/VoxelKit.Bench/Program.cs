@@ -58,7 +58,7 @@ internal static class Program
         Section(["Edit throughput"], EditThroughput);
         Section(["Island detach after pillar cut", "Island count"], IslandDetach);
 
-        Section(["Generator chunks/s, LOD 0, 1 thread", "Generator chunks/s, LOD 0, all cores", "Generator uniform fraction (16x4x16), LOD 0"], Generator);
+        Section(["Generator LOD 0, 1 thread", "Generator LOD 0, all cores", "Generator uniform fraction (16x4x16), LOD 0"], Generator);
 
         Report.PrintTable(Rows, Console.Out);
         var (pass, fail, skipped, info) = Report.Count(Rows);
@@ -633,31 +633,48 @@ internal static class Program
     private static void Generator(List<BenchRow> rows)
     {
         var gen = new HeightmapGenerator { Seed = 1, BaseHeight = 64, Amplitude = 48, Frequency = 1f / 256f };
-        int count = _quick ? 400 : 2000;
-        var chunks = new Int3[count];
-        var rng = new Random(3);
-        for (int i = 0; i < count; i++) chunks[i] = new Int3(rng.Next(-64, 64), rng.Next(0, 6), rng.Next(-64, 64));
+        double minMs = 200;
         for (int lod = 0; lod <= 4; lod++)
         {
+            // Surface chunks only: random columns, y range around the terrain, TryGetUniform == false.
+            var rng = new Random(3 + lod);
+            var list = new List<Int3>();
+            int maxCy = Math.Max(0, 128 / (32 << lod));
+            while (list.Count < 512)
+            {
+                var c = new Int3(rng.Next(-64, 64), rng.Next(0, maxCy + 1), rng.Next(-64, 64));
+                if (!gen.TryGetUniform(c, lod, out _)) list.Add(c);
+            }
+            var chunks = list.ToArray();
+            int L = lod;
+
+            // Single thread: warm up until the JIT has settled (tier-up), then time whole passes for >= minMs.
             var buf = new byte[VoxelVolume.ChunkVolume];
-            for (int i = 0; i < 20; i++) gen.Generate(chunks[i], lod, buf);
+            var warm = Stopwatch.StartNew();
+            while (warm.ElapsedMilliseconds < 300) foreach (var c in chunks) gen.Generate(c, L, buf);
+            long n = 0;
             var sw = Stopwatch.StartNew();
-            foreach (var c in chunks) gen.Generate(c, lod, buf);
-            sw.Stop();
-            double one = count / sw.Elapsed.TotalSeconds;
+            while (sw.Elapsed.TotalMilliseconds < minMs) { foreach (var c in chunks) gen.Generate(c, L, buf); n += chunks.Length; }
+            double one = n / sw.Elapsed.TotalSeconds;
+            rows.Add(BenchRow.Info($"Generator LOD {lod}, 1 thread", "chunks/s", one, $"{1e6 / one:0.#} us/chunk, {n} surface chunks"));
+
+            // All cores: thread-local buffers, no per-chunk allocation.
+            int passes = 0;
             sw.Restart();
-            Parallel.ForEach(chunks, () => new byte[VoxelVolume.ChunkVolume], (c, _, b) => { gen.Generate(c, lod, b); return b; }, _ => { });
-            sw.Stop();
-            double all = count / sw.Elapsed.TotalSeconds;
-            rows.Add(BenchRow.Info($"Generator chunks/s, LOD {lod}, 1 thread", "chunks/s", one, $"{count} random chunks"));
-            rows.Add(BenchRow.Info($"Generator chunks/s, LOD {lod}, all cores", "chunks/s", all, $"{Environment.ProcessorCount} cores"));
+            while (sw.Elapsed.TotalMilliseconds < minMs)
+            {
+                Parallel.For(0, chunks.Length, () => new byte[VoxelVolume.ChunkVolume], (i, _, b) => { gen.Generate(chunks[i], L, b); return b; }, _ => { });
+                passes++;
+            }
+            double all = (double)passes * chunks.Length / sw.Elapsed.TotalSeconds;
+            rows.Add(BenchRow.Info($"Generator LOD {lod}, all cores", "chunks/s", all, $"{1e6 / all:0.#} us/chunk, {Environment.ProcessorCount} cores"));
         }
         for (int lod = 0; lod <= 4; lod++)
         {
             int hit = 0, total = 0;
             for (int x = 0; x < 16; x++) for (int y = 0; y < 4; y++) for (int z = 0; z < 16; z++)
             { total++; if (gen.TryGetUniform(new Int3(x, y, z), lod, out _)) hit++; }
-            rows.Add(BenchRow.Info($"Generator uniform fraction (16x4x16), LOD {lod}", "%", 100.0 * hit / total, $"{hit}/{total}"));
+            rows.Add(BenchRow.Info($"Generator uniform fraction (16x4x16), LOD {lod}", "%", 100.0 * hit / total, $"{hit}/{total} chunks"));
         }
     }
 

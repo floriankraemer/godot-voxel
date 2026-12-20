@@ -1,7 +1,4 @@
-using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
-
-[assembly: InternalsVisibleTo("VoxelKit.Core.Tests")]
 
 namespace VoxelKit;
 
