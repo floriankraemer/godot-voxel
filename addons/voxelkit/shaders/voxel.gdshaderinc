@@ -3,7 +3,14 @@
 //   UV     x = emission strength, y = roughness
 //   UV2    x = metallic, y = voxel edge in metres (model space)
 // With VOXEL_SHADER_AO defined, AO comes from ao_occupancy instead of COLOR.a (world chunks in shader-AO mode,
-// see ChunkRenderer).
+// see ChunkRenderer). VOXEL_SHADER_AO_ARRAY (implies VOXEL_SHADER_AO) reads it from one layer of a Texture2DArray,
+// chosen by the instance uniform region_layer, so many regions can share one material (voxel_shader_ao_array.gdshader).
+
+#ifdef VOXEL_SHADER_AO_ARRAY
+#ifndef VOXEL_SHADER_AO
+#define VOXEL_SHADER_AO
+#endif
+#endif
 
 // Strength of the per-voxel brightness variation (0.05 = plus or minus 2.5 percent).
 uniform float variation : hint_range(0.0, 0.3) = 0.06;
@@ -31,12 +38,19 @@ float hash13(vec3 p) {
 // Padded solidity (34 cubed, 1-voxel border) of every chunk of the render region, one bit per voxel. For R chunks per
 // region edge the texture is 5R * 34R wide and 34R high; chunk slot (sx, sy, sz), padded voxel (px, py, pz) is bit
 // px % 8 of texel ((sz * 34 + pz) * 5R + sx * 5 + px / 8, sy * 34 + py). Filled by ChunkRenderer.UpdateAo.
+#ifdef VOXEL_SHADER_AO_ARRAY
+uniform sampler2DArray ao_occupancy : filter_nearest;
+instance uniform int region_layer = 0;
+#define VOXEL_OCC_FETCH(tc) texelFetch(ao_occupancy, ivec3(tc, region_layer), 0)
+#else
 uniform sampler2D ao_occupancy : filter_nearest;
+#define VOXEL_OCC_FETCH(tc) texelFetch(ao_occupancy, tc, 0)
+#endif
 
 int occ_at(ivec3 slot, ivec3 q, int row_texels) {
 	q = clamp(q, ivec3(0), ivec3(33));
 	ivec2 tc = ivec2((slot.z * 34 + q.z) * row_texels + slot.x * 5 + (q.x >> 3), slot.y * 34 + q.y);
-	int b = int(texelFetch(ao_occupancy, tc, 0).r * 255.0 + 0.5);
+	int b = int(VOXEL_OCC_FETCH(tc).r * 255.0 + 0.5);
 	return (b >> (q.x & 7)) & 1;
 }
 
