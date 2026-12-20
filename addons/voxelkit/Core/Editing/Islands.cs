@@ -1,5 +1,34 @@
 namespace VoxelKit;
 
+/// <summary>Advanced. A voxel world for <see cref="Islands"/> whose valid coordinates form the box
+/// [<see cref="Min"/>, <see cref="MaxExclusive"/>) and may be negative (for example a streamed world). Get outside the box
+/// must return 0.</summary>
+public interface IIslandWorld
+{
+    /// <summary>Lowest valid voxel coordinate, inclusive. Each component must be at least -1048576.</summary>
+    Int3 Min { get; }
+    /// <summary>One past the highest valid voxel coordinate, exclusive. Each component must be at most 1048576.</summary>
+    Int3 MaxExclusive { get; }
+    /// <summary>Material id at a voxel (0 = empty).</summary>
+    byte Get(int x, int y, int z);
+    /// <summary>Writes a material id (a raw write, like <see cref="IVoxelAccess.Set"/>).</summary>
+    void Set(int x, int y, int z, byte id);
+}
+
+/// <summary>Replaces the height test of <see cref="Islands"/>: true when the voxel at (x, y, z) holds a component up (it
+/// is anchored). The material anchors (bedrock, indestructible) still apply.</summary>
+public delegate bool IslandAnchorRule(int x, int y, int z);
+
+internal readonly struct VolumeIslandWorld : IIslandWorld
+{
+    private readonly VoxelVolume _v;
+    public VolumeIslandWorld(VoxelVolume v) => _v = v;
+    public Int3 Min => Int3.Zero;
+    public Int3 MaxExclusive => _v.Size;
+    public byte Get(int x, int y, int z) => _v.Get(x, y, z);
+    public void Set(int x, int y, int z, byte id) => _v.Set(x, y, z, id);
+}
+
 /// <summary>
 /// Finds pieces of the volume that an edit has cut loose, removes them from the volume and returns them so they can fall
 /// as debris.
@@ -30,7 +59,7 @@ public static class Islands
         ArgumentNullException.ThrowIfNull(v);
         Span<bool> anchorMat = stackalloc bool[256];
         anchorMat.Clear();
-        return Run(v, anchorMat, editMin, editMax, maxVoxels, anchorY);
+        return Run(new VolumeIslandWorld(v), anchorMat, editMin, editMax, maxVoxels, anchorY, null);
     }
 
     /// <summary>
@@ -49,28 +78,74 @@ public static class Islands
             ref readonly VoxelMaterial m = ref pal[(byte)i];
             anchorMat[i] = m.Class == MatClass.Bedrock || m.Hardness == Constants.Indestructible;
         }
-        return Run(v, anchorMat, editMin, editMax, maxVoxels, anchorY);
+        return Run(new VolumeIslandWorld(v), anchorMat, editMin, editMax, maxVoxels, anchorY, null);
+    }
+
+    /// <summary>
+    /// As the palette overload, with the height test pluggable: <paramref name="anchorRule"/> decides which voxels anchor a
+    /// component (default rule: <c>y &lt;= anchorY</c>). <paramref name="anchorY"/> is ignored when a rule is given.
+    /// </summary>
+    public static List<VoxelIsland> DetachFloating(VoxelVolume v, VoxelPalette pal, Int3 editMin, Int3 editMax, int maxVoxels,
+        int anchorY, IslandAnchorRule? anchorRule)
+    {
+        ArgumentNullException.ThrowIfNull(v);
+        ArgumentNullException.ThrowIfNull(pal);
+        Span<bool> anchorMat = stackalloc bool[256];
+        FillAnchorMat(anchorMat, pal);
+        return Run(new VolumeIslandWorld(v), anchorMat, editMin, editMax, maxVoxels, anchorY, anchorRule);
+    }
+
+    /// <summary>
+    /// The same search over any <see cref="IIslandWorld"/>, whose coordinates may be negative. <paramref name="pal"/> may be
+    /// null (no material anchors). <paramref name="anchorRule"/> null means the default <c>y &lt;= anchorY</c>.
+    /// Returned islands carry their origin in world coordinates.
+    /// </summary>
+    public static List<VoxelIsland> DetachFloatingWorld(IIslandWorld world, VoxelPalette? pal, Int3 editMin, Int3 editMax,
+        int maxVoxels = 20000, int anchorY = 2, IslandAnchorRule? anchorRule = null)
+    {
+        ArgumentNullException.ThrowIfNull(world);
+        Span<bool> anchorMat = stackalloc bool[256];
+        if (pal != null) FillAnchorMat(anchorMat, pal); else anchorMat.Clear();
+        return Run(world, anchorMat, editMin, editMax, maxVoxels, anchorY, anchorRule);
+    }
+
+    private static void FillAnchorMat(Span<bool> anchorMat, VoxelPalette pal)
+    {
+        anchorMat[0] = false;
+        for (int i = 1; i < 256; i++)
+        {
+            ref readonly VoxelMaterial m = ref pal[(byte)i];
+            anchorMat[i] = m.Class == MatClass.Bedrock || m.Hardness == Constants.Indestructible;
+        }
     }
 
     // ---------------------------------------------------------------------------------------------------------------
 
     [ThreadStatic] private static Scratch? t_scratch;
 
+    // Keys hold three 21-bit fields, each the coordinate plus a bias, so negative coordinates (-2^20 .. 2^20 - 1) pack
+    // without sign problems. Existing non-negative volumes give the same ordering as before shifted by the bias.
     private const int CoordBits = 21;
     private const long CoordMask = (1L << CoordBits) - 1;
+    private const int Bias = 1 << (CoordBits - 1);
 
-    private static long Pack(int x, int y, int z) => (long)x | ((long)y << CoordBits) | ((long)z << (2 * CoordBits));
+    private static long Pack(int x, int y, int z) =>
+        (long)(x + Bias) | ((long)(y + Bias) << CoordBits) | ((long)(z + Bias) << (2 * CoordBits));
+    private static int UnX(long k) => (int)(k & CoordMask) - Bias;
+    private static int UnY(long k) => (int)((k >> CoordBits) & CoordMask) - Bias;
+    private static int UnZ(long k) => (int)((k >> (2 * CoordBits)) & CoordMask) - Bias;
 
-    private static List<VoxelIsland> Run(VoxelVolume v, ReadOnlySpan<bool> anchorMat, Int3 editMin, Int3 editMax, int maxVoxels, int anchorY)
+    private static List<VoxelIsland> Run<TWorld>(TWorld v, ReadOnlySpan<bool> anchorMat, Int3 editMin, Int3 editMax, int maxVoxels,
+        int anchorY, IslandAnchorRule? rule) where TWorld : IIslandWorld
     {
         var result = new List<VoxelIsland>();
         if (maxVoxels <= 0) return result;               // every component would hit the cap: all anchored
 
-        Int3 size = v.Size;
+        Int3 wmin = v.Min, wmax = v.MaxExclusive;
         Int3 lo = Int3.Min(editMin, editMax) - Int3.One;
         Int3 hi = Int3.Max(editMin, editMax) + Int3.One;
-        int x0 = Math.Max(lo.X, 0), y0 = Math.Max(lo.Y, 0), z0 = Math.Max(lo.Z, 0);
-        int x1 = Math.Min(hi.X, size.X - 1), y1 = Math.Min(hi.Y, size.Y - 1), z1 = Math.Min(hi.Z, size.Z - 1);
+        int x0 = Math.Max(lo.X, wmin.X), y0 = Math.Max(lo.Y, wmin.Y), z0 = Math.Max(lo.Z, wmin.Z);
+        int x1 = Math.Min(hi.X, wmax.X - 1), y1 = Math.Min(hi.Y, wmax.Y - 1), z1 = Math.Min(hi.Z, wmax.Z - 1);
         if (x0 > x1 || y0 > y1 || z0 > z1) return result;
 
         var s = t_scratch ??= new Scratch();
@@ -87,7 +162,7 @@ public static class Islands
             if (s.Contains(key)) continue;
 
             fillId++;
-            bool anchored = Fill(v, s, anchorMat, key, id, fillId, maxVoxels, anchorY, size);
+            bool anchored = Fill(v, s, anchorMat, key, id, fillId, maxVoxels, anchorY, rule, wmin, wmax);
             if (!anchored) result.Add(Extract(v, s));
         }
         return result;
@@ -95,24 +170,21 @@ public static class Islands
 
     /// <summary>Fills from one unvisited solid seed. Returns true when the component is anchored (fill may be partial).
     /// When false, <see cref="Scratch.Comp"/> holds every voxel of the component.</summary>
-    private static bool Fill(VoxelVolume v, Scratch s, ReadOnlySpan<bool> anchorMat, long seed, byte seedId, int fillId,
-        int maxVoxels, int anchorY, Int3 size)
+    private static bool Fill<TWorld>(TWorld v, Scratch s, ReadOnlySpan<bool> anchorMat, long seed, byte seedId, int fillId,
+        int maxVoxels, int anchorY, IslandAnchorRule? rule, Int3 wmin, Int3 wmax) where TWorld : IIslandWorld
     {
         s.CompCount = 0;
         s.StackCount = 0;
         s.Add(seed, fillId);
         s.PushComp(seed);
-        int seedY = (int)((seed >> CoordBits) & CoordMask);
-        if (seedY <= anchorY || anchorMat[seedId]) return true;
+        if ((rule == null ? UnY(seed) <= anchorY : rule(UnX(seed), UnY(seed), UnZ(seed))) || anchorMat[seedId]) return true;
         if (s.CompCount > maxVoxels) return true;
         s.Push(seed);
 
         while (s.StackCount > 0)
         {
             long key = s.Pop();
-            int x = (int)(key & CoordMask);
-            int y = (int)((key >> CoordBits) & CoordMask);
-            int z = (int)((key >> (2 * CoordBits)) & CoordMask);
+            int x = UnX(key), y = UnY(key), z = UnZ(key);
 
             // Pushed last is popped first: down is tried first, up last.
             for (int n = 0; n < 6; n++)
@@ -120,12 +192,12 @@ public static class Islands
                 int nx = x, ny = y, nz = z;
                 switch (n)
                 {
-                    case 0: ny = y + 1; if (ny >= size.Y) continue; break;
-                    case 1: nx = x + 1; if (nx >= size.X) continue; break;
-                    case 2: nx = x - 1; if (nx < 0) continue; break;
-                    case 3: nz = z + 1; if (nz >= size.Z) continue; break;
-                    case 4: nz = z - 1; if (nz < 0) continue; break;
-                    default: ny = y - 1; if (ny < 0) continue; break;
+                    case 0: ny = y + 1; if (ny >= wmax.Y) continue; break;
+                    case 1: nx = x + 1; if (nx >= wmax.X) continue; break;
+                    case 2: nx = x - 1; if (nx < wmin.X) continue; break;
+                    case 3: nz = z + 1; if (nz >= wmax.Z) continue; break;
+                    case 4: nz = z - 1; if (nz < wmin.Z) continue; break;
+                    default: ny = y - 1; if (ny < wmin.Y) continue; break;
                 }
                 byte id = v.Get(nx, ny, nz);
                 if (id == 0) continue;
@@ -140,7 +212,7 @@ public static class Islands
                 }
                 s.PushComp(nk);
                 if (s.CompCount > maxVoxels) return true;
-                if (ny <= anchorY || anchorMat[id]) return true;
+                if ((rule == null ? ny <= anchorY : rule(nx, ny, nz)) || anchorMat[id]) return true;
                 s.Push(nk);
             }
         }
@@ -148,7 +220,7 @@ public static class Islands
     }
 
     /// <summary>Copies the current component into a tight grid and clears it from the volume.</summary>
-    private static VoxelIsland Extract(VoxelVolume v, Scratch s)
+    private static VoxelIsland Extract<TWorld>(TWorld v, Scratch s) where TWorld : IIslandWorld
     {
         int minX = int.MaxValue, minY = int.MaxValue, minZ = int.MaxValue;
         int maxX = int.MinValue, maxY = int.MinValue, maxZ = int.MinValue;
@@ -157,7 +229,7 @@ public static class Islands
         for (int i = 0; i < count; i++)
         {
             long k = comp[i];
-            int x = (int)(k & CoordMask), y = (int)((k >> CoordBits) & CoordMask), z = (int)((k >> (2 * CoordBits)) & CoordMask);
+            int x = UnX(k), y = UnY(k), z = UnZ(k);
             if (x < minX) minX = x; if (x > maxX) maxX = x;
             if (y < minY) minY = y; if (y > maxY) maxY = y;
             if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
@@ -169,7 +241,7 @@ public static class Islands
         for (int i = 0; i < count; i++)
         {
             long k = comp[i];
-            int x = (int)(k & CoordMask), y = (int)((k >> CoordBits) & CoordMask), z = (int)((k >> (2 * CoordBits)) & CoordMask);
+            int x = UnX(k), y = UnY(k), z = UnZ(k);
             data[(x - minX) + sx * ((y - minY) + sy * (z - minZ))] = v.Get(x, y, z);
             v.Set(x, y, z, 0);
         }

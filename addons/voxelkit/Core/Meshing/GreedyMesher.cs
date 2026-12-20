@@ -90,7 +90,7 @@ public static class GreedyMesher
                     if (grid != null)
                         anySolid = ctx.LoadGrid(grid, tx, ty, tz, sx, sy, sz);
                     else if (chunkAligned && sx == T && sy == T && sz == T)
-                        anySolid = ctx.LoadChunk(volume!, tx >> 5, ty >> 5, tz >> 5);
+                        anySolid = ctx.LoadChunk(new VolumeChunkSource(volume!), new Int3(tx >> 5, ty >> 5, tz >> 5));
                     else
                         anySolid = ctx.LoadGeneric(src, tx, ty, tz, sx, sy, sz);
 
@@ -200,7 +200,7 @@ internal sealed unsafe class MesherContext
     // ================================================================ load
 
     /// <summary>
-    /// Loads one whole chunk of a volume with its border. Returns false when the chunk cannot produce a face (no
+    /// Loads one whole chunk of a chunk source with its border. Returns false when the chunk cannot produce a face (no
     /// solid voxel, or completely solid and walled in by solid voxels on all six sides); nothing is copied then and
     /// the scratch state is undefined.
     /// Reads the live volume without a lock: the caller brackets the call with the chunk's version (see
@@ -211,16 +211,17 @@ internal sealed unsafe class MesherContext
     /// while one of its voxels is already cleared is wrong for us only if that voxel is in our border, and then our
     /// version is in a write window as well. So a caller that checks the version never acts on a stale count.
     /// </summary>
-    internal bool LoadChunk(VoxelVolume vol, int cx, int cy, int cz)
+    internal bool LoadChunk<TSrc>(TSrc vol, Int3 chunk) where TSrc : IChunkSource
     {
+        int cx = chunk.X, cy = chunk.Y, cz = chunk.Z;
         _sx = _sy = _sz = Tile;
-        byte[]? centre = vol.ChunkRaw(cx, cy, cz, out byte centreId, out int centreSolid);
+        byte[]? centre = vol.ChunkRaw(chunk, out byte centreId, out int centreSolid);
         LastCentreSolid = centreSolid;
         if (centreSolid == 0) return false;
         if (centreSolid == VoxelVolume.ChunkVolume &&
-            FacingLayerSolid(vol, cx - 1, cy, cz, 0, Tile - 1) && FacingLayerSolid(vol, cx + 1, cy, cz, 0, 0) &&
-            FacingLayerSolid(vol, cx, cy - 1, cz, 1, Tile - 1) && FacingLayerSolid(vol, cx, cy + 1, cz, 1, 0) &&
-            FacingLayerSolid(vol, cx, cy, cz - 1, 2, Tile - 1) && FacingLayerSolid(vol, cx, cy, cz + 1, 2, 0))
+            FacingLayerSolid(vol, new Int3(cx - 1, cy, cz), 0, Tile - 1) && FacingLayerSolid(vol, new Int3(cx + 1, cy, cz), 0, 0) &&
+            FacingLayerSolid(vol, new Int3(cx, cy - 1, cz), 1, Tile - 1) && FacingLayerSolid(vol, new Int3(cx, cy + 1, cz), 1, 0) &&
+            FacingLayerSolid(vol, new Int3(cx, cy, cz - 1), 2, Tile - 1) && FacingLayerSolid(vol, new Int3(cx, cy, cz + 1), 2, 0))
             return false;
 
         if (centre == null) new Span<byte>(_ids, Tile * Tile * Tile).Fill(centreId);
@@ -229,8 +230,8 @@ internal sealed unsafe class MesherContext
         for (int dz = -1; dz <= 1; dz++)
         for (int dy = -1; dy <= 1; dy++)
         {
-            byte[]? left = vol.ChunkRaw(cx - 1, cy + dy, cz + dz, out byte leftId);
-            byte[]? right = vol.ChunkRaw(cx + 1, cy + dy, cz + dz, out byte rightId);
+            byte[]? left = vol.ChunkRaw(new Int3(cx - 1, cy + dy, cz + dz), out byte leftId, out _);
+            byte[]? right = vol.ChunkRaw(new Int3(cx + 1, cy + dy, cz + dz), out byte rightId, out _);
             if (dy == 0 && dz == 0)
             {
                 // The centre rows come from the private copy, so masks and ids always agree.
@@ -238,7 +239,7 @@ internal sealed unsafe class MesherContext
             }
             else
             {
-                byte[]? mid = vol.ChunkRaw(cx, cy + dy, cz + dz, out byte midId);
+                byte[]? mid = vol.ChunkRaw(new Int3(cx, cy + dy, cz + dz), out byte midId, out _);
                 fixed (byte* pm = mid)
                     LoadRows(pm, midId, left, leftId, right, rightId, dy, dz);
             }
@@ -248,9 +249,9 @@ internal sealed unsafe class MesherContext
 
     /// <summary>True when the chunk exists and its 32 x 32 layer at local coordinate <paramref name="layer"/> on
     /// <paramref name="axis"/> holds no empty voxel.</summary>
-    private static bool FacingLayerSolid(VoxelVolume vol, int cx, int cy, int cz, int axis, int layer)
+    private static bool FacingLayerSolid<TSrc>(TSrc vol, Int3 chunk, int axis, int layer) where TSrc : IChunkSource
     {
-        byte[]? arr = vol.ChunkRaw(cx, cy, cz, out byte id, out int solid);
+        byte[]? arr = vol.ChunkRaw(chunk, out byte id, out int solid);
         if (arr == null) return id != 0; // uniform, or outside the volume (empty)
         if (solid == VoxelVolume.ChunkVolume) return true;
         if (solid < Tile * Tile) return false;
@@ -851,4 +852,15 @@ internal sealed unsafe class MesherContext
         }
         o.CollisionVertexCount = n;
     }
+}
+
+/// <summary>Struct wrapper over a <see cref="VoxelVolume"/> so the generic mesher paths specialise and inline the flat-array
+/// reads (no interface dispatch in the hot loop).</summary>
+internal readonly struct VolumeChunkSource : IChunkSource
+{
+    private readonly VoxelVolume _v;
+    public VolumeChunkSource(VoxelVolume v) => _v = v;
+    public bool ChunkInBounds(Int3 chunk) => _v.ChunkInBounds(chunk);
+    public byte[]? ChunkRaw(Int3 chunk, out byte uniform, out int solid) => _v.ChunkRaw(chunk.X, chunk.Y, chunk.Z, out uniform, out solid);
+    public uint ChunkVersion(Int3 chunk) => _v.ChunkVersion(chunk);
 }

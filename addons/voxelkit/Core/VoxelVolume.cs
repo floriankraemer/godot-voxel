@@ -20,7 +20,7 @@ namespace VoxelKit;
 /// again: when the first value was even and the second is equal, the copy is a consistent picture of the chunk and its
 /// 1-voxel border. The writer never waits for a reader and takes no lock.
 /// </summary>
-public sealed class VoxelVolume : IVoxelAccess
+public sealed class VoxelVolume : IVoxelAccess, IChunkSource
 {
     /// <summary>Voxels per chunk edge.</summary>
     public const int ChunkSize = 32;
@@ -516,4 +516,7 @@ public sealed class VoxelVolume : IVoxelAccess
         solid = arr != null ? _solid[ci] : (uniform != 0 ? ChunkVolume : 0);
         return arr;
     }
+
+    /// <summary><see cref="IChunkSource"/>: a chunk as it is right now. Out of bounds: null, 0, 0.</summary>
+    public byte[]? ChunkRaw(Int3 chunk, out byte uniform, out int solid) => ChunkRaw(chunk.X, chunk.Y, chunk.Z, out uniform, out solid);
 }

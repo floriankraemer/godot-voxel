@@ -126,6 +126,12 @@ if (r.Any)
 
 ### Anchor height
 
+Advanced: `Islands.DetachFloating(volume, palette, min, max, maxVoxels, anchorY, IslandAnchorRule? rule)` replaces the
+`y <= anchorY` test with your own `(x, y, z) => bool` (material anchors still apply), and
+`Islands.DetachFloatingWorld(IIslandWorld world, palette?, min, max, ...)` runs the same search on any world with a
+coordinate box that may be negative (`IIslandWorld.Min`/`MaxExclusive`, each component within +-1 048 576). Existing calls
+behave as before.
+
 `anchorY` is a parameter of `Islands`. `VoxelWorld` does not expose it. The world always uses 2. If your ground is higher
 than three voxels, or your world has no ground at the bottom, use `Islands` directly with a different `anchorY`.
 
