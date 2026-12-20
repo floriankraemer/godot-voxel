@@ -32,6 +32,44 @@ public sealed class MeshData
     /// Same space and winding as the render mesh. Filled only when the build asked for collision.</summary>
     public Vector3[] CollisionTris = [];
 
+    /// <summary>Scratch only (opt-in collision split): per collision quad (6 vertices) the index of its sub-cell.</summary>
+    public byte[] CollisionQuadCells = [];
+    /// <summary>Sub-cells per chunk edge the collision triangles were grouped for; 1 = not split (default). When above 1,
+    /// <see cref="CollisionTris"/> is ordered by sub-cell (index x + n*(y + n*z)), <see cref="CollisionCellEnds"/> holds the
+    /// exclusive end (in vertices) of each cell's run, and no collision quad crosses a cell boundary.</summary>
+    public int CollisionSplit = 1;
+    /// <summary>With <see cref="CollisionSplit"/> above 1: exclusive end of each cell's vertex run (length split^3).</summary>
+    public int[] CollisionCellEnds = [];
+
+    /// <summary>Grows <see cref="CollisionQuadCells"/> to hold at least <paramref name="quads"/> entries, keeping contents.</summary>
+    public void EnsureCollisionCellCapacity(int quads)
+    {
+        if (CollisionQuadCells.Length >= quads) return;
+        Array.Resize(ref CollisionQuadCells, Math.Max(quads, Math.Max(64, CollisionQuadCells.Length * 2)));
+    }
+
+    /// <summary>Copies the collision vertices of a build made with a collision split of <paramref name="split"/> into
+    /// <paramref name="dest"/>, grouped by sub-cell (stable within a cell), and fills its <see cref="CollisionCellEnds"/>
+    /// and <see cref="CollisionSplit"/>.</summary>
+    public void CopyCollisionGrouped(MeshData dest, int split)
+    {
+        int cells = split * split * split;
+        if (dest.CollisionCellEnds.Length != cells) dest.CollisionCellEnds = new int[cells];
+        var ends = dest.CollisionCellEnds;
+        Array.Clear(ends);
+        int quads = CollisionVertexCount / 6;
+        for (int q = 0; q < quads; q++) ends[CollisionQuadCells[q]] += 6;
+        int sum = 0;
+        for (int c = 0; c < cells; c++) { int k = ends[c]; ends[c] = sum; sum += k; } // run starts for now
+        for (int q = 0; q < quads; q++)
+        {
+            int c = CollisionQuadCells[q];
+            CollisionTris.AsSpan(q * 6, 6).CopyTo(dest.CollisionTris.AsSpan(ends[c], 6));
+            ends[c] += 6; // ends up as the run end
+        }
+        dest.CollisionSplit = split;
+    }
+
     /// <summary>Bytes of <see cref="Occupancy"/>: 34 x 34 rows of 5 bytes.</summary>
     public const int OccupancyBytes = OccupancyPad * OccupancyPad * OccupancyRowBytes;
     /// <summary>Padded edge of the occupancy box: a 32-voxel chunk plus a 1-voxel border on each side.</summary>
@@ -89,6 +127,7 @@ public sealed class MeshData
         VertexCount = 0;
         IndexCount = 0;
         CollisionVertexCount = 0;
+        CollisionSplit = 1;
         HasOccupancy = false;
         HasPacked = false;
     }

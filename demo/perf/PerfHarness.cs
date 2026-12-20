@@ -17,6 +17,8 @@ public partial class PerfHarness : Node3D
     private Camera3D _camera = null!;
     private int _carves = 200, _perFrame = 4, _shaderAo = 1, _hash;
     private float _radius = 1f, _cluster;
+    private int _sub = 1;
+    private string? _raysPath;
 
     private enum Phase { Loading, Settle, Carving, Drain, Merge, Done }
     private Phase _phase = Phase.Loading;
@@ -42,12 +44,14 @@ public partial class PerfHarness : Node3D
             else if (a == "--hash") _hash = 1;
             else if (a == "--hot=0") ChunkRenderer.HotChunksEnabled = false;
             else if (a.StartsWith("--cluster=")) _cluster = float.Parse(a[10..], CultureInfo.InvariantCulture);
+            else if (a.StartsWith("--sub=")) _sub = int.Parse(a[6..]);
+            else if (a.StartsWith("--rays=")) _raysPath = a[7..];
             else if (a == "--verify") { RegionSurface.VerifyAlways = true; ChunkMeshCopy.VerifyPacked = true; }
             else if (a.StartsWith("--ao=")) _shaderAo = int.Parse(a[5..]);
         }
         VoxelKitStats.Enabled = true;
         if (_hash != 0) ChunkRenderer.DebugHashes = new();
-        _world = new VoxelWorld { Name = "VoxelWorld", ShaderAo = _shaderAo != 0 };
+        _world = new VoxelWorld { Name = "VoxelWorld", ShaderAo = _shaderAo != 0, CollisionSubdivision = _sub };
         AddChild(_world);
         AddChild(new DirectionalLight3D { RotationDegrees = new Vector3(-55, -35, 0), ShadowEnabled = true });
         _camera = new Camera3D { Position = new Vector3(15, 14, 15), Far = 200f };
@@ -77,7 +81,7 @@ public partial class PerfHarness : Node3D
                 }
                 break;
             case Phase.Settle:
-                if (++_settleFrames >= 60) BeginCarving();
+                if (++_settleFrames >= 60) { CastRays("before"); BeginCarving(); }
                 break;
             case Phase.Carving:
                 RecordFrame(frameMs);
@@ -146,6 +150,33 @@ public partial class PerfHarness : Node3D
         _lastWorldTicks = w;
     }
 
+    /// <summary>10k deterministic rays (jittered grid straight down, plus slanted ones) against the physics world; hits are
+    /// written to "<--rays path>.tag" for diffing between configurations.</summary>
+    private void CastRays(string tag)
+    {
+        if (_raysPath == null) return;
+        var space = GetWorld3D().DirectSpaceState;
+        var rng = new Random(777);
+        var size = _world.Volume!.Size;
+        float vs = _world.VoxelSize, wx = size.X * vs, wy = size.Y * vs, wz = size.Z * vs;
+        var sb = new System.Text.StringBuilder();
+        int hits = 0;
+        for (int i = 0; i < 10000; i++)
+        {
+            var from = new Vector3((float)rng.NextDouble() * wx, wy + 1f, (float)rng.NextDouble() * wz);
+            var to = i % 2 == 0
+                ? new Vector3(from.X, -1f, from.Z)
+                : new Vector3((float)rng.NextDouble() * wx, (float)rng.NextDouble() * wy * 0.3f, (float)rng.NextDouble() * wz);
+            var r = space.IntersectRay(PhysicsRayQueryParameters3D.Create(from, to));
+            if (r.Count == 0) { sb.Append("miss\n"); continue; }
+            hits++;
+            var p = (Vector3)r["position"];
+            sb.Append(CultureInfo.InvariantCulture, $"{p.X:0.00000} {p.Y:0.00000} {p.Z:0.00000}\n");
+        }
+        System.IO.File.WriteAllText($"{_raysPath}.{tag}", sb.ToString());
+        GD.Print($"PERF | rays {tag}: {hits} hits of 10000");
+    }
+
     private static double Percentile(List<double> v, double p)
     {
         if (v.Count == 0) return 0;
@@ -171,6 +202,7 @@ public partial class PerfHarness : Node3D
         GD.Print($"PERF | main apply total {apply:0.00} ms ({apply / n:0.000} ms/carve)  [copy {arrays:0.00} ms/{arrays / n:0.000}, region encode+server {server:0.00} ms/{server / n:0.000}]");
         GD.Print($"PERF | collision faces {faces:0.00} ms ({VoxelKitStats.CollisionVertices * 12 / 1024} KiB of Vector3[]), colliders {coll:0.00} ms ({VoxelKitStats.Colliders} builds, {VoxelKitStats.ColliderSkipped} skipped; {coll / n:0.000} ms/carve) [variant {VoxelKitStats.Ms(VoxelKitStats.ColliderVariantTicks):0.00}, ShapeSetData {VoxelKitStats.Ms(VoxelKitStats.ColliderShapeTicks):0.00}, body/xf {VoxelKitStats.Ms(VoxelKitStats.ColliderBodyTicks):0.00}], world _Process total {world:0.00} ms");
         GD.Print($"PERF | main-thread managed alloc {alloc / 1024.0:0} KiB ({alloc / 1024.0 / n:0.0} KiB/carve), gen0 GCs {gc0}");
+        CastRays("after");
         GD.Print($"PERF | frame time avg {_frameMs.Average():0.00} ms, p99 {Percentile(_frameMs, 0.99):0.00} ms, max {_frameMs.Max():0.00} ms; apply-per-frame p99 {Percentile(_applyMs, 0.99):0.000} ms");
         GD.Print($"PERF | instances now {ChunkRenderer.DebugInstances}, max {ChunkRenderer.DebugMaxInstances}, hot chunks created {ChunkRenderer.DebugHotCreated}, merged back {ChunkRenderer.DebugMerged}");
         if (_hash != 0) ChunkRenderer.DebugMergeAll = true;

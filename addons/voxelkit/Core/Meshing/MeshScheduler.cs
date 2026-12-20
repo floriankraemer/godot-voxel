@@ -90,6 +90,13 @@ public sealed class MeshScheduler : IDisposable
     // before a job, so one pass over the world warms all workers instead of each one meeting its largest chunk alone.
     private int _scratchVertices, _scratchIndices, _scratchCollision;
     private int _faultReported;
+    private volatile int _collisionSplit = 1;
+
+    /// <summary>Opt-in: sub-cells per chunk edge for collision (1, 2 or 4; default 1 = one undivided triangle list, exactly as
+    /// before). Above 1 the collision quads are merged within cells of 32/n voxels and delivered grouped by cell
+    /// (<see cref="MeshData.CollisionSplit"/>, <see cref="MeshData.CollisionCellEnds"/>). Set before requesting chunks.</summary>
+    public int CollisionSplit { get => _collisionSplit; set => _collisionSplit = value is 2 or 4 ? value : 1; }
+
     private volatile bool _packRender;
 
     /// <summary>
@@ -338,8 +345,9 @@ public sealed class MeshScheduler : IDisposable
         scratch.EnsureVertexCapacity(Volatile.Read(ref _scratchVertices));
         scratch.EnsureIndexCapacity(Volatile.Read(ref _scratchIndices));
         scratch.EnsureCollisionCapacity(Volatile.Read(ref _scratchCollision));
+        int split = _collisionSplit;
         int lengths = scratch.Positions.Length + scratch.Indices.Length + scratch.CollisionTris.Length;
-        ctx.Emit(_pal, _voxelSize, scratch, withCollision: true, 0, 0, 0, bakeAo: !_shaderAo);
+        ctx.Emit(_pal, _voxelSize, scratch, withCollision: true, 0, 0, 0, bakeAo: !_shaderAo, collisionSplit: split);
         if (scratch.Positions.Length + scratch.Indices.Length + scratch.CollisionTris.Length != lengths)
         {
             // This chunk was bigger than anything before: tell the other workers.
@@ -359,7 +367,8 @@ public sealed class MeshScheduler : IDisposable
         scratch.Params.AsSpan(0, v).CopyTo(data.Params);
         scratch.Metallic.AsSpan(0, v).CopyTo(data.Metallic);
         scratch.Indices.AsSpan(0, i).CopyTo(data.Indices);
-        scratch.CollisionTris.AsSpan(0, c).CopyTo(data.CollisionTris);
+        if (split > 1) scratch.CopyCollisionGrouped(data, split);
+        else { scratch.CollisionTris.AsSpan(0, c).CopyTo(data.CollisionTris); data.CollisionSplit = 1; }
         data.VertexCount = v;
         data.IndexCount = i;
         data.CollisionVertexCount = c;

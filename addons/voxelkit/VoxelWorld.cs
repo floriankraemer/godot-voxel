@@ -80,6 +80,12 @@ public partial class VoxelWorld : Node3D
     /// first). Default 2.</summary>
     public int MaxCollidersPerFrame { get; set; } = 2;
 
+    /// <summary>Opt-in finer collision shapes: sub-cells per chunk edge, 1 (default: one concave shape per chunk, exactly as
+    /// before), 2 or 4. With 2 a chunk body holds up to eight concave shapes of 16-voxel cells, and an edit rebuilds only the
+    /// cells whose triangles changed, which is cheaper per carve. Collision quads are then merged within a cell, so the
+    /// triangle list (not the surface) differs from 1. Other values act as 1. Read when a pass starts, like <see cref="ShaderAo"/>.</summary>
+    public int CollisionSubdivision { get; set; } = 1;
+
     /// <summary>Flood-fill cap when looking for pieces cut loose by a carve: a connected piece bigger than this many
     /// voxels is treated as supported and stays in place. Default 20000.</summary>
     public int IslandMaxVoxels { get; set; } = 20000;
@@ -169,7 +175,7 @@ public partial class VoxelWorld : Node3D
         bool shaderAo = ShaderAo;
         _renderer = new ChunkRenderer(world.Scenario, _voxelSize, shaderAo, RenderRegionShift);
         _colliders = new ChunkColliders(world.Space, CollisionLayer, GetInstanceId(), _voxelSize);
-        _scheduler = new MeshScheduler(vol, _palette!, _voxelSize, MeshWorkers > 0 ? MeshWorkers : Math.Max(1, System.Environment.ProcessorCount - 2), shaderAo) { PackRender = true };
+        _scheduler = new MeshScheduler(vol, _palette!, _voxelSize, MeshWorkers > 0 ? MeshWorkers : Math.Max(1, System.Environment.ProcessorCount - 2), shaderAo) { PackRender = true, CollisionSplit = CollisionSubdivision };
         _initial.Clear();
         var camChunk = CameraInChunkUnits();
         foreach (var c in vol.NonEmptyChunks())
@@ -232,8 +238,9 @@ public partial class VoxelWorld : Node3D
                 VoxelKitStats.CollisionVertices += faceCount;
                 statApplied++;
             }
+            int[]? cellEnds = data.CollisionSplit > 1 && faceCount > 0 ? data.CollisionCellEnds.AsSpan().ToArray() : null;
             sched.Return(data);
-            if (colliders.Queue(chunk, faces, faceCount)) _initial.Remove(chunk);
+            if (colliders.Queue(chunk, faces, faceCount, cellEnds)) _initial.Remove(chunk);
             if (System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds >= budget) { statBudget = true; break; }
         }
 
