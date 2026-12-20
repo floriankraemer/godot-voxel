@@ -137,6 +137,9 @@ Rows and their budgets (constants in `Budgets` in `Program.cs`):
 | Carve 1 m + remesh, max, chunks remeshed | none | info |
 | Island detach after pillar cut, median | 2 frames at 120 fps | max |
 | Island count | none | info |
+| Alloc per carve | none | info |
+| Alloc per mesh result | none | info |
+| Edit throughput | none | info |
 
 The carve rows use a radius of 12.5 voxels (1 m) and a removal power that the notes describe. See the note below.
 
@@ -154,6 +157,31 @@ RESULT: PASS | NOT PASSED
 ```
 
 Each row shows its value, its budget, and a note. Use `--json` to compare runs.
+
+### Baseline (2026-12-20)
+
+Numbers from `--quick` on a 16-core machine with .NET 10.0.16, taken before the performance work in
+[research.md](research.md). Other agents may have been building in parallel while these were measured, so treat the
+numbers as approximate and compare only against runs from the same machine.
+
+| Row | Value |
+| --- | --- |
+| Scene build, cold | 0.138 s |
+| Scene voxels (solid) | 3,963,153 |
+| Chunks non-empty / non-uniform | 323 / 323 (of 576) |
+| Scene memory (approx) | 10.09 MiB |
+| Mesh throughput, all cores | 12,919 chunks/s (16 workers) |
+| Mesh total vertices / triangles | 447,904 / 223,952 |
+| Mesh single-thread median / p95 | 0.185 / 0.338 ms per chunk |
+| Cache load, memory / file | 0.021 s / 0.017 s |
+| Cache file size | 0.132 MiB |
+| Carve 1 m + remesh, median / max | 0.607 ms / 0.999 ms (4 chunks remeshed) |
+| Island detach after pillar cut | 1.745 ms (carve itself 0.168 ms) |
+| Alloc per carve | about 8.4 KB (median managed bytes on the calling thread for one `CarveSphere`, r = 12.5 voxels) |
+| Alloc per mesh result | about 86 KB (all threads, includes scheduler setup, divided by chunk count) |
+| Edit throughput | about 10 million voxels/s (200 spheres of r = 12.5 voxels, about 6,800 carves/s) |
+
+The last three rows were added after the first baseline run, from a separate run on the same machine.
 
 ## Memory figures
 

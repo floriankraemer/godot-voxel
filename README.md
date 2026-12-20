@@ -112,6 +112,7 @@ The full guide is in [`docs/`](docs/README.md):
 - [Rendering](docs/rendering.md): greedy meshing, ambient occlusion modes, render regions, model meshes
 - [Using the meshing core directly](docs/meshing-core.md)
 - [Performance](docs/performance.md)
+- [Performance research](docs/research.md): techniques from the literature and the planned roadmap
 - [Troubleshooting](docs/troubleshooting.md)
 
 ## Repository layout
