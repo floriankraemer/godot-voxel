@@ -25,7 +25,7 @@ internal sealed class ChunkBufferPool
     private const int MaxFreeSlots = 1 << 17;
     private readonly Stack<SparseVolume.Payload> _freePayloads = new();
     private readonly Stack<SparseVolume.PreparedChunk> _freePrepared = new();
-    private readonly Stack<SparseVolume.Table>[] _freeTables = new Stack<SparseVolume.Table>[32];       // by log2 of the capacity
+    private readonly Stack<SparseVolume.Table>?[] _freeTables = new Stack<SparseVolume.Table>?[32];       // by log2 of the capacity
     private readonly long[] _slots;
     private long _epoch = 1;
     private object?[] _retObj = new object?[256];       // writer thread only
