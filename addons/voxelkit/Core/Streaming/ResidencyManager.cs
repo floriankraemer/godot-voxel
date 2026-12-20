@@ -161,8 +161,13 @@ public sealed class ResidencyOptions
     public bool ShaderAo { get; init; }
     /// <summary>Also build the packed render form on the mesh workers (<see cref="MeshScheduler.PackRender"/>) so the renderer's chunk copy is cheap. Default false.</summary>
     public bool PackRender { get; init; }
+    /// <summary>Also hash the geometry of every mesh on the workers (<see cref="MeshScheduler.GeometryHash"/>), so a renderer can skip re-uploading a re-mesh that changed nothing visible. Default false.</summary>
+    public bool GeometryHash { get; init; }
     /// <summary>Collision sub-cells per chunk edge, 1 (default), 2 or 4 (<see cref="MeshScheduler.CollisionSplit"/>). The mesher builds collision triangles for every level; only a game that uses them (level 0) reads them.</summary>
     public int CollisionSplit { get; init; } = 1;
+    /// <summary>Highest level whose meshes carry collision triangles (default <see cref="int.MaxValue"/>: all, as before). A renderer that only
+    /// collides level 0 sets 0: coarse levels are then meshed without the collision merge (less worker time and memory).</summary>
+    public int MaxCollisionLevel { get; init; } = int.MaxValue;
 
     /// <summary>Test hook: return false to hold a finished mesh back (it is offered again next Update).</summary>
     internal Func<int, Int3, bool>? AcceptMeshHook { get; init; }
@@ -356,6 +361,8 @@ public sealed class ResidencyManager : IDisposable
     private readonly bool _prof;
     private int _faultReported;
     internal int StaleGenerationsDropped, StaleMeshesDropped;
+    /// <summary>Accepted meshes by what they did: first mesh of an installed chunk, replaced a mesh still waiting to be shown, replaced a displayed one, dropped (not wanted).</summary>
+    internal int AcceptedFirst, AcceptedReplacedPending, AcceptedReplacedDisplayed, AcceptedUnwanted;
     private int _meshesAccepted, _chunksMeshed;
     private readonly byte[] _childBuf = new byte[VoxelVolume.ChunkVolume];
     private int _inFlight, _requestedCount, _meshPendingCount, _nextGen = 1;
@@ -449,7 +456,7 @@ public sealed class ResidencyManager : IDisposable
             _recs[n] = new Dictionary<Int3, Rec>(footprint * 2);
         }
         _src = new LodChunkSource(_vols, _pool);
-        _sched = new MeshScheduler(_src, palette, _o.VoxelSize, _o.MeshWorkers, _o.ShaderAo) { PackRender = _o.PackRender, CollisionSplit = _o.CollisionSplit };
+        _sched = new MeshScheduler(_src, palette, _o.VoxelSize, _o.MeshWorkers, _o.ShaderAo) { PackRender = _o.PackRender, GeometryHash = _o.GeometryHash, CollisionSplit = _o.CollisionSplit, CollisionFilter = _o.MaxCollisionLevel == int.MaxValue ? null : (key => LodChunkSource.Decode(key, out _) <= _o.MaxCollisionLevel) };
         _exec = _o.Executor ?? new GenerationWorkers(_o.GenerationWorkers);
         _ownsExec = _o.Executor == null;
         _pal = palette;
@@ -1331,22 +1338,25 @@ public sealed class ResidencyManager : IDisposable
             r.Conn = m.Connectivity; r.HasConn = true;
         }
         // the scheduler folds a request that arrived during the job into one result; a later change delivers another
-        if (!r.Wanted) { _sched.Return(m); return; }   // retired, or an obsolete displayed chunk that keeps its old mesh until swapped out
+        if (!r.Wanted) { AcceptedUnwanted++; _sched.Return(m); return; }   // retired, or an obsolete displayed chunk that keeps its old mesh until swapped out
         MeshData? mesh = m;
         if (m.IsEmpty) { _sched.Return(m); mesh = null; }
         switch (r.State)
         {
             case ResidencyState.Installed:
+                AcceptedFirst++;
                 r.State = ResidencyState.Meshed;
                 r.Mesh = mesh;
                 _pendingShow.Add(r);
                 _displayDirty = true;
                 break;
             case ResidencyState.Meshed:
+                AcceptedReplacedPending++;
                 DropMesh(r);
                 r.Mesh = mesh;
                 break;
             case ResidencyState.Displayed:
+                AcceptedReplacedDisplayed++;
                 if (mesh != null)
                 {
                     _events.Add(new DisplayEvent(true, r.C, r.Lod, mesh));

@@ -107,6 +107,18 @@ public sealed class MeshScheduler : IDisposable
     /// (<see cref="MeshData.CollisionSplit"/>, <see cref="MeshData.CollisionCellEnds"/>). Set before requesting chunks.</summary>
     public int CollisionSplit { get => _collisionSplit; set => _collisionSplit = value is 2 or 4 ? value : 1; }
 
+    private volatile Func<Int3, bool>? _collisionFilter;
+
+    /// <summary>Opt-in: decides per chunk key whether its result carries collision triangles (true) or none (false; the mesher then skips the
+    /// collision merge and the result has <see cref="MeshData.CollisionVertexCount"/> 0). Null (default): every chunk gets them, as before.
+    /// Called from worker threads, so it must be pure and fast. Set before the first <see cref="Request"/>.</summary>
+    public Func<Int3, bool>? CollisionFilter { get => _collisionFilter; set => _collisionFilter = value; }
+
+    private volatile bool _geometryHash;
+
+    /// <summary>Opt-in: workers also set <see cref="MeshData.GeometryHash"/> on every non-empty result, so a renderer can tell that a re-mesh (a neighbour arrived) left the drawn geometry unchanged. Costs about 0.1 ns per byte of vertex data. Default false. Set before the first <see cref="Request"/>.</summary>
+    public bool GeometryHash { get => _geometryHash; set => _geometryHash = value; }
+
     private volatile bool _packRender;
 
     /// <summary>
@@ -429,7 +441,7 @@ public sealed class MeshScheduler : IDisposable
         {
             bool withConn = _connectivity;
             ushort conn = withConn ? ctx.ComputeConnectivity() : ChunkConnectivity.AllConnected;
-            MeshData result = anySolid && ctx.BuildFaces() ? EmitAndCopy(ctx, ref scratch) : RentEmpty();
+            MeshData result = anySolid && ctx.BuildFaces() ? EmitAndCopy(ctx, ref scratch, chunk) : RentEmpty();
             result.HasConnectivity = withConn;
             result.Connectivity = conn;
             return result;
@@ -447,7 +459,7 @@ public sealed class MeshScheduler : IDisposable
 
     /// <summary>Merges the loaded chunk into the worker's scratch arrays and copies the result into a pooled buffer
     /// of the fitting size class.</summary>
-    private MeshData EmitAndCopy(MesherContext ctx, ref MeshData scratch)
+    private MeshData EmitAndCopy(MesherContext ctx, ref MeshData scratch, Int3 chunk)
     {
         scratch.Clear();
         scratch.EnsureVertexCapacity(Volatile.Read(ref _scratchVertices));
@@ -455,7 +467,8 @@ public sealed class MeshScheduler : IDisposable
         scratch.EnsureCollisionCapacity(Volatile.Read(ref _scratchCollision));
         int split = _collisionSplit;
         int lengths = scratch.Positions.Length + scratch.Indices.Length + scratch.CollisionTris.Length;
-        ctx.Emit(_pal, _voxelSize, scratch, withCollision: true, 0, 0, 0, bakeAo: !_shaderAo, collisionSplit: split);
+        var cf = _collisionFilter;
+        ctx.Emit(_pal, _voxelSize, scratch, withCollision: cf == null || cf(chunk), 0, 0, 0, bakeAo: !_shaderAo, collisionSplit: split);
         if (scratch.Positions.Length + scratch.Indices.Length + scratch.CollisionTris.Length != lengths)
         {
             // This chunk was bigger than anything before: tell the other workers.
@@ -481,7 +494,15 @@ public sealed class MeshScheduler : IDisposable
         data.IndexCount = i;
         data.CollisionVertexCount = c;
         data.HasPacked = false; // a pooled buffer may carry the previous result's packed form
-        if (_packRender) data.PackRender(_voxelSize);
+        if (_packRender)
+        {
+            // sized to the pooled buffer's class (not to this mesh), so results of one class keep their arrays and PackRender never reallocates
+            int cap = data.Positions.Length;
+            if (data.PackedPosNrm == null || data.PackedPosNrm.Length < cap) data.PackedPosNrm = new uint[cap];
+            if (data.PackedMat == null || data.PackedMat.Length < cap) data.PackedMat = new ushort[cap];
+            data.PackRender(_voxelSize);
+        }
+        if (_geometryHash) data.ComputeGeometryHash();
         if (_shaderAo)
         {
             data.Occupancy ??= new byte[MeshData.OccupancyBytes];

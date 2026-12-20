@@ -309,7 +309,7 @@ are plain ints). Level `n` coordinates are in level-`n` chunks, so they are smal
 ## The `VoxelTerrain` node
 
 `VoxelTerrain` (Godot side, `addons/voxelkit/VoxelTerrain.cs`) wires the pieces above into a scene node: `ResidencyManager` for the
-streaming and the display set, `ChunkLodRenderer` (one `ChunkRenderer` per level, regions of 2x2x2 chunks on level 0 and 4x4x4 above)
+streaming and the display set, `ChunkLodRenderer` (one `ChunkRenderer` per level, regions of 2x2x2 chunks on every level, `CoarseRegionShift`)
 for drawing, `ChunkColliders` for level 0, `CaveCullerWindow` for optional cave culling and `ChunkRegionStore` at `SavePath` for
 edits. The API is in [voxel-terrain.md](voxel-terrain.md). Per frame it measures the focus velocity, calls `Update`, applies the
 display events (atomically once the first fill is done, so a coarse-to-fine swap is one frame), queues the level-0 collision of
@@ -319,34 +319,72 @@ when the camera enters another chunk or connectivity changed (at most every 0.1 
 Defaults the node picks for a 60 Hz game (it passes its own `ResidencyOptions` unless you give one): 128 generator jobs in flight
 and 256 installs per update (the manager's 16 and 32 are fine for a loop that runs thousands of updates per second but cap a
 60 fps game at 960 and 1920 chunks per second), generator workers = cores / 4 (2 to 6), `UpdateBudgetMs` 1.5.
-`ResidencyOptions` gained `ShaderAo`, `PackRender` and `CollisionSplit`, which feed the mesh scheduler (defaults as before).
+`ResidencyOptions` gained `ShaderAo`, `PackRender`, `CollisionSplit`, `GeometryHash` and `MaxCollisionLevel`, which feed the mesh scheduler (defaults as before: no hash, collision on every level). The node sets `GeometryHash` and `MaxCollisionLevel = 0`.
 
 ### Harness
 
 `sh tools/perf/run-perf.sh 1 --scene=stream --speed=50 --seconds=30` (also `--ao=0`, `--occlusion=1`, `--compact=1`, `--trace`,
 `--screenshot=path`, `--selftest`) flies a camera 6 m above the demo heightmap along `(speed, 0, 0.3 speed)` after the initial detail is
-loaded and prints frame ms (avg, p99, max), main-thread ms of the residency update, event application and collider building,
-resident and displayed chunks per level, holes (every 15 frames, 216 ground points on rings from 10 m to 4 km are looked up in the
-display set; a hole is a point the layout wants that no level displays) and GC counts. `--selftest` checks raycast, carve, physics
-ray, and that an edit survives `Stop()` / `Start()`. Measured on the dev machine (16 cores, minimized window capped at about 60 fps,
-default settings, 8 cm voxels, 9 levels, hills of 130 m):
+loaded and prints frame ms (avg, p99, max), the main-thread ms of the node (residency update, event application, collider building and
+**the renderers' pre-draw upload**, which runs after `_Process` and is the largest part), resident and displayed chunks per level, holes
+(every 15 frames, 216 ground points on rings from 10 m to 4 km are looked up in the display set; a hole is a point the layout wants that no level
+displays), GC counts and allocation, and, after the flight, how long each level takes to fill once the camera stops (seconds to 97 % of its
+stationary count). `--selftest` checks raycast, carve, physics ray, and that an edit survives `Stop()` / `Start()`.
 
-| | 50 m/s | 300 m/s |
-|---|---|---|
-| initial detail (16 384 chunks, 294 colliders) | 1.7 s | 1.8 s |
-| frame ms avg / p99 / max | 16.97 / 23.4 / 37.2 | 17.29 / 30.0 / 40.8 |
-| frames over 33 ms (of about 1750) | 1 | 6 |
-| main thread, whole node avg / p99 / max ms | 2.78 / 6.4 / 18.8 | 2.42 / 7.0 / 19.1 |
-| residency update avg / p99 ms | 1.40 / 3.7 | 2.31 / 6.2 |
-| colliders avg / p99 ms | 1.19 / 2.9 | 0.0 |
-| level 0 resident at the end (of 2048) | 1250 | 0 |
-| holes | 0 of 25 413 | 0 of 24 896 |
-| gen0 collections in 30 s | 20 | 14 |
+More flags: `--profile` (per-phase residency timers, worker job rates and allocation per job, region rebuilds per level, encode and
+occupancy-texture time, the eight worst frames with their parts), `--alloc-types` (sampled allocations by type and every GC with its reason),
+`--coarse-shift=N` (`CoarseRegionShift`), `--opt=name=value` (workers, genworkers, genjobs, installs, meshreq, lead, maxlead, budget, wait: the
+node's own defaults with that one changed), `--gc-lowlat`.
 
-At 300 m/s generation cannot keep up with levels 0 to 2 (the camera crosses 117 level-0 chunks per second), so the picture there
-stays at level 3 and coarser with no holes and no collision; at 50 m/s level 0 trails the camera by a few hundred chunks. Both are
-generator-limited, not main-thread-limited. A single `Update` still spends 1.4 to 2.3 ms on average (the budget is 1.5 ms but a stage
-always makes progress).
+Measured on the dev machine (16 cores, Debug build as Godot makes it, minimized window capped at about 60 fps, default settings, 8 cm voxels,
+9 levels, hills of 130 m), median of 3 runs of 30 s each:
 
-Known costs: the renderer's per-chunk CPU copy allocates (the source of the gen0 collections above); mesh workers build collision
-triangles for every level although only level 0 uses them.
+| | before, 50 m/s | after, 50 m/s | before, 300 m/s | after, 300 m/s |
+|---|---|---|---|---|
+| frame ms avg / p99 / max | 16.97 / 23.2 / 31.4 | 16.94 / 17.2 / 41.4 (1) | 17.36 / 30.7 / 40.9 | 16.94 / 17.2 / 23.6 |
+| frames over 33 ms (of about 1750) | 0 | 1 (1) | 14 | 0 |
+| node main thread avg / p99 / max ms (pre-draw upload included) | 8.10 / 21.6 / 29.8 | 4.23 / 10.4 / 38.8 (1) | 8.25 / 28.9 / 38.6 | 3.67 / 12.8 / 22.3 |
+| of which pre-draw upload avg / p99 / max | 5.4 / 17.1 / 20.9 | 1.45 / 5.3 / 8.5 | 5.8 / 23.0 / 30.2 | 1.3 / 6.6 / 10.4 |
+| gen0 GCs in 30 s (in the last 20 s) | 20 (13) | 4 (2) | 12 (9) | 2 (1) |
+| allocated in 30 s, all threads | 1.11 GB | 126 MB | 590 MB | 146 MB |
+| fill after stopping, levels 0 / 1 / 2 | 0.3 / 0.1 / 0.1 s | 0.2 / 0.1 / 0.1 s | 0.9 / 0.9 / 0.7 s | 0.9 / 0.9 / 0.9 s |
+| holes | 0 of 25 400 | 0 of 25 400 | 0 of 24 900 | 0 of 25 300 |
+
+(1) Every 50 m/s run has one blocking gen2 collection, a 30 to 35 ms pause in whichever frame allocates at that moment. With
+`DOTNET_GCgen0size=0x10000000` (a 256 MB gen0 budget, an environment variable the game sets; a library cannot set it for the process) the same
+flight has one collection in 30 s, frame max 25 ms and node max 24 ms.
+
+At 300 m/s the camera crosses 117 level-0 chunks per second, so levels 0 to 2 stay empty while flying (in-flight coverage 0.00 / 0.00 / 0.01,
+level 3 0.75, the rest 0.94 or more), with no holes and no collision; they fill within about 1 s of stopping (generation and meshing ran at
+3900 and 7300 jobs per second on this machine). At 50 m/s level 0 trails the camera (coverage 0.85).
+
+**Where the main-thread time went (before).** A 30 s flight at 50 m/s did 21 600 region rebuilds (101 M vertices encoded) in 5.4 ms per frame
+of pre-draw work: 3.1 s encoding region surfaces (31 ns per vertex), 5.2 s writing occupancy textures (shader AO), the rest server calls. The AO write
+was dominated by the 4x4x4-chunk regions of levels 1 and up (a 370 KB texture layer and 74 000 five-byte row copies per rebuild), and its scratch
+buffer was reallocated (large object heap) whenever consecutive rebuilds came from regions of different sizes. The renderer's chunk copies
+allocated 920 MB (every Show a new object with 5.8 KB of occupancy and four arrays), the mesh workers 180 MB, and every gen0 collection that
+resulted froze the main thread for 10 to 20 ms: the eight worst frames of every run were GC frames or swap frames. Residency (`Update`) took 1.4 ms
+at 50 m/s and 2.3 ms at 300 m/s (Layout 0.3 to 1.0, Display 0.5 to 0.65, Install 0.2, Evict 0.2 to 0.3), inside its 1.5 ms stage budget;
+colliders 1.2 ms at 50 m/s (Jolt's BVH build, 5 to 7 builds per frame).
+
+**What changed (measured one at a time, 50 m/s unless noted)**
+
+| Change | Effect |
+|---|---|
+| `ResidencyOptions.MaxCollisionLevel` (the node sets 0): coarse levels are meshed without the collision merge (`MeshScheduler.CollisionFilter`) | less worker time and memory per coarse mesh; no collision data for levels that have no colliders |
+| Renderer: pooled `ChunkMeshCopy` objects and their arrays (power-of-two sizes), packed arrays copied instead of swapped with the pooled mesh buffer, occupancy scratch grow-only, collider face buffers pooled (256, best fit) | main-thread allocation 926 MB to 160 MB, gen0 20 to 8 |
+| Pooled mesh buffers keep their packed arrays at the class size (no reallocation per result) | worker allocation 180 MB to 30 MB, gen0 8 to 4 |
+| `VoxelTerrain.CoarseRegionShift` default 1 (2x2x2 chunks on every level, was 4x4x4 above level 0) | pre-draw 5.4 to 2.9 ms, AO 5.2 s to 2.3 s, encode 3.1 s to 1.9 s; shift 0 gains 0.5 ms more and needs 16 000 instances |
+| Occupancy rows copied with `ref` arithmetic and `AggressiveOptimization` on the hot encode and copy loops (the demo, like a normal Godot project, builds Debug) | AO 2.3 s to 0.8 s |
+| `MeshScheduler.GeometryHash` (the node turns it on): a re-mesh whose geometry hash equals the shown one skips the region re-encode; if only the occupancy changed, the texture layer is rewritten and the surface kept | 21 000 of 77 000 re-meshes skipped (18 500 occupancy-only), rebuilds 27 300 to 17 000, pre-draw 2.0 to 1.4 ms |
+| Tried: cap the vertices swapped per update and spread a burst over frames (parents stay displayed) | rejected: re-evaluating the pending swaps every frame cost more than it saved (Display phase 0.5 to 2.3 ms at a 60 000 vertex cap, node p99 10.8 to 14.5 ms, allocation 5x); it needs an explicit queue of swap units instead of a rescan |
+| Tried: `MeshNeighbourWaitSeconds` 0.75 instead of 0.25 at 300 m/s | no effect (208 900 meshes accepted either way: re-meshes come from neighbours that arrive after the chunk is displayed) |
+| Tried: `GCSettings.LatencyMode = SustainedLowLatency` | no effect on the gen2 pause |
+| Not done: build the children's regions hidden and flip visibility | the children and parents share regions with already displayed neighbours, so a hidden staging copy needs a second surface per region and a mask for the parent chunk; pre-draw is 1.4 ms on average now, so it would remove one spike class (swap frames, 8 to 10 ms) but not the GC pauses or the collider frames |
+
+**Against the targets.** Met: frame p99 17.2 ms at both speeds, frame max 23.6 ms at 300 m/s, fill of levels 0 to 2 in 0.9 s after stopping at 300 m/s,
+0 holes. Not met: node main thread p99 10.4 / 12.8 ms (target 4) and max 38.8 / 22.3 ms (target 8), because the average alone is 3.7 to 4.2 ms
+(residency 1.4 to 2.3, colliders 1.2, pre-draw 1.3 to 1.5, event copies 0.1 to 0.2) and chunk-boundary frames stack the parts (worst frames:
+3 to 5 ms residency, 2 to 3 ms colliders and 5 to 8 ms pre-draw at once). Frame max at 50 m/s (41 ms) is one blocking gen2 collection per run,
+caused by the allocation that remains (about 3 MB/s: chunk copies growing until the pools are warm, and at 300 m/s 75 MB per 30 s inside the
+residency update). About 0 gen0 collections after warm-up is not reached: 1 to 2 in the last 20 s (was 9 to 13).

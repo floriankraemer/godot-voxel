@@ -14,7 +14,7 @@ namespace VoxelKit.Engine;
 internal sealed class ChunkMeshCopy
 {
     /// <summary>Low corner of the chunk in voxels, relative to the low corner of its region.</summary>
-    public readonly int Ox, Oy, Oz;
+    public int Ox, Oy, Oz;
     public int VertexCount, IndexCount;
     /// <summary>x | y &lt;&lt; 8 | z &lt;&lt; 16 | axis &lt;&lt; 24; x, y, z in voxels (0..32); axis 0..5 = +X, -X, +Y, -Y, +Z, -Z.</summary>
     public uint[] PosNrm = [];
@@ -33,10 +33,26 @@ internal sealed class ChunkMeshCopy
     public int MinX, MinY, MinZ, MaxX, MaxY, MaxZ;
     /// <summary>Shader-AO mode: the chunk's padded solidity (<see cref="MeshData.Occupancy"/>); null otherwise.</summary>
     public byte[]? Occupancy;
+    private byte[]? _occBuf;
+    /// <summary>Hash of the drawn geometry this copy was made from (<see cref="MeshData.GeometryHash"/>); valid when <see cref="HasGeomHash"/>.</summary>
+    public ulong GeomHash;
+    public bool HasGeomHash;
 
     private static bool _warned;
 
+    /// <summary>Array length for n items: the next power of two (at least 1024), so a pooled copy rarely has to grow again.</summary>
+    private static int Cap(int n) => (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)Math.Max(n, 1024));
+
     public ChunkMeshCopy(int ox, int oy, int oz) { Ox = ox; Oy = oy; Oz = oz; }
+
+    /// <summary>Makes a pooled copy ready for a chunk at another place: the arrays are kept, the content is replaced by the next <see cref="CopyFrom"/>.</summary>
+    public void Reset(int ox, int oy, int oz)
+    {
+        Ox = ox; Oy = oy; Oz = oz;
+        VertexCount = IndexCount = MatCount = 0;
+        Occupancy = null;
+        HasGeomHash = false;
+    }
 
     /// <summary>Test hook: compare every packed result with the per-vertex computation done here (the pre-packing
     /// path). Slow. A mismatch is reported once and the computed values are used.</summary>
@@ -47,11 +63,12 @@ internal sealed class ChunkMeshCopy
     /// When the worker already packed the mesh (<see cref="MeshData.HasPacked"/>, same voxel size) the packed position
     /// and material arrays are swapped in (<paramref name="d"/> gets this copy's old arrays, and loses its packed
     /// state); otherwise the per-vertex work is done here.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     public void CopyFrom(MeshData d, float voxelSize, CompactPalette? compact = null)
     {
         int n = d.VertexCount, ni = d.IndexCount;
-        if (Colors.Length < n) Colors = new uint[n + n / 4];
-        if (Indices.Length < ni) Indices = new int[ni + ni / 4];
+        if (Colors.Length < n) Colors = new uint[Cap(n)];
+        if (Indices.Length < ni) Indices = new int[Cap(ni)];
         VertexCount = n;
         IndexCount = ni;
 
@@ -61,8 +78,12 @@ internal sealed class ChunkMeshCopy
         if (packed && (VerifyPacked || _verifyPackedLeft > 0)) packed = VerifyAgainstPacked(d, voxelSize);
         if (packed)
         {
-            (PosNrm, d.PackedPosNrm) = (d.PackedPosNrm!, PosNrm);
-            (Mat, d.PackedMat) = (d.PackedMat!, Mat);
+            // copied, not swapped: swapping moved arrays between pooled mesh buffers of different size classes and the copies, which
+            // kept both sides reallocating (streaming churns thousands of chunks per second)
+            if (PosNrm.Length < n) PosNrm = new uint[Cap(n)];
+            if (Mat.Length < n) Mat = new ushort[Cap(n)];
+            d.PackedPosNrm.AsSpan(0, n).CopyTo(PosNrm);
+            d.PackedMat.AsSpan(0, n).CopyTo(Mat);
             int mc = d.PackedMatCount;
             if (MatTable.Length < mc) MatTable = new NVector3[Math.Max(mc, MatTable.Length * 2)];
             d.PackedMatTable.AsSpan(0, mc).CopyTo(MatTable);
@@ -73,23 +94,25 @@ internal sealed class ChunkMeshCopy
         }
         else
         {
-            if (PosNrm.Length < n) PosNrm = new uint[n + n / 4];
-            if (Mat.Length < n) Mat = new ushort[n + n / 4];
+            if (PosNrm.Length < n) PosNrm = new uint[Cap(n)];
+            if (Mat.Length < n) Mat = new ushort[Cap(n)];
             bad = ComputePacked(d, voxelSize);
         }
         d.Colors.AsSpan(0, n).CopyTo(Colors);
         if (compact != null)
         {
-            if (MatId.Length < n) MatId = new byte[n + n / 4];
+            if (MatId.Length < n) MatId = new byte[Cap(n)];
             compact.Fill(Colors, Mat, MatTable, n, MatId);
         }
         d.Indices.AsSpan(0, ni).CopyTo(Indices);
         if (d.HasOccupancy && d.Occupancy != null)
         {
-            Occupancy ??= new byte[MeshData.OccupancyBytes];
+            Occupancy = _occBuf ??= new byte[MeshData.OccupancyBytes];
             d.Occupancy.AsSpan(0, MeshData.OccupancyBytes).CopyTo(Occupancy);
         }
         else Occupancy = null;
+        GeomHash = d.GeometryHash;
+        HasGeomHash = d.HasGeometryHash;
         if (bad && !_warned)
         {
             _warned = true;
@@ -97,8 +120,29 @@ internal sealed class ChunkMeshCopy
         }
     }
 
+    /// <summary>True when <paramref name="d"/> draws exactly the geometry this copy holds (same hash and counts; needs <see cref="MeshData.GeometryHash"/>).</summary>
+    public bool SameGeometry(MeshData d)
+        => HasGeomHash && d.HasGeometryHash && GeomHash == d.GeometryHash && VertexCount == d.VertexCount && IndexCount == d.IndexCount;
+
+    /// <summary>Takes the occupancy of <paramref name="d"/> (shader AO). Returns whether it differed from the held one.</summary>
+    public bool UpdateOccupancy(MeshData d)
+    {
+        if (!(d.HasOccupancy && d.Occupancy != null))
+        {
+            bool had = Occupancy != null;
+            Occupancy = null;
+            return had;
+        }
+        var src = d.Occupancy.AsSpan(0, MeshData.OccupancyBytes);
+        if (Occupancy != null && src.SequenceEqual(Occupancy.AsSpan(0, MeshData.OccupancyBytes))) return false;
+        Occupancy = _occBuf ??= new byte[MeshData.OccupancyBytes];
+        src.CopyTo(Occupancy);
+        return true;
+    }
+
     /// <summary>Computes the packed form of <paramref name="d"/> here into this copy's arrays (the arrays must be
     /// long enough). Returns true when a vertex was off the voxel grid.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
     private bool ComputePacked(MeshData d, float voxelSize)
     {
         int n = d.VertexCount;
@@ -315,6 +359,7 @@ internal static class RegionSurface
         public int NBase;
         public float Vs;
 
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]   // hot per-vertex loop: optimised even in the Debug build Godot makes
         public void Run(int k)
         {
             var c = Chunks[k];

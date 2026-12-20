@@ -44,6 +44,18 @@ public static class VoxelKitStats
     /// <summary>VoxelTerrain._Process: calls and total ticks, and the parts: ResidencyManager.Update, applying display events to the renderer (and the collision queue), building colliders.</summary>
     public static long TerrainFrames, TerrainTicks, TerrainResidencyTicks, TerrainEventTicks, TerrainColliderTicks;
 
+    /// <summary>Streaming terrain: ticks in the renderers' pre-draw upload (all levels; runs outside VoxelTerrain._Process), and the part spent in atomic batches (swaps).</summary>
+    public static long TerrainPreDrawTicks, TerrainAtomicTicks;
+    /// <summary>Streaming terrain: ticks encoding region surfaces (part of the pre-draw upload), regions rebuilt and vertices encoded.</summary>
+    public static long TerrainEncodeTicks, TerrainRebuilds, TerrainRebuiltVerts;
+    /// <summary>Streaming terrain: ticks writing occupancy textures (shader AO) and rebuilds and vertices per level.</summary>
+    public static long TerrainAoTicks;
+    /// <summary>Streaming terrain: re-meshes that drew the same geometry (no region re-encode), and those of them that only needed an occupancy texture write.</summary>
+    public static long TerrainSameGeometry, TerrainAoOnly;
+    public static readonly long[] TerrainRebuildsByLod = new long[25], TerrainVertsByLod = new long[25];
+    /// <summary>Streaming terrain: managed bytes the main thread allocated in the residency update, event application, colliders and the pre-draw upload.</summary>
+    public static long TerrainAllocRes, TerrainAllocEv, TerrainAllocCol, TerrainAllocPre;
+
     /// <summary>Clears every counter (leaves <see cref="Enabled"/> alone).</summary>
     public static void Reset()
     {
@@ -54,6 +66,9 @@ public static class VoxelKitStats
         WorldProcessTicks = WorldFrames = BudgetHits = StarvedFrames = 0;
         CullRuns = CullTicks = 0;
         TerrainFrames = TerrainTicks = TerrainResidencyTicks = TerrainEventTicks = TerrainColliderTicks = 0;
+        TerrainPreDrawTicks = TerrainAtomicTicks = TerrainEncodeTicks = TerrainRebuilds = TerrainRebuiltVerts = 0;
+        TerrainAoTicks = TerrainSameGeometry = TerrainAoOnly = 0; Array.Clear(TerrainRebuildsByLod); Array.Clear(TerrainVertsByLod);
+        TerrainAllocRes = TerrainAllocEv = TerrainAllocCol = TerrainAllocPre = 0;
     }
 
     /// <summary>Stopwatch ticks to milliseconds.</summary>

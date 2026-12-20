@@ -87,6 +87,33 @@ public sealed class MeshData
     /// <summary>True when <see cref="Occupancy"/> belongs to this result.</summary>
     public bool HasOccupancy;
 
+    /// <summary>Opt-in (<see cref="MeshScheduler.GeometryHash"/>): 64-bit hash of everything that is drawn except the occupancy (vertex data and indices); two results with the same hash draw the same geometry. Valid when <see cref="HasGeometryHash"/>.</summary>
+    public ulong GeometryHash;
+    /// <summary>True when <see cref="GeometryHash"/> belongs to this result.</summary>
+    public bool HasGeometryHash;
+
+    /// <summary>Computes <see cref="GeometryHash"/> over the vertex arrays and indices (about 0.1 ns per byte).</summary>
+    public void ComputeGeometryHash()
+    {
+        int n = VertexCount, ni = IndexCount;
+        ulong h = 0x9E3779B97F4A7C15UL ^ ((ulong)n << 32 | (uint)ni);
+        h = HashBytes(h, System.Runtime.InteropServices.MemoryMarshal.AsBytes(Positions.AsSpan(0, n)));
+        h = HashBytes(h, System.Runtime.InteropServices.MemoryMarshal.AsBytes(Colors.AsSpan(0, n)));
+        h = HashBytes(h, System.Runtime.InteropServices.MemoryMarshal.AsBytes(Params.AsSpan(0, n)));
+        h = HashBytes(h, System.Runtime.InteropServices.MemoryMarshal.AsBytes(Metallic.AsSpan(0, n)));
+        h = HashBytes(h, System.Runtime.InteropServices.MemoryMarshal.AsBytes(Indices.AsSpan(0, ni)));
+        GeometryHash = h;
+        HasGeometryHash = true;
+    }
+
+    private static ulong HashBytes(ulong h, ReadOnlySpan<byte> b)
+    {
+        var w = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ulong>(b);
+        for (int i = 0; i < w.Length; i++) h = (h ^ w[i]) * 0xFF51AFD7ED558CCDUL + (h >> 29);
+        for (int i = w.Length * 8; i < b.Length; i++) h = (h ^ b[i]) * 0x100000001B3UL;
+        return h ^ (h >> 32);
+    }
+
     // ---- Packed render form (opt-in, see MeshScheduler.PackRender). Everything below is filled by PackRender and
     // ignored by every other consumer; the arrays above are filled as always.
 
@@ -138,6 +165,7 @@ public sealed class MeshData
         CollisionVertexCount = 0;
         CollisionSplit = 1;
         HasOccupancy = false;
+        HasGeometryHash = false;
         HasPacked = false;
         HasConnectivity = false;
         Connectivity = ChunkConnectivity.AllConnected;
