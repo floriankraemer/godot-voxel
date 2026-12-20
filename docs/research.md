@@ -177,11 +177,11 @@ and the Core streaming types. Numbers: [streaming.md](streaming.md#measured).
 | 2.3 | `ClipmapLayout` and `ResidencyManager` (9 levels, generator jobs, time-sliced `Update`, LOD downsample with the "at least 2 of 8" rule, velocity lead, aging queues); `ChunkRegionStore` for edited chunks. |
 | 2.4 | Unbounded edits and edit persistence (2.4a), the multi-level renderer (2.4b), the `VoxelTerrain` node with level-0 collision, carving, debris, cave culling window (2.4c). |
 | 2.5 | LOD seams: border walls between levels (crack test 114 k px to 0). |
-| 2.6 | Frame-time work on the node: pooled render copies and arrays, geometry-hash skip, LOD-0-only collision, `CoarseShaderAo`, the region-encoding fix, a root-cause analysis ([streaming-rootcause.md](streaming-rootcause.md)), `AdaptiveDetail`, closed chunk meshes, incremental layout diff with deferred evictions. Node main thread at 50 m/s: 8.1 to 4.2 ms avg in the first round, 0.5 ms avg with adaptive detail in an optimized build. |
+| (frame time) | Frame-time work on the node: pooled render copies and arrays, geometry-hash skip, LOD-0-only collision, `CoarseShaderAo`, the region-encoding fix, a root-cause analysis ([streaming-rootcause.md](streaming-rootcause.md)), `AdaptiveDetail`, closed chunk meshes, incremental layout diff with deferred evictions. Node main thread at 50 m/s: 8.1 to 4.2 ms avg in the first round, 0.5 ms avg with adaptive detail in an optimized build. |
+| 2.6 | Floating origin (`RebaseThreshold`, `OriginShifted`, `OriginOffset`): worlds far from the origin without float precision loss; a shift moves transforms only (about 1.1 ms on the demo terrain), nothing reloads or re-meshes. |
 | 2.7 | Harness and docs: teleport, soak and draw-call runs, the measured tables. |
-| (extra) | Floating origin (`RebaseThreshold`, `OriginShifted`): worlds far from the origin without float precision loss. |
 
-(The step numbers 2.0 to 2.5 are the merge names in the history; 2.6 and 2.7 group the later work.)
+(Step numbers follow the phase 2 plan; the frame-time work was added between 2.5 and 2.6 after the root-cause analysis.)
 
 **Known limitations**
 - Level borders that move cause transient seam cracks: the seam walls follow a border one remesh behind, so 8 to 20 % of the frames of a flight have a few cracked pixels (crack test, `--scene=seams`).
