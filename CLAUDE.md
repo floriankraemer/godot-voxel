@@ -9,7 +9,7 @@ Destructible voxel engine add-on for Godot 4.8 C# (.NET 10).
 
 ## Rules
 - **Core stays engine-independent.** Nothing under `addons/voxelkit/Core/` may use Godot (or any engine) types: use `System.Numerics`, plain arrays, spans. Engine glue goes in `addons/voxelkit/*.cs`. Enforced by `tests/VoxelKit.Core.Tests/ArchitectureTests.cs`. New features (streaming, LOD, culling logic) put their logic in Core and only rendering/physics calls on the Godot side.
-- **Backward compatible.** Games already use VoxelKit: public API changes are additive only; anything that changes output (vertex format, culling, LOD, storage) is opt-in until a major version. Documented shaders (`voxel.gdshaderinc`) stay as they are; new formats get new files.
+- **Backward compatible.** Games already use VoxelKit: public API changes are additive only; anything that changes output (vertex format, culling, LOD, storage) is opt-in until a major version. Documented shaders (`voxel.gdshaderinc`) must compile and render exactly as before for existing includers: new variants go behind a new `#define` (e.g. `VOXEL_SHADER_AO_ARRAY`, `VOXEL_COMPACT`) with their own wrapper `.gdshader` file.
 - Perf changes need numbers: run the bench before and after.
 
 ## Commands
