@@ -153,7 +153,7 @@ public sealed class MeshScheduler : IDisposable
         _threads = new Thread[workers];
         for (int i = 0; i < workers; i++)
         {
-            _threads[i] = new Thread(WorkerLoop) { IsBackground = true, Name = "VoxelKit mesher " + i };
+            _threads[i] = new Thread(WorkerLoop) { IsBackground = true, Name = "VoxelKit mesher " + i, Priority = ThreadPriority.BelowNormal };
             _threads[i].Start();
         }
     }
@@ -167,40 +167,58 @@ public sealed class MeshScheduler : IDisposable
         lock (_gate)
         {
             if (_stop) return;
-            if (!_jobs.TryGetValue(chunk, out Job? job))
-            {
-                job = _jobPool.Count > 0 ? _jobPool.Pop() : new Job();
-                job.Chunk = chunk;
-                job.State = Idle;
-                job.Ready = null;
-                _jobs.Add(chunk, job);
-            }
-            byte state = job.State;
-            if (state == Queued)
-            {
-                if (priority < job.Priority)
-                {
-                    job.Priority = priority;
-                    SiftUp(job.HeapPos);
-                }
-                return;
-            }
-            if (state == Meshing)
-            {
-                // The worker's completion check covers any edit made since it copied the chunk: an unchanged
-                // version means its mesh is current as of now, a changed one sends the chunk back to the queue.
-                if (priority < job.Priority) job.Priority = priority;
-                return;
-            }
-            // A finished result that still matches the volume answers this request as well.
-            if (job.Ready != null && job.ReadyVersion == _src.ChunkVersion(chunk)) return;
-
-            job.Priority = priority;
-            job.State = Queued;
-            HeapPush(job);
-            _pending++;
-            if (_waiting > 0) Monitor.Pulse(_gate);
+            RequestLocked(chunk, priority);
         }
+    }
+
+    /// <summary>Queues many chunks under one lock acquisition: <c>chunks[i]</c> with <c>priorities[i]</c>, same rules as
+    /// <see cref="Request"/>. Cheaper than a call per chunk while the workers contend for the lock.</summary>
+    public void RequestBatch(ReadOnlySpan<Int3> chunks, ReadOnlySpan<int> priorities)
+    {
+        if (priorities.Length < chunks.Length) throw new ArgumentException("one priority per chunk", nameof(priorities));
+        lock (_gate)
+        {
+            if (_stop) return;
+            for (int i = 0; i < chunks.Length; i++)
+                if (_src.ChunkInBounds(chunks[i])) RequestLocked(chunks[i], priorities[i]);
+        }
+    }
+
+    private void RequestLocked(Int3 chunk, int priority)
+    {
+        if (!_jobs.TryGetValue(chunk, out Job? job))
+        {
+            job = _jobPool.Count > 0 ? _jobPool.Pop() : new Job();
+            job.Chunk = chunk;
+            job.State = Idle;
+            job.Ready = null;
+            _jobs.Add(chunk, job);
+        }
+        byte state = job.State;
+        if (state == Queued)
+        {
+            if (priority < job.Priority)
+            {
+                job.Priority = priority;
+                SiftUp(job.HeapPos);
+            }
+            return;
+        }
+        if (state == Meshing)
+        {
+            // The worker's completion check covers any edit made since it copied the chunk: an unchanged
+            // version means its mesh is current as of now, a changed one sends the chunk back to the queue.
+            if (priority < job.Priority) job.Priority = priority;
+            return;
+        }
+        // A finished result that still matches the volume answers this request as well.
+        if (job.Ready != null && job.ReadyVersion == _src.ChunkVersion(chunk)) return;
+
+        job.Priority = priority;
+        job.State = Queued;
+        HeapPush(job);
+        _pending++;
+        if (_waiting > 0) Monitor.Pulse(_gate);
     }
 
     /// <summary>The priority <see cref="Request"/> expects for a chunk: its squared distance (in chunk units, from the
@@ -227,6 +245,24 @@ public sealed class MeshScheduler : IDisposable
                 j.Priority = PriorityOf(j.Chunk, cameraChunk);
             }
             for (int i = (_heapCount >> 1) - 1; i >= 0; i--) SiftDown(i); // Floyd heapify
+        }
+    }
+
+    /// <summary>Like <see cref="Reprioritize(Vector3)"/> for sources whose chunk keys are not plain chunk coordinates (for
+    /// example the keyed levels of a <c>ResidencyManager</c>): <paramref name="priorityOf"/> maps a queued job's key to its new
+    /// priority (smaller runs first). Called under the scheduler lock for every queued job, so keep it cheap and non-blocking.</summary>
+    public void Reprioritize(Func<Int3, int> priorityOf)
+    {
+        ArgumentNullException.ThrowIfNull(priorityOf);
+        lock (_gate)
+        {
+            if (_stop || _heapCount == 0) return;
+            for (int i = 0; i < _heapCount; i++)
+            {
+                Job j = _heap[i];
+                j.Priority = priorityOf(j.Chunk);
+            }
+            for (int i = (_heapCount >> 1) - 1; i >= 0; i--) SiftDown(i);
         }
     }
 
