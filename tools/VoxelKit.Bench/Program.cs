@@ -51,9 +51,10 @@ internal static class Program
         _pal = BenchScene.CreatePalette();
 
         Section(["Scene build, cold", "Scene voxels (solid)", "Scene chunks non-empty", "Scene chunks non-uniform", "Scene memory (approx)"], SceneBuild);
-        Section(["Mesh throughput, all cores", "Mesh single-thread median", "Mesh single-thread p95", "Mesh total vertices", "Mesh total triangles"], Meshing);
+        Section(["Mesh throughput, all cores", "Mesh single-thread median", "Mesh single-thread p95", "Mesh total vertices", "Mesh total triangles", "Alloc per mesh result"], Meshing);
         Section(["Cache save, memory", "Cache load, memory", "Cache save, file", "Cache load, file", "Cache file size"], Cache);
-        Section(["Carve 1 m + remesh, median", "Carve 1 m + remesh, max", "Carve chunks remeshed (mean)"], Carve);
+        Section(["Carve 1 m + remesh, median", "Carve 1 m + remesh, max", "Carve chunks remeshed (mean)", "Alloc per carve"], Carve);
+        Section(["Edit throughput"], EditThroughput);
         Section(["Island detach after pillar cut", "Island count"], IslandDetach);
 
         Report.PrintTable(Rows, Console.Out);
@@ -245,9 +246,12 @@ internal static class Program
 
         var rates = new List<double>();
         long verts = 0, tris = 0;
+        long allocPerResult = 0;
         for (int i = 0; i < reps; i++)
         {
+            long a0 = GC.GetTotalAllocatedBytes(true);
             double secs = MeshPass(vol, _chunks, workers, out long v, out long t);
+            if (i == 0) allocPerResult = (GC.GetTotalAllocatedBytes(true) - a0) / Math.Max(1, _chunks.Length);
             rates.Add(_chunks.Length / secs);
             if (i == 0) { verts = v; tris = t; }
         }
@@ -255,6 +259,8 @@ internal static class Program
             $"{_chunks.Length:N0} chunks, {workers} workers, {reps} run(s), min {rates.Min():0} max {rates.Max():0}"));
         rows.Add(BenchRow.Info("Mesh total vertices", "", verts, "whole scene, with collision"));
         rows.Add(BenchRow.Info("Mesh total triangles", "", tris, "render triangles"));
+        rows.Add(BenchRow.Info("Alloc per mesh result", "B", allocPerResult,
+            "all threads, first throughput pass incl. scheduler setup / chunk count"));
 
         // Single thread: GreedyMesher.Build per chunk on an even sample of the non-empty chunks.
         int cap = _quick ? 300 : 1500;
@@ -439,17 +445,19 @@ internal static class Program
         using var sched = new MeshScheduler(vol, _pal, BenchScene.VoxelSize, Environment.ProcessorCount);
         var times = new List<double>();
         long remeshed = 0;
+        var allocs = new List<double>();
         int sampled = 0, useless = 0;
         for (int i = 0; i < points.Count; i++)
         {
             var guard = Stopwatch.StartNew();
             long t0 = Stopwatch.GetTimestamp();
-            var res = vol.CarveAndRequest(sched, _pal, points[i], radius, out int requested, guard);
+            var res = vol.CarveAndRequest(sched, _pal, points[i], radius, out int requested, guard, out long carveAlloc);
             long t1 = Stopwatch.GetTimestamp();
             if (i < warm) continue;
             sampled++;
             if (!res) { useless++; continue; }
             times.Add(Ms(t1 - t0));
+            allocs.Add(carveAlloc);
             remeshed += requested;
         }
         int usable = sampled - useless;
@@ -462,12 +470,16 @@ internal static class Program
             $"{usableNote}; r=12.5 voxels, power 254; budget = {Budgets.CarveVisibleFrames} frames at {Budgets.TargetFps} fps"));
         rows.Add(BenchRow.Info("Carve 1 m + remesh, max", "ms", times.Max(), "time from carve call until every remesh result is back"));
         rows.Add(BenchRow.Info("Carve chunks remeshed (mean)", "", (double)remeshed / times.Count));
+        rows.Add(BenchRow.Info("Alloc per carve", "B", Median(allocs),
+            $"median managed bytes on the calling thread for one VoxelEdit.CarveSphere, r=12.5 voxels, {allocs.Count} points"));
     }
 
     /// <summary>Carves a sphere, queues every dirty chunk and waits until all results are back. Returns false when nothing was removed.</summary>
-    private static bool CarveAndRequest(this VoxelVolume vol, MeshScheduler sched, VoxelPalette pal, Vector3 center, float radius, out int requested, Stopwatch guard)
+    private static bool CarveAndRequest(this VoxelVolume vol, MeshScheduler sched, VoxelPalette pal, Vector3 center, float radius, out int requested, Stopwatch guard, out long carveAlloc)
     {
+        long a0 = GC.GetAllocatedBytesForCurrentThread();
         var edit = VoxelEdit.CarveSphere(vol, pal, center, radius, 254);
+        carveAlloc = GC.GetAllocatedBytesForCurrentThread() - a0;
         requested = 0;
         while (vol.TryDequeueDirty(out var c))
         {
@@ -488,6 +500,35 @@ internal static class Program
             }
         }
         return edit.Any;
+    }
+
+    // ---------------------------------------------------------------- edit throughput
+
+    private static void EditThroughput(List<BenchRow> rows)
+    {
+        // Rebuilds a fresh scene so earlier carves do not change the result, then carves many spheres in a grid
+        // over the terrain. No meshing: this measures the edit itself.
+        var vol = BenchScene.CreateVolume();
+        BenchScene.Build(vol);
+        vol.ClearDirty();
+        float radius = 1.0f / BenchScene.VoxelSize;
+        int count = _quick ? 200 : 1000;
+        var rng = new Random(77);
+        var centers = new Vector3[count];
+        for (int i = 0; i < count; i++)
+        {
+            centers[i] = new Vector3(
+                rng.Next((int)(vol.Size.X * 0.1), (int)(vol.Size.X * 0.9)),
+                rng.Next(BenchScene.BedrockLayers + 4, vol.Size.Y - 2),
+                rng.Next((int)(vol.Size.Z * 0.1), (int)(vol.Size.Z * 0.9)));
+        }
+        for (int i = 0; i < Math.Min(10, count); i++) VoxelEdit.CarveSphere(vol, _pal, centers[i], radius, 254); // warm-up
+        long removed = 0;
+        var sw = Stopwatch.StartNew();
+        for (int i = 0; i < count; i++) removed += VoxelEdit.CarveSphere(vol, _pal, centers[i], radius, 254).Removed;
+        sw.Stop();
+        rows.Add(BenchRow.Info("Edit throughput", "voxels/s", removed / sw.Elapsed.TotalSeconds,
+            $"{count} spheres r=12.5 voxels, {removed:N0} voxels removed in {sw.Elapsed.TotalMilliseconds:0.#} ms, {count / sw.Elapsed.TotalSeconds:N0} carves/s"));
     }
 
     // ---------------------------------------------------------------- island detach
