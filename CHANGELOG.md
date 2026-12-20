@@ -39,7 +39,12 @@ default.
   neighbour arriving or a level border moving no longer re-uploads meshes (replacement uploads 27 100 to 2 500 per 30 s flight); AO unchanged (screenshot diff: 0.006 % of pixels with shader AO).
   Optimized build, 50 m/s: node avg 4.2 to 3.3 ms. Set false for the previous output.
 
+- Streaming residency: the layout diff after a recentre touches only the slabs that moved (was: every cell of the level and every record), evictions of hidden chunks are
+  deferred to the update budget. Debug build, 50 m/s: residency update 2.4 / 6.1 ms (avg / p99) to 1.9 / 3.3 ms.
+
 ### New, opt-in (off by default)
+- `ResidencyManager.DisplayBudget` / `VoxelTerrain.FrameBudgetMs` (default off): releases swaps, new chunks and replacement meshes in units under a vertex budget per update. Measured as not worth it
+  (docs/streaming.md).
 - `VoxelTerrain.AdaptiveDetail` / `AdaptiveDetailSeconds` (Core: `ResidencyOptions.FinestLevelSeconds`, `FinestLevelPolicy`, `ClipmapLayout.MinLevel`): a fast focus
   drops the finest LOD levels and brings them back when it slows down. Node time at 50 m/s with seams, optimized build: 4.2 to 0.7 ms avg, 8.6 to 3.5 ms p99. Costs level-0
   collision, edits and raycasts while the focus is fast: see docs/voxel-terrain.md.

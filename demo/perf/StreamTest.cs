@@ -17,6 +17,7 @@ public partial class StreamTest : Node3D
 {
     private float _speed = 50f, _seconds = 30f;
     private bool _adaptive, _closed = true;
+    private double _frameBudget;
     private float _adaptiveSeconds = 1.5f;
     private bool _ao = true, _occ, _compact, _seams = true, _coarseAo = true;
     private long _meshes0, _seamChanges0;
@@ -218,6 +219,7 @@ public partial class StreamTest : Node3D
             if (a.StartsWith("--speed=")) _speed = float.Parse(a[8..], CultureInfo.InvariantCulture);
             else if (a.StartsWith("--seconds=")) _seconds = float.Parse(a[10..], CultureInfo.InvariantCulture);
             else if (a.StartsWith("--adaptive=")) { _adaptive = a[11..] != "0"; if (_adaptive && float.TryParse(a[11..], NumberStyles.Float, CultureInfo.InvariantCulture, out var T) && T > 1) _adaptiveSeconds = T; }
+            else if (a.StartsWith("--frame-budget=")) _frameBudget = double.Parse(a[15..], CultureInfo.InvariantCulture);
             else if (a.StartsWith("--closed=")) _closed = a[9..] != "0";
             else if (a.StartsWith("--ao=")) _ao = a[5..] != "0";
             else if (a.StartsWith("--occlusion=")) _occ = a[12..] == "1";
@@ -241,7 +243,7 @@ public partial class StreamTest : Node3D
         if (_allocTypes) _typeListener = new StreamAllocListener();
         _gen = TerrainWorld.CreateGenerator();
         _selfPath = $"user://voxelkit_selftest_{Stopwatch.GetTimestamp()}";
-        _terrain = new VoxelTerrain { Name = "VoxelTerrain", ShaderAo = _ao, OcclusionCulling = _occ, CompactVertices = _compact, LodSeams = _seams, CoarseRegionShift = _coarseShift, CoarseShaderAo = _coarseAo, SavePath = _self ? _selfPath : null, AdaptiveDetail = _adaptive, ClosedChunks = _closed, AdaptiveDetailSeconds = _adaptiveSeconds };
+        _terrain = new VoxelTerrain { Name = "VoxelTerrain", ShaderAo = _ao, OcclusionCulling = _occ, CompactVertices = _compact, LodSeams = _seams, CoarseRegionShift = _coarseShift, CoarseShaderAo = _coarseAo, SavePath = _self ? _selfPath : null, AdaptiveDetail = _adaptive, ClosedChunks = _closed, FrameBudgetMs = _frameBudget, AdaptiveDetailSeconds = _adaptiveSeconds };
         AddChild(_terrain);
         AddChild(new DirectionalLight3D { RotationDegrees = new Vector3(-45, -35, 0), ShadowEnabled = true, DirectionalShadowMaxDistance = 150f });
         AddChild(new WorldEnvironment

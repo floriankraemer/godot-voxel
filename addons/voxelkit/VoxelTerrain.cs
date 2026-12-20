@@ -53,6 +53,9 @@ public partial class VoxelTerrain : Node3D
     private int _updates;
     private readonly List<Int3> _doneScratch = new();
 
+    private long _lastPreTicks;
+    private int _lastApplyVerts;
+    private double _msPerVertex;      // measured cost of the pre-draw upload per vertex handed to the renderer (moving average)
     private Vector3 _lastFocus, _velocity;
     private bool _haveLastFocus;
     private uint _layers = 1;
@@ -155,6 +158,15 @@ public partial class VoxelTerrain : Node3D
 
     /// <summary>Vertical half extent in chunks (even, at least 4, default 4). Read by <see cref="Start"/>; ignored with explicit options.</summary>
     public int VerticalRadius { get; set; } = 4;
+
+    /// <summary>
+    /// Experimental frame budget (default <b>0 = off</b>; live). With a value (for example 4) the node releases what it hands to the renderer's upload per frame in
+    /// units (a parent's hide with its children's shows, a new chunk, a replacement mesh), nearest first, as many as half of this budget allows at the measured
+    /// cost per vertex (at least one), parks refinements that only add detail under an already displayed coarser chunk, and shortens the catch-up collider building to
+    /// a fifth. What waits keeps the coarser chunk on screen, so no hole opens. Measured (docs/streaming.md "Frame budget"): about 5 % less node time at 50 m/s
+    /// in an optimized build, but worse at 300 m/s (the backlog it creates costs more than it saves), so it is off. See <see cref="AdaptiveDetail"/> for what works at speed.
+    /// </summary>
+    public double FrameBudgetMs { get; set; }
 
     /// <summary>Main-thread milliseconds one residency update may use (default 1.5; 0 = unlimited). Read by <see cref="Start"/>; ignored with explicit options.</summary>
     public float UpdateBudgetMs { get; set; } = 1.5f;
@@ -416,6 +428,18 @@ public partial class VoxelTerrain : Node3D
         }
         _lastFocus = focusLocal;
         _haveLastFocus = true;
+        // what the last frame's pre-draw upload cost per vertex handed to it, then this frame's budget in vertices
+        long pt = ChunkRenderer.PreDrawTicksTotal;
+        double preMs = (pt - _lastPreTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+        _lastPreTicks = pt;
+        if (_loaded && _lastApplyVerts >= 3000 && preMs > 0.02)
+        {
+            double c = preMs / _lastApplyVerts;
+            _msPerVertex = _msPerVertex <= 0 ? c : _msPerVertex * 0.9 + c * 0.1;
+        }
+        _lastApplyVerts = 0;
+        res.DisplayBudget = !_loaded || FrameBudgetMs <= 0 ? int.MaxValue
+            : (int)Math.Clamp(FrameBudgetMs * 0.5 / (_msPerVertex > 0 ? _msPerVertex : 0.00006), 8000, 4_000_000);
         long t1 = VoxelKitStats.Now();
         res.Update(focusLocal.ToNumerics(), _velocity.ToNumerics(), dt);
         _updates++;
@@ -426,6 +450,7 @@ public partial class VoxelTerrain : Node3D
         var events = res.Events;
         if (events.Count > 0)
         {
+            _lastApplyVerts = res.DisplayCost;
             render.ApplyEvents(events, atomic: _loaded);
             QueueColliders(events, colliders);
         }
@@ -445,7 +470,8 @@ public partial class VoxelTerrain : Node3D
             colliders.Apply(Math.Max(1, MaxCollidersPerFrame), camChunk, xf, _doneScratch);
             if (colliders.PendingCount > 8 * Math.Max(1, MaxCollidersPerFrame))
             {
-                long deadline = System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency * 3 / 2000;
+                double catchUpMs = FrameBudgetMs > 0 ? Math.Max(0.4, FrameBudgetMs * 0.2) : 1.5;
+                long deadline = System.Diagnostics.Stopwatch.GetTimestamp() + (long)(catchUpMs * System.Diagnostics.Stopwatch.Frequency / 1000.0);
                 colliders.Apply(int.MaxValue, deadline, camChunk, xf, _doneScratch);
             }
         }

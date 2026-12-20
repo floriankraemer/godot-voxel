@@ -495,11 +495,16 @@ internal sealed class ChunkRenderer
 
     /// <summary>Re-uploads dirty regions, oldest first, within the frame budget. Runs on the main thread after every
     /// node's _Process and before the frame is drawn. Does nothing (and allocates nothing) when no region is dirty.</summary>
+    /// <summary>Stopwatch ticks spent in the pre-draw upload of every renderer so far (main thread; the streaming node differences it per frame to learn what an upload costs).</summary>
+    internal static long PreDrawTicksTotal;
+
     private void OnFramePreDraw()
     {
         long statT0 = VoxelKitStats.Now();
         long aa = statT0 != 0 ? GC.GetAllocatedBytesForCurrentThread() : 0;
+        long pd0 = Stopwatch.GetTimestamp();
         PreDraw();
+        PreDrawTicksTotal += Stopwatch.GetTimestamp() - pd0;
         if (statT0 != 0) VoxelKitStats.TerrainAllocPre += GC.GetAllocatedBytesForCurrentThread() - aa;
         if (statT0 != 0) { VoxelKitStats.TerrainPreDrawTicks += VoxelKitStats.Since(statT0); VoxelKitStats.LastPreDrawEndTs = Stopwatch.GetTimestamp(); }
     }

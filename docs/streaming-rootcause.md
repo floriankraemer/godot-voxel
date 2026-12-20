@@ -430,7 +430,7 @@ In this order; each step is measured with the stream harness in both builds, and
    decide the default `T` and what collision at speed should do.
 3. **Closed chunk meshes for streaming** (cause 3). **DONE, adopted** after the screenshot check (docs/streaming.md "Closed chunk meshes"); the AO-refreshing re-meshes stay (same geometry, texture write), so the gain is -10 to -20 % node time, less than the experiment. Removes the seam and neighbour re-meshes, the seam work in the layout
    scan and the neighbour bumps; add the occupancy-only refresh.
-4. **Swap units and one frame budget** (cause 4), with deferred evictions and an incremental layout diff (cause 5). This
+4. **Swap units and one frame budget** (cause 4) **DONE except as a default**: incremental layout diff and deferred evictions are in and on (-23 % / -49 % residency update avg / p99 in Debug); the swap-unit budget exists (`DisplayBudget`, `FrameBudgetMs`) but did not pay (docs/streaming.md "Incremental layout diff, deferred evictions, frame budget"), so it is off, with deferred evictions and an incremental layout diff (cause 5). This
    is what bounds p99 and max.
 5. **Array pooling by size class** (cause 7), to remove the collections that set every max frame.
 6. **Optimized add-on code for editor runs** (cause 2 b), if games are expected to hit the targets when run from the

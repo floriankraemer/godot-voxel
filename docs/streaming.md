@@ -451,6 +451,25 @@ Replacement shows fell from 27 100 to 2 500 per flight and chunk shows to half; 
 
 Holes: the 300 m/s optimized runs without adaptive detail show holes in some runs, with open and closed meshes alike (14 to 127 samples of 25 700); every one is a wanted level-8 chunk at the 4 km probe ring whose record is `Installed` (loaded, not meshed or shown yet): chunks entering the outermost level for the first time, which nothing covers. The harness now prints these (`hole samples by wanted level, state of its record and distance`). With adaptive detail on: 0.
 
+### Incremental layout diff, deferred evictions, frame budget (measured)
+
+Root causes 4 and 5 in [streaming-rootcause.md](streaming-rootcause.md).
+
+**Incremental layout diff** (`ResidencyManager.ScheduleLayout`, `BuildWork`, `RunLayoutCore`; always on). Per level the manager keeps the wanted set its records were last reconciled with (box and hole) and the one the layout asks for now. A recentre queues only the differences as boxes: the slabs that entered or left the box, the slabs that entered or left the hole, and a one-cell ring around them for the seam masks. Each cell is brought in line by `ReconcileCell` (create, wake, make unwanted, queue for eviction). The old diff scanned all 2 048 cells of the level and then walked every record of it. A diff restarted by a new recentre keeps the boxes of the unfinished one (cells it already touched for a target that is gone); switching a level off (adaptive detail) is the same diff against an empty box. Test: `IncrementalLayoutDiff_ReachesTheExactDisplaySet_AfterRandomMovesAndTeleports` (random moves with restarts, teleports, adaptive and closed variants: the settled display set equals the layout's, nothing resident outside the boxes).
+
+**Deferred evictions.** A chunk that leaves the display outside its box is queued and evicted with the time the update has left (floor of 16 + a quarter of the backlog per update) instead of inside the swap; this is what the earlier `evictcap48` experiment could not do, because the diff walked the whole backlog.
+
+Stream harness, seams on, closed meshes, no adaptive detail, node avg / p99 / max ms (Debug: residency update avg / p99 in brackets; the optimized p99 is from `--csv` of the same run):
+
+| | before | after |
+|---|---|---|
+| Debug, 50 m/s | 4.94 / 12.95 / 29.54 (residency 2.39 / 6.12) | 5.31 / 10.89 / 39.19 (residency 1.87 / 3.27) |
+| optimized, 50 m/s | 3.32 / 7.53 / 45.88 | 2.89 / 5.75 / 38.53 |
+
+(The Debug node average does not fall by the residency saving because the streamer now keeps up better and the renderer gets more to upload.) Layout phase optimized at 50 m/s: 0.20 ms avg (p99+ frames 0.38).
+
+**Frame budget (`ResidencyManager.DisplayBudget`, `VoxelTerrain.FrameBudgetMs`, default off).** `DisplayBudget` caps the vertices of new meshes one `Update` puts into the event list: the work is released in units (a parent's hide with its children's shows, a chunk newly shown, a replacement mesh of a displayed chunk), nearest first, at least one unit per update, and what does not fit waits with the parent still displayed. Chunks that fill space nothing displays are never held back (a first version that did showed 1 200 holes at 300 m/s). Refinements that only add detail under a displayed coarser chunk are parked (up to 192) when the budget of the update is spent. The node derives the budget from the measured pre-draw cost per vertex and shortens the catch-up collider build. Tests: `DisplayBudget_*` (no hole, no overlap, bounded shows per update). Measured, optimized: 50 m/s 2.75 / 5.42 / 38.4 with the budget against 2.89 / 5.75 / 38.5 without (about -5 %); **300 m/s 3.75 / 10.08 against 2.94 / 6.84, with 950 MB allocated instead of 209 MB** (the backlog of parked meshes and held replacements drains the mesh buffer pool and every parked unit is scanned again each frame), and in a Debug build at 50 m/s a stall of 800 ms in `FreeRid` appeared in two runs. So the budget is off by default (`FrameBudgetMs` 0); the Core option stays for callers that want bounded events per update and is covered by tests. Adaptive detail is what bounds the work at speed.
+
 ### Frame-time round 3 (what was tried, what was kept)
 
 Node main-thread ms (incl. pre-draw), median of 3, 30 s, same machine as above, after merging the LOD seam walls:
