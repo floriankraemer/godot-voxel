@@ -71,6 +71,8 @@ internal sealed class ChunkRenderer
     private static Shader? _aoShader;
     /// <summary>Shader-AO mode: CPU source of one region's occupancy texture, shared (the image copies it).</summary>
     private static byte[]? _aoScratch;
+    /// <summary>Shader-AO mode: the image the occupancy textures are made and updated from (see <see cref="UpdateAo"/>).</summary>
+    private static Image? _aoImage;
     /// <summary>Uniforms copied from <see cref="Conversions.SharedMaterial"/> when a region material is created.</summary>
     private static readonly StringName[] SharedParams = { "variation", "ao_albedo" };
 
@@ -238,11 +240,14 @@ internal sealed class ChunkRenderer
         foreach (var c in r.Chunks) { vc += c.VertexCount; ic += c.IndexCount; }
         if (vc == 0 || ic == 0)
         {
+            DebugHashes?.Remove(r.Key);
             FreeRids(r);
             _regions.Remove(r.Key);
             return;
         }
 
+        // Test hook: a canonical chunk order, so that the bytes do not depend on the order the workers finished in.
+        if (DebugHashes != null) r.Chunks.Sort((a, b) => (a.Oz, a.Oy, a.Ox).CompareTo((b.Oz, b.Oy, b.Ox)));
         bool fresh = !r.Mesh.IsValid;
         if (fresh) r.Mesh = RenderingServer.MeshCreate();
         else RenderingServer.MeshClear(r.Mesh);
@@ -253,8 +258,13 @@ internal sealed class ChunkRenderer
             var surface = RegionSurface.Encode(r.Chunks, vc, ic, _voxelSize);
             RegionStats.EncodeTicks += Stopwatch.GetTimestamp() - te;
             RegionSurface.VerifyIfDue(r.Chunks, vc, ic, _voxelSize, surface);
-            if (RegionSurface.FastPath) RenderingServer.MeshAddSurface(r.Mesh, surface);
-            else RenderingServer.MeshAddSurfaceFromArrays(r.Mesh, RenderingServer.PrimitiveType.Triangles, RegionSurface.BuildArrays(r.Chunks, vc, ic, _voxelSize));
+            if (DebugHashes != null && RegionSurface.FastPath) DebugHashes[r.Key] = HashSurface(surface);
+            if (RegionSurface.FastPath) { RenderingServer.MeshAddSurface(r.Mesh, surface); RegionSurface.ReleaseSurface(); }
+            else
+            {
+                RegionSurface.ReleaseSurface();
+                RenderingServer.MeshAddSurfaceFromArrays(r.Mesh, RenderingServer.PrimitiveType.Triangles, RegionSurface.BuildArrays(r.Chunks, vc, ic, _voxelSize));
+            }
         }
         else
         {
@@ -277,6 +287,37 @@ internal sealed class ChunkRenderer
 
     private Transform3D RegionTransform(Region r)
         => ChunkTransform(new Int3(r.Key.X * RegionSize, r.Key.Y * RegionSize, r.Key.Z * RegionSize), _xf, _voxelSize);
+
+    /// <summary>Test hook (perf harness): when not null, the hash of the last surface uploaded for every region through
+    /// the direct encoding. Used to prove that two builds of the library upload the same bytes. Null in normal use.</summary>
+    internal static Dictionary<Int3, ulong>? DebugHashes;
+
+    /// <summary>Order-independent fold of <see cref="DebugHashes"/> (0 when the hook is off).</summary>
+    internal static ulong DebugFinalHash()
+    {
+        ulong sum = 0;
+        if (DebugHashes == null) return 0;
+        foreach (var kv in DebugHashes)
+        {
+            ulong h = kv.Value ^ ((ulong)(uint)kv.Key.X * 0x9E3779B97F4A7C15UL) ^ ((ulong)(uint)kv.Key.Y * 0xC2B2AE3D27D4EB4FUL) ^ ((ulong)(uint)kv.Key.Z * 0x165667B19E3779F9UL);
+            sum += h * 0xFF51AFD7ED558CCDUL;
+        }
+        return sum;
+    }
+
+    private static ulong HashSurface(Godot.Collections.Dictionary s)
+    {
+        ulong h = 14695981039346656037UL;
+        h = (h ^ (ulong)s["format"].AsInt64()) * 1099511628211UL;
+        h = (h ^ (ulong)s["vertex_count"].AsInt32()) * 1099511628211UL;
+        h = (h ^ (ulong)s["index_count"].AsInt32()) * 1099511628211UL;
+        foreach (string key in new[] { "vertex_data", "attribute_data", "index_data" })
+            foreach (byte b in s[key].AsByteArray()) h = (h ^ b) * 1099511628211UL;
+        var a = s["aabb"].AsAabb();
+        foreach (float f in new[] { a.Position.X, a.Position.Y, a.Position.Z, a.Size.X, a.Size.Y, a.Size.Z })
+            h = (h ^ BitConverter.SingleToUInt32Bits(f)) * 1099511628211UL;
+        return h;
+    }
 
     private static void FreeRids(Region r)
     {
@@ -313,7 +354,18 @@ internal sealed class ChunkRenderer
             }
         }
 
-        var image = Image.CreateFromData(width, height, false, Image.Format.R8, buf);
+        if (DebugHashes != null)
+        {
+            ulong h = 14695981039346656037UL;
+            foreach (byte b in buf) h = (h ^ b) * 1099511628211UL;
+            DebugHashes.TryGetValue(r.Key, out ulong prev);
+            DebugHashes[r.Key] = prev ^ h;
+        }
+        // One image object for all regions: SetData replaces its contents (the server copies them), so a rebuild does not
+        // allocate a managed Image. The span overload makes the one native copy the API needs.
+        var image = _aoImage;
+        if (image == null || !GodotObject.IsInstanceValid(image)) _aoImage = image = new Image();
+        image.SetData(width, height, false, Image.Format.R8, buf.AsSpan(0, width * height));
         if (!r.AoTexture.IsValid)
         {
             r.AoTexture = RenderingServer.Texture2DCreate(image);

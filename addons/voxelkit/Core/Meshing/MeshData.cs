@@ -49,6 +49,27 @@ public sealed class MeshData
     /// <summary>True when <see cref="Occupancy"/> belongs to this result.</summary>
     public bool HasOccupancy;
 
+    // ---- Packed render form (opt-in, see MeshScheduler.PackRender). Everything below is filled by PackRender and
+    // ignored by every other consumer; the arrays above are filled as always.
+
+    /// <summary>True when the packed fields below belong to this result (<see cref="PackRender"/> ran for it).</summary>
+    public bool HasPacked;
+    /// <summary>Voxel edge the packed form was computed with.</summary>
+    public float PackedVoxelSize;
+    /// <summary>Per vertex: x | y &lt;&lt; 8 | z &lt;&lt; 16 | axis &lt;&lt; 24; x, y, z are whole voxels (0..255) and
+    /// axis 0..5 = +X, -X, +Y, -Y, +Z, -Z. Longer than <see cref="VertexCount"/> is possible; use the count.</summary>
+    public uint[]? PackedPosNrm;
+    /// <summary>Per vertex: index into <see cref="PackedMatTable"/>.</summary>
+    public ushort[]? PackedMat;
+    /// <summary>Distinct (emission, roughness, metallic) triples of the result, in first-use order.</summary>
+    public Vector3[] PackedMatTable = new Vector3[4];
+    /// <summary>Valid entries in <see cref="PackedMatTable"/>.</summary>
+    public int PackedMatCount;
+    /// <summary>Bounds of the vertices in whole voxels, relative to the min corner of the meshed box.</summary>
+    public int PackedMinX, PackedMinY, PackedMinZ, PackedMaxX, PackedMaxY, PackedMaxZ;
+    /// <summary>True when a vertex was not on the voxel grid (or outside 0..255) and was snapped.</summary>
+    public bool PackedOffGrid;
+
     /// <summary>Valid entries in the per-vertex arrays.</summary>
     public int VertexCount;
     /// <summary>Valid entries in <see cref="Indices"/> (a multiple of 3).</summary>
@@ -69,6 +90,7 @@ public sealed class MeshData
         IndexCount = 0;
         CollisionVertexCount = 0;
         HasOccupancy = false;
+        HasPacked = false;
     }
 
     /// <summary>Grows the per-vertex arrays to hold at least <paramref name="vertices"/> entries, keeping contents.</summary>
@@ -95,5 +117,77 @@ public sealed class MeshData
     {
         if (CollisionTris.Length >= vertices) return;
         Array.Resize(ref CollisionTris, Math.Max(vertices, Math.Max(384, CollisionTris.Length * 2)));
+    }
+
+    /// <summary>
+    /// Fills the packed render form (<see cref="PackedPosNrm"/> and the other Packed fields) from the vertex arrays:
+    /// positions rounded to whole voxels, the normal reduced to one of six axes, material parameters deduplicated
+    /// into a small table, and the vertex bounds. Reuses the packed arrays when they fit (not more than about twice
+    /// as big as needed), otherwise allocates new ones. Safe on any thread that owns this instance.
+    /// </summary>
+    /// <param name="voxelSize">Voxel edge in metres, the value the mesh was built with.</param>
+    public void PackRender(float voxelSize)
+    {
+        int n = VertexCount;
+        if (PackedPosNrm == null || PackedPosNrm.Length < n || PackedPosNrm.Length > 2 * n + 256)
+            PackedPosNrm = new uint[n + (n >> 3) + 16];
+        if (PackedMat == null || PackedMat.Length < n || PackedMat.Length > 2 * n + 256)
+            PackedMat = new ushort[n + (n >> 3) + 16];
+        PackedMatCount = 0;
+        PackedVoxelSize = voxelSize;
+
+        float inv = 1f / voxelSize;
+        int minX = int.MaxValue, minY = int.MaxValue, minZ = int.MaxValue, maxX = int.MinValue, maxY = int.MinValue, maxZ = int.MinValue;
+        var pos = Positions;
+        var nrm = Normals;
+        var par = Params;
+        var met = Metallic;
+        var pn = PackedPosNrm;
+        var mat = PackedMat;
+        float lastE = float.NaN, lastR = float.NaN, lastM = float.NaN;
+        int lastIdx = 0;
+        bool bad = false;
+        for (int i = 0; i < n; i++)
+        {
+            Vector3 p = pos[i];
+            int x = (int)MathF.Round(p.X * inv), y = (int)MathF.Round(p.Y * inv), z = (int)MathF.Round(p.Z * inv);
+            if ((uint)x > 255 || (uint)y > 255 || (uint)z > 255 || MathF.Abs(x * voxelSize - p.X) > 1e-4f
+                || MathF.Abs(y * voxelSize - p.Y) > 1e-4f || MathF.Abs(z * voxelSize - p.Z) > 1e-4f)
+            {
+                bad = true;
+                x = Math.Clamp(x, 0, 255); y = Math.Clamp(y, 0, 255); z = Math.Clamp(z, 0, 255);
+            }
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+            if (z < minZ) minZ = z;
+            if (z > maxZ) maxZ = z;
+
+            Vector3 q = nrm[i];
+            uint axis = q.X > 0.5f ? 0u : q.X < -0.5f ? 1u : q.Y > 0.5f ? 2u : q.Y < -0.5f ? 3u : q.Z > 0.5f ? 4u : 5u;
+            pn[i] = (uint)x | (uint)y << 8 | (uint)z << 16 | axis << 24;
+
+            float e = par[i].X, r = par[i].Y, m = met[i];
+            if (e != lastE || r != lastR || m != lastM)
+            {
+                lastIdx = FindOrAddMaterial(e, r, m);
+                lastE = e; lastR = r; lastM = m;
+            }
+            mat[i] = (ushort)lastIdx;
+        }
+        PackedMinX = minX; PackedMinY = minY; PackedMinZ = minZ; PackedMaxX = maxX; PackedMaxY = maxY; PackedMaxZ = maxZ;
+        PackedOffGrid = bad;
+        HasPacked = true;
+    }
+
+    private int FindOrAddMaterial(float e, float r, float m)
+    {
+        var t = PackedMatTable;
+        for (int i = 0; i < PackedMatCount; i++)
+            if (t[i].X == e && t[i].Y == r && t[i].Z == m) return i;
+        if (PackedMatCount == t.Length) Array.Resize(ref PackedMatTable, t.Length * 2);
+        PackedMatTable[PackedMatCount] = new Vector3(e, r, m);
+        return PackedMatCount++;
     }
 }

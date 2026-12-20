@@ -122,10 +122,22 @@ byte alpha = GreedyMesher.AoLevelToByte(2);  // 204; levels 0..3 map to 102, 153
 | `CollisionTris` | `CollisionVertexCount` | Collision triangles, three vertices each. |
 | `Occupancy`, `HasOccupancy` | — | Shader-AO data. Filled only by the scheduler in shader-AO mode. |
 
+| `HasPacked`, `PackedPosNrm`, `PackedMat`, `PackedMatTable`, `PackedMin*`/`PackedMax*` | `VertexCount` | Opt-in packed render form (see below). Not filled unless asked for. |
+
 Reuse a `MeshData` to avoid allocation. `Clear()` sets the counts to zero and keeps the arrays.
 
 Ownership: a `MeshData` you create is yours. One that you take from `MeshScheduler.TryTakeResult` belongs to you
 until you give it back with `MeshScheduler.Return`. Do not use it afterwards.
+
+### Packed render form
+
+`MeshData.PackRender(voxelSize)` fills a compact form that a renderer can take without per-vertex work: positions rounded
+to whole voxels and the dominant normal axis packed into one `uint` per vertex (`PackedPosNrm`), a per-vertex index into a
+small table of distinct (emission, roughness, metallic) triples (`PackedMat`, `PackedMatTable`, `PackedMatCount`), and the
+vertex bounds in voxels. `PackedOffGrid` reports vertices that were not on the voxel grid and were snapped. The ordinary
+arrays are not changed. Set `MeshScheduler.PackRender = true` (default false, before the first `Request`) to have the
+workers do it for every non-empty result, so `HasPacked` is true on what `TryTakeResult` gives. `VoxelWorld` turns it on.
+A consumer that takes the packed arrays may swap them for its own; after that `HasPacked` is false again.
 
 ## `MeshScheduler`
 
