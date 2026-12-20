@@ -348,32 +348,31 @@ public class MeshSchedulerTests
     }
 
     [Fact]
-    public void Dispose_StopsTheWorkers_IgnoresLaterRequests_AndIsIdempotent()
+    public async Task Dispose_StopsTheWorkers_IgnoresLaterRequests_AndIsIdempotent()
     {
         var v = VolumeWithOneVoxelPerChunk(3, 3, 3);
         var s = new MeshScheduler(v, Pal, 1f, 3);
         foreach (var c in v.NonEmptyChunks().ToList()) s.Request(c, 0);
 
-        var dispose = Task.Run(s.Dispose);
-        Assert.True(dispose.Wait(10000), "Dispose did not return: a worker is stuck");
+        Assert.True(await CompletesWithin(Task.Run(s.Dispose), 10000), "Dispose did not return: a worker is stuck");
 
         int pendingAfter = s.Pending;
         s.Request(new Int3(0, 0, 0), 0);
         Assert.Equal(pendingAfter, s.Pending);
 
-        Assert.True(Task.Run(s.Dispose).Wait(10000));   // second call is harmless
+        Assert.True(await CompletesWithin(Task.Run(s.Dispose), 10000));   // second call is harmless
         Thread.Sleep(50);
         Assert.Equal(pendingAfter, s.Pending);          // nothing runs any more
     }
 
     [Fact]
-    public void Dispose_WhileWorkersAreBlockedByBackPressure_DoesNotHang()
+    public async Task Dispose_WhileWorkersAreBlockedByBackPressure_DoesNotHang()
     {
         var v = VolumeWithOneVoxelPerChunk(10, 10, 1);
         var s = new MeshScheduler(v, Pal, 1f, 2);
         for (int i = 0; i < 100; i++) s.Request(new Int3(i % 10, i / 10, 0), i);   // more than ReadyMeshLimit, none taken
         Thread.Sleep(100);
-        Assert.True(Task.Run(s.Dispose).Wait(10000), "Dispose hung while workers waited for the consumer");
+        Assert.True(await CompletesWithin(Task.Run(s.Dispose), 10000), "Dispose hung while workers waited for the consumer");
     }
 
     [Fact]
@@ -450,7 +449,7 @@ public class MeshSchedulerTests
     }
 
     [Fact]
-    public void Reprioritize_ConcurrentWithRequestsAndCompletion_LosesAndDuplicatesNothing()
+    public async Task Reprioritize_ConcurrentWithRequestsAndCompletion_LosesAndDuplicatesNothing()
     {
         var v = VolumeWithOneVoxelPerChunk(6, 6, 6);
         using var s = new MeshScheduler(v, Pal, 1f, 3);
@@ -478,7 +477,15 @@ public class MeshSchedulerTests
             Assert.Equal(216, seen.Count);
         }
         cts.Cancel();
-        reprio.Wait();
+        await reprio;
         Assert.Equal(0, s.Pending);
+    }
+
+    /// <summary>True when <paramref name="t"/> finishes within <paramref name="ms"/> milliseconds (rethrows its exception).</summary>
+    private static async Task<bool> CompletesWithin(Task t, int ms)
+    {
+        if (await Task.WhenAny(t, Task.Delay(ms)) != t) return false;
+        await t;
+        return true;
     }
 }

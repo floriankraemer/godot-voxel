@@ -363,11 +363,11 @@ public class SparseVolumeTests
     }
 
     [Fact]
-    public void Prepare_OffThread_ThenInstallPrepared_EqualsInstallChunk()
+    public async Task Prepare_OffThread_ThenInstallPrepared_EqualsInstallChunk()
     {
         var data = new byte[32768];
         for (int i = 0; i < data.Length; i++) data[i] = (byte)(i % 7 == 0 ? 3 : i % 5 == 0 ? 2 : 0);
-        var prep = Task.Run(() => SparseVolume.Prepare(data)).Result;
+        var prep = await Task.Run(() => SparseVolume.Prepare(data));
         var a = new SparseVolume();
         var b = new SparseVolume();
         a.InstallPrepared(new Int3(1, 2, 3), prep);
