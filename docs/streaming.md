@@ -429,6 +429,11 @@ occupancy-texture time, the eight worst frames with their parts), `--alloc-types
 `--coarse-shift=N` (`CoarseRegionShift`), `--opt=name=value` (workers, genworkers, genjobs, installs, meshreq, lead, maxlead, budget, wait: the
 node's own defaults with that one changed), `--gc-lowlat`.
 
+Catch-up, memory and render-cost runs (see [Measured](#measured)): `--teleport` (settle, jump 199 m, settle, jump 5 029 m: time to hole-free ground and to full detail, node and frame ms and holes during
+the catch-up), `--soak` with `--loop=R` (circle radius in metres, default 700; `--loop=0` flies straight), `--seconds=N` (default 180 with `--soak`) and `--soak-gc` (a full collection every 15 s for the live heap): samples every 3 s
+resident chunks per level, `SparseVolume` payload, buffer-pool and size-class pool counters, render chunks and regions, managed heap, working set, private bytes and the rendering server's memory,
+and prints first-30-s / last-30-s / max per metric; `--drawcalls` (a settled terrain: draw calls, primitives and GPU render time with each level hidden in turn, over four camera yaws).
+
 Measured on the dev machine (16 cores, Debug build as Godot makes it, minimized window capped at about 60 fps, default settings, 8 cm voxels,
 9 levels, hills of 130 m), median of 3 runs of 30 s each:
 
@@ -481,6 +486,70 @@ colliders 1.2 ms at 50 m/s (Jolt's BVH build, 5 to 7 builds per frame).
 3 to 5 ms residency, 2 to 3 ms colliders and 5 to 8 ms pre-draw at once). Frame max at 50 m/s (41 ms) is one blocking gen2 collection per run,
 caused by the allocation that remains (about 3 MB/s: chunk copies growing until the pools are warm, and at 300 m/s 75 MB per 30 s inside the
 residency update). About 0 gen0 collections after warm-up is not reached: 1 to 2 in the last 20 s (was 9 to 13).
+
+### Measured
+
+All numbers of this section: the dev machine (16 cores, Windows), `tools/perf/run-perf.sh` (window minimized at 640x360, vsync off, about 60 fps cap), the demo terrain (8 cm voxels, 9 levels,
+hills of 130 m), single 30 s runs unless stated. **Another Godot process (a game) was running on the machine during every run**, so absolute values carry a few tenths of a millisecond of noise and the
+rare spikes in the max columns are partly that. "Debug" is the assembly as Godot builds it for the editor, "optimized" is `OPT=1` (what an export runs). Node ms = main-thread time of the `VoxelTerrain`
+including the pre-draw upload (avg / p99 / max). Holes are the harness's wanted-but-not-displayed ground samples.
+
+**Flight** (`--scene=stream --speed=S --adaptive=0|1`; closed chunks and seams on, the node's defaults):
+
+| Build | Speed | Adaptive | Node ms avg / p99 / max | Frame ms p99 / max | Holes | Finest level shown |
+|---|---|---|---|---|---|---|
+| Debug | 50 m/s | off | 5.38 / 11.56 / 18.43 | 18.8 / 23.5 | 0 of 25 862 | 0 |
+| Debug | 50 m/s | on | 1.20 / 5.80 / 8.96 | 17.8 / 18.8 | 0 of 25 862 | 2 |
+| Debug | 300 m/s | off | 4.92 / 12.50 / 23.94 | 18.9 / 25.9 | 0 of 25 822 | 0 (levels 0 to 2 stay empty while flying) |
+| Debug | 300 m/s | on | 0.83 / 6.32 / 13.03 | 17.6 / 19.2 | 0 of 25 857 | 5 |
+| optimized | 50 m/s | off | 2.81 / 5.60 / 23.36 | 18.4 / 26.2 | 0 of 25 654 | 0 |
+| optimized | 50 m/s | on | 0.49 / 2.67 / 9.85 | 17.9 / 24.1 | 0 of 25 910 | 2 |
+| optimized | 300 m/s | off | 2.95 / 7.15 / 12.11 | 19.1 / 23.0 | 201 to 516 of about 25 600 (4 runs) (1) | 0 (levels 0 and 1 empty, level 2 at 0.37) |
+| optimized | 300 m/s | on | 0.33 / 2.61 / 11.55 | 17.4 / 18.6 | 0 of 25 914 | 5 |
+
+No frame over 33 ms in any run. After the camera stops, levels 0 to 2 are back within 1 s (Debug, 300 m/s non-adaptive) to 5.7 s (optimized, 300 m/s non-adaptive, a slower recovery because the queues were
+longer), and with adaptive detail levels 0 and 1 (50 m/s) or 0 to 3 (300 m/s) fill in 1.1 to 1.8 s. (1) The optimized 300 m/s non-adaptive runs have 0.8 to 2 % holes: far chunks of levels 6 to 8 (1 to 4 km
+ahead) that are installed and wait to be meshed while the camera crosses a level 8 chunk (655 m) every 2.2 s. The Debug build had none in two runs, and the optimized 100 m/s run has none. Adaptive detail
+removes them. Not investigated further.
+
+**Teleport** (`--scene=stream --teleport`, new): the harness settles at A, jumps the focus 199 m (190, 60), settles, then jumps 5 029 m (4 800, 1 500), settles. "Hole-free ground" is the first probe set
+(24 rays, 10 m to 4 km, every second frame) in which no wanted ground sample lacks a displayed chunk of any level; "full detail" is the first one at which the residency is settled, the finest level is
+shown again and no hole is left. Holes right after a teleport are expected: they are the coarse levels still loading. Times are from the jump, node ms is the main thread over the catch-up window.
+Two runs per cell range, adaptive off and on gave the same values (a jump of more than 2 000 m/s is not a speed: velocity is zeroed, so the finest level is never lifted).
+
+| Build | Jump | Hole-free ground | Full detail | Node ms avg / p99 / max in the window | Frame ms max | Probe sets with holes |
+|---|---|---|---|---|---|---|
+| Debug | 199 m | 66 to 67 ms | 1.76 to 1.80 s | 3.0 / 14.2 to 15.8 / 21.5 to 22.4 | 24 to 26 | 0 of 53 |
+| Debug | 5 029 m | 0.97 to 1.00 s | 2.19 to 2.23 s | 4.4 to 4.8 / 18.3 to 22.2 / 71.7 to 78.4 | 78 to 88 | 27 to 28 of 63 to 64 (66 to 968 ms after the jump, up to 42 of about 215 samples) |
+| optimized | 199 m | 67 ms | 1.63 s | 1.6 / 13.6 to 13.8 / 13.6 to 13.8 | 21 | 0 of 48 |
+| optimized | 5 029 m | 0.90 to 0.97 s | 1.76 to 1.82 s | 2.3 to 2.4 / 9.8 to 10.2 / 40.6 to 42.0 | 47 to 49 | 25 to 27 of 51 to 53 (66 to 934 ms) |
+
+After a 199 m jump the level 0 box (about 41 m wide) is empty at the target, but level 1 and up already show the ground, so there are no holes: the finest detail arrives 1.6 to 1.8 s later. After a 5 km
+jump nothing is resident, so the sky-line shows after about 1 s and the full detail after 1.8 to 2.2 s. The worst main-thread frame of the 5 km jump (40 to 78 ms) is the frame in which the layout recentres
+every level at once and the first mesh results arrive; hide it behind a fade or a loading frame if it matters. GC during the window: 4 to 5 gen0 and one gen2 collection (10 to 14 ms of pause) for the 5 km jump.
+
+**Memory plateau** (`--scene=stream --soak [--loop=R|0] [--soak-gc] --seconds=N`, new): a 50 m/s flight on a circle of 700 m radius (a lap takes 88 s), optimized build, one sample every 3 s; "first 30 s"
+and "last 30 s" are the means of the samples in those windows, 300 s run with a full collection every 15 s for the live heap:
+
+| | start (settled) | first 30 s | last 30 s | max | last / first |
+|---|---|---|---|---|---|
+| resident chunks, all levels | 16 384 | 17 460 | 17 976 | 18 224 | 1.03 |
+| chunk payload (`SparseVolume`) | 75 MB | 89 MB | 95 MB | 99 MB | 1.06 |
+| live managed heap (after a full collection) | 165 MB | 193 MB | 254 MB | 255 MB | 1.32 |
+| managed heap, uncollected (`GC.GetTotalMemory(false)`) | 165 MB | 217 MB | 261 MB | 267 MB | 1.20 |
+| GC committed memory | | 236 MB | 335 MB | 344 MB | 1.42 |
+| process working set | 864 MB | 923 MB | 1 010 MB | 1 016 MB | 1.09 |
+| process private bytes | | 1 306 MB | 1 378 MB | 1 397 MB | 1.06 |
+
+The resident count rises 11 % in the first 30 s (a moving focus keeps the hysteresis margin of every level resident, 16 384 settled to about 18 000) and is flat after that (max 18 224, 11.2 % above settled).
+Payload follows it. Per level, resident and displayed chunks are within 3 % between the first and last 30 s. Render side: 2 706 to 2 762 chunks with geometry in 644 to 669 regions, video memory
+204 to 212 MB, buffer memory 65 MB, colliders 285 to 273. The managed heap is the part that keeps moving: the live heap (after a full collection) rose from 165 to 244 MB in the first 60 s and then
+creeps by about 0.05 MB/s (11 MB in the last 225 s of the 300 s loop). The pool counters are flat after about 100 s (the buffer pool has created 2 594 32 KB arrays in total over 180 s and reused
+457 000; the size-class pools allocated 822 / 6 648 / 3 324 arrays of `Vector3` / `uint` / `ushort` and then stopped), and the working set peaks at 75 s (1 015 MB) and then decreases slightly, so
+nothing grows per chunk or per frame, but the residual creep of the live heap was **not attributed** (candidates: pools still filling towards their caps, caches in the demo generator, JIT data).
+A straight 360 s flight (18 km, optimized) behaves the same: resident 17 453 to 18 206 (max 18 432), payload 87 to 95 MB (max 102), live heap 164 MB at the start, 280 MB at 105 s, 295 MB at 360 s (again
+about 0.06 MB/s after the first two minutes), working set 919 to 1 068 MB (1 043 MB at 105 s to 1 069 MB at 345 s). Two 180 s runs of the other variants agree (optimized straight and Debug loop:
+resident ratio last/first 1.04 and 1.03, payload 1.10 and 1.04). At about 3 MB per minute of unexplained creep a multi-hour session would add a few hundred MB; a soak of that length has not been run.
 
 ### Adaptive detail (measured)
 

@@ -164,6 +164,56 @@ Details belong in the implementation plan. This is the shape.
 **Tier 3: experimental GPU far field.** Either a compute ray march over a 64-tree built from LOD data, or a
 Voxy-style indirect-draw path. It is a separate, clearly experimental module, and the CPU path stays the default.
 
+### Status (2026-12-20)
+
+**Tier 1 is done** (see [performance.md](performance.md)). **Phase 2 (tier 2) is done**: opt-in streaming and LOD for unbounded worlds, shipped as the `VoxelTerrain` node
+and the Core streaming types. Numbers: [streaming.md](streaming.md#measured).
+
+| Step | What shipped |
+| --- | --- |
+| 2.0 | `IChunkSource` seam: coordinate-keyed `MeshScheduler`, generic chunk loading, `Islands` with negative coordinates. |
+| 2.1 | `SparseVolume`: sparse unbounded chunk store, paletted and bit-packed payloads, uniform chunks without an array, lock-free reads. |
+| 2.2 | `IVoxelGenerator`, the SIMD `HeightmapGenerator`, generator bench. |
+| 2.3 | `ClipmapLayout` and `ResidencyManager` (9 levels, generator jobs, time-sliced `Update`, LOD downsample with the "at least 2 of 8" rule, velocity lead, aging queues); `ChunkRegionStore` for edited chunks. |
+| 2.4 | Unbounded edits and edit persistence (2.4a), the multi-level renderer (2.4b), the `VoxelTerrain` node with level-0 collision, carving, debris, cave culling window (2.4c). |
+| 2.5 | LOD seams: border walls between levels (crack test 114 k px to 0). |
+| 2.6 | Frame-time work on the node: pooled render copies and arrays, geometry-hash skip, LOD-0-only collision, `CoarseShaderAo`, the region-encoding fix, a root-cause analysis ([streaming-rootcause.md](streaming-rootcause.md)), `AdaptiveDetail`, closed chunk meshes, incremental layout diff with deferred evictions. Node main thread at 50 m/s: 8.1 to 4.2 ms avg in the first round, 0.5 ms avg with adaptive detail in an optimized build. |
+| 2.7 | Harness and docs: teleport, soak and draw-call runs, the measured tables. |
+| (extra) | Floating origin (`RebaseThreshold`, `OriginShifted`): worlds far from the origin without float precision loss. |
+
+(The step numbers 2.0 to 2.5 are the merge names in the history; 2.6 and 2.7 group the later work.)
+
+**Known limitations**
+- Level borders that move cause transient seam cracks: the seam walls follow a border one remesh behind, so 8 to 20 % of the frames of a flight have a few cracked pixels (crack test, `--scene=seams`).
+- When `AdaptiveDetail` lifts the finest level, there is no level-0 collision bubble: nothing collides at level 0, and edits and raycasts see only the finest level that is shown, until the focus slows down.
+- The Godot-side code (everything outside `addons/voxelkit/Core/`) is compiled as Debug when the game runs from the editor. The optimized numbers need an export, `Optimize` in the Debug configuration, or Core as its own assembly
+  ([performance.md](performance.md#running-from-the-editor-optimized-add-on-code)).
+- Streaming at 300 m/s without adaptive detail cannot keep levels 0 to 2 filled (they fill 1 to 6 s after stopping); with adaptive detail it is hole-free but coarse.
+- A teleport of several kilometres shows holes for about 0.9 s ([streaming.md](streaming.md#measured), "Teleport"); a game that jumps can hide it behind a fade.
+
+**Phase 3 gate (GPU far field): not warranted by the numbers.** The gate asked whether the far-field cost is dominated by draw calls or vertex count. `--scene=stream --drawcalls` hides one level at a
+time in a settled terrain (9 levels, 16 000 chunks displayed of which 2 636 have geometry, view out to about 5 km in each direction, `Far` 12 km, four camera yaws, mean of one frame per yaw; chunks / regions are those with geometry) and reads the renderer's counters:
+
+| Level | Chunks / regions | Draw calls | Primitives |
+| --- | --- | --- | --- |
+| 0 | 395 / 99 | 108 | 96 k |
+| 1 | 328 / 71 | 83 | 81 k |
+| 2 | 325 / 73 | 92 | 70 k |
+| 3 | 375 / 79 | 69 | 79 k |
+| 4 | 320 / 80 | 45 | 44 k |
+| 5 | 317 / 60 | 23 | 31 k |
+| 6 | 192 / 48 | 18 | 31 k |
+| 7 | 192 / 48 | 18 | 27 k |
+| 8 | 192 / 48 | 18 | 24 k |
+| all | 2 636 / 606 | 472 | 482 k |
+
+The whole 9-level scene is 472 draw calls and 482 k triangles, and the GPU render time of the viewport is 0.33 ms (0.26 to 0.48 over the four yaws; 640x360, dev machine, so this is the
+geometry and draw-call part, not fill rate). Levels 5 to 8, which are the far field (about 160 m to 5 km), are 77 draw calls and 113 k triangles together. Each extra level adds about 18 draw calls and 25 k
+triangles for twice the view distance. The cost that grows with the view is not drawing: it is generation and meshing on the workers (about 18 000 resident chunks, 90 to 100 MB of payload, a working set of
+about 1 GB) and the main-thread upload, and both are bounded by the clipmap (chunks per level are constant). A GPU far field would replace cheap draws with a large new subsystem. Revisit the decision if
+a game needs a view of 50 km or more with 3D structure (overhangs, caves seen from far away, where the clipmap's closed meshes have more triangles than this heightmap), or if the clipmap's resident
+memory becomes the limit on a console-class target; adding clipmap levels (`VoxelTerrain.Levels`) is the cheaper first step.
+
 **After phase 2: consumer requests.** Raised by a game that bakes static scenes with `GreedyMesher.Build` and
 `Conversions.FillMesh`. All additive; output of existing paths unchanged.
 
