@@ -73,6 +73,15 @@ public partial class VoxelWorld : Node3D
     /// edit. Read when a pass starts, like <see cref="ShaderAo"/>.</summary>
     public int RenderRegionShift { get; set; } = 1;
 
+    /// <summary>
+    /// Hot chunks (default true). A chunk of an already uploaded render region that is edited gets its own mesh and
+    /// draw call, so repeated edits re-encode only that chunk instead of the whole region; it merges back into its region
+    /// after 2 s without edits. Costs extra draw calls (every pass, shadows included) while edits are fresh: up to one per
+    /// recently edited chunk, on top of the region's. False: every edit re-uploads the whole region (fewer draw calls,
+    /// costlier edits). Read when a pass starts, like <see cref="ShaderAo"/>.
+    /// </summary>
+    public bool HotChunks { get; set; } = true;
+
     /// <summary>Main-thread milliseconds per frame for applying finished meshes (and re-uploading render regions)
     /// once the initial pass is done. At least one mesh is applied per frame whatever the budget. Default 4.</summary>
     public double ApplyBudgetMs { get; set; } = 4.0;
@@ -174,7 +183,7 @@ public partial class VoxelWorld : Node3D
         var world = GetWorld3D();
         vol.ClearDirty();
         bool shaderAo = ShaderAo;
-        _renderer = new ChunkRenderer(world.Scenario, _voxelSize, shaderAo, RenderRegionShift);
+        _renderer = new ChunkRenderer(world.Scenario, _voxelSize, shaderAo, RenderRegionShift) { HotChunks = HotChunks };
         _colliders = new ChunkColliders(world.Space, CollisionLayer, GetInstanceId(), _voxelSize);
         _scheduler = new MeshScheduler(vol, _palette!, _voxelSize, MeshWorkers > 0 ? MeshWorkers : Math.Max(1, System.Environment.ProcessorCount - 2), shaderAo) { PackRender = true, CollisionSplit = CollisionSubdivision };
         _initial.Clear();

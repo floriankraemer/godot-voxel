@@ -78,10 +78,11 @@ the byte order: `Pack(r, g, b)` takes red first.
 
 ### Shader parameter changes have no effect on the world
 
-**Cause.** In shader-AO mode the world uses its own material per region. Each one copies `variation` and `ao_albedo`
-from `Conversions.SharedMaterial` once, when it is created.
+**Cause.** In shader-AO mode the world draws with its own shared material, not `Conversions.SharedMaterial`. Only
+`variation` and `ao_albedo` are copied from `SharedMaterial` (live, once per frame). Other uniforms, a replaced shader
+and uniforms set on a mesh's own material are not. Before this change the copy happened once per region, at creation.
 
-**Fix.** Set the uniforms on `SharedMaterial` before calling `Load`, or call `Load` again after changing them. See
+**Fix.** Set `variation` and `ao_albedo` on `SharedMaterial` (any time). See
 [rendering.md](rendering.md#the-shared-material-and-its-uniforms).
 
 ### Changing `ShaderAo` or `RenderRegionShift` does nothing

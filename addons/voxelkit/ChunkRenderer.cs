@@ -16,9 +16,10 @@ namespace VoxelKit.Engine;
 /// vertices. Vertex positions are region-local and stay on the voxel grid (offsets are whole chunks).
 ///
 /// Shader-AO mode (<c>shaderAo</c> in the constructor, see <see cref="VoxelWorld.ShaderAo"/>): the meshes carry no baked
-/// AO, so each region also gets a small R8 texture with the padded solidity of each of its chunks
-/// (<see cref="MeshData.Occupancy"/>) and its own material with the <c>voxel_shader_ao</c> shader, which computes the
-/// same corner AO per fragment and interpolates it bilinearly. Texture layout for R chunks per region edge: width
+/// AO, so each region also gets a layer of a shared R8 texture array (a page, see <see cref="AoPage"/>) with the padded
+/// solidity of each of its chunks (<see cref="MeshData.Occupancy"/>). All regions of a page draw with one material with the
+/// <c>voxel_shader_ao_array</c> shader (layer through the instance uniform <c>region_layer</c>), which computes the
+/// same corner AO per fragment and interpolates it bilinearly. Layer layout for R chunks per region edge: width
 /// 5R * 34R, height 34R; the chunk in slot (sx, sy, sz) puts padded voxel (px, py, pz) into texel
 /// ((sz * 34 + pz) * 5R + sx * 5 + px / 8, sy * 34 + py), bit px % 8. About 46 KB of video memory per region of 2³ chunks;
 /// the CPU keeps 5.8 KB per chunk (<see cref="ChunkMeshCopy.Occupancy"/>).
@@ -46,8 +47,8 @@ internal sealed class ChunkRenderer
         public readonly Int3 Key;
         public readonly List<ChunkMeshCopy> Chunks = new(4);
         public Rid Mesh, Instance;
-        /// <summary>Shader-AO mode only: occupancy texture and the region's material.</summary>
-        public Rid AoTexture, AoMaterial;
+        /// <summary>Shader-AO mode only: the page (texture array + material) and layer holding the region's occupancy; -1 until the first upload.</summary>
+        public int AoPage = -1, AoLayer = -1;
         public bool Queued;
         /// <summary>The region surface (cold chunks) must be re-encoded.</summary>
         public bool ColdDirty;
@@ -70,8 +71,8 @@ internal sealed class ChunkRenderer
 
     /// <summary>Seconds a hot chunk stays unedited before it is merged back into its region surface.</summary>
     internal static double HotIdleSeconds = 2.0;
-    /// <summary>Off: every edit re-uploads the whole region (the behavior before hot chunks). Test and measurement hook.</summary>
-    internal static bool HotChunksEnabled = true;
+    /// <summary>Off: every edit re-uploads the whole region (the behavior before hot chunks). See <see cref="VoxelWorld.HotChunks"/>.</summary>
+    internal bool HotChunks { get; set; } = true;
     /// <summary>Test hook: merge every hot chunk back as soon as possible (so a hash covers the merged state).</summary>
     internal static bool DebugMergeAll;
     /// <summary>Measurement hooks: server instances alive now, the most seen, hot chunks created, merge-backs done.</summary>
@@ -96,14 +97,33 @@ internal sealed class ChunkRenderer
     private long _applyTicksThisFrame;
     private bool _disposed;
 
-    private const string AoShaderPath = "res://addons/voxelkit/shaders/voxel_shader_ao.gdshader";
-    private static Shader? _aoShader;
     /// <summary>Shader-AO mode: CPU source of one region's occupancy texture, shared (the image copies it).</summary>
     private static byte[]? _aoScratch;
     /// <summary>Shader-AO mode: the image the occupancy textures are made and updated from (see <see cref="UpdateAo"/>).</summary>
     private static Image? _aoImage;
     /// <summary>Uniforms copied from <see cref="Conversions.SharedMaterial"/> when a region material is created.</summary>
     private static readonly StringName[] SharedParams = { "variation", "ao_albedo" };
+
+    private const string AoArrayShaderPath = "res://addons/voxelkit/shaders/voxel_shader_ao_array.gdshader";
+    private static Shader? _aoArrayShader;
+    /// <summary>Layers per page at most (the minimum array-layer limit of the graphics APIs Godot targets is 256).</summary>
+    internal const int AoPageMaxLayers = 256;
+    private static readonly StringName LayerParam = "region_layer";
+    private static readonly StringName OccupancyParam = "ao_occupancy";
+
+    /// <summary>Shader-AO mode: one Texture2DArray (a layer per region) and the one material that draws all regions
+    /// whose layers it holds. A world needing more than <see cref="AoPageMaxLayers"/> regions gets further pages.</summary>
+    private sealed class AoPage
+    {
+        public Rid Texture, Material;
+        public int Capacity, Next;
+        public readonly Stack<int> Free = new();
+    }
+    private readonly List<AoPage> _pages = new();
+    private readonly float[] _lastShared = { float.NaN, float.NaN };
+    /// <summary>Measurement hook: texture array (re)allocations and the milliseconds they took.</summary>
+    internal static int DebugAoGrowths;
+    internal static double DebugAoGrowMs;
 
     /// <param name="shaderAo">The meshes come without baked AO and with occupancy (a scheduler in shader-AO mode).</param>
     /// <param name="regionShift">Chunks per region edge as a power of two, clamped to 0..3.</param>
@@ -114,7 +134,7 @@ internal sealed class ChunkRenderer
         _shaderAo = shaderAo;
         RegionShift = Math.Clamp(regionShift, 0, 3);
         _material = Conversions.SharedMaterial.GetRid();
-        if (shaderAo && (_aoShader == null || !GodotObject.IsInstanceValid(_aoShader))) _aoShader = GD.Load<Shader>(AoShaderPath);
+        if (shaderAo && (_aoArrayShader == null || !GodotObject.IsInstanceValid(_aoArrayShader))) _aoArrayShader = GD.Load<Shader>(AoArrayShaderPath);
         _preDraw = Callable.From(OnFramePreDraw);
         RenderingServer.Singleton.Connect(RenderingServer.SignalName.FramePreDraw, _preDraw);
     }
@@ -164,7 +184,7 @@ internal sealed class ChunkRenderer
                 hot.Dirty = true;
                 hot.LastEdit = t0;
             }
-            else if (HotChunksEnabled && !_loading && region.Mesh.IsValid)
+            else if (HotChunks && !_loading && region.Mesh.IsValid)
             {
                 // First edit of a chunk of an uploaded region: it leaves the region surface (one re-encode, as before)
                 // and gets its own mesh; further edits only re-encode this chunk.
@@ -228,6 +248,12 @@ internal sealed class ChunkRenderer
         if (RenderingServer.Singleton.IsConnected(RenderingServer.SignalName.FramePreDraw, _preDraw))
             RenderingServer.Singleton.Disconnect(RenderingServer.SignalName.FramePreDraw, _preDraw);
         foreach (var r in _regions.Values) FreeRids(r);
+        foreach (var p in _pages)
+        {
+            if (p.Material.IsValid) RenderingServer.FreeRid(p.Material);
+            if (p.Texture.IsValid) RenderingServer.FreeRid(p.Texture);
+        }
+        _pages.Clear();
         _regions.Clear();
         _hotRegions.Clear();
         _chunks.Clear();
@@ -264,6 +290,7 @@ internal sealed class ChunkRenderer
     private void OnFramePreDraw()
     {
         if (_disposed) return;
+        if (_pages.Count > 0) SyncSharedParams();
         if (_xfChanged)
         {
             _xfChanged = false;
@@ -366,10 +393,11 @@ internal sealed class ChunkRenderer
             _one.Clear();
             _one.Add(c);
             AddSurface(h.Mesh, _one, c.VertexCount, c.IndexCount, default, false);
-            RenderingServer.MeshSurfaceSetMaterial(h.Mesh, 0, _shaderAo ? r.AoMaterial : _material);
+            RenderingServer.MeshSurfaceSetMaterial(h.Mesh, 0, _shaderAo ? _pages[r.AoPage].Material : _material);
             if (fresh)
             {
                 h.Instance = RenderingServer.InstanceCreate2(h.Mesh, _scenario);
+                if (_shaderAo) RenderingServer.InstanceGeometrySetShaderParameter(h.Instance, LayerParam, r.AoLayer);
                 RenderingServer.InstanceSetTransform(h.Instance, RegionTransform(r));
                 InstanceDelta(1);
             }
@@ -431,13 +459,14 @@ internal sealed class ChunkRenderer
         if (_shaderAo)
         {
             UpdateAo(r, true);
-            RenderingServer.MeshSurfaceSetMaterial(r.Mesh, 0, r.AoMaterial);
+            RenderingServer.MeshSurfaceSetMaterial(r.Mesh, 0, _pages[r.AoPage].Material);
         }
         else RenderingServer.MeshSurfaceSetMaterial(r.Mesh, 0, _material);
 
         if (fresh)
         {
             r.Instance = RenderingServer.InstanceCreate2(r.Mesh, _scenario);
+            if (_shaderAo) RenderingServer.InstanceGeometrySetShaderParameter(r.Instance, LayerParam, r.AoLayer);
             RenderingServer.InstanceSetTransform(r.Instance, RegionTransform(r));
             InstanceDelta(1);
         }
@@ -484,12 +513,9 @@ internal sealed class ChunkRenderer
         if (r.Hot != null) { foreach (var h in r.Hot.Values) FreeHot(h); r.Hot = null; _hotRegions.Remove(r); }
         if (r.Instance.IsValid) { RenderingServer.FreeRid(r.Instance); InstanceDelta(-1); }
         if (r.Mesh.IsValid) RenderingServer.FreeRid(r.Mesh);
-        if (r.AoMaterial.IsValid) RenderingServer.FreeRid(r.AoMaterial);
-        if (r.AoTexture.IsValid) RenderingServer.FreeRid(r.AoTexture);
+        if (r.AoLayer >= 0) { _pages[r.AoPage].Free.Push(r.AoLayer); r.AoPage = r.AoLayer = -1; }
         r.Instance = default;
         r.Mesh = default;
-        r.AoMaterial = default;
-        r.AoTexture = default;
     }
 
     /// <summary>Shader-AO mode: writes the occupancy of every chunk of the region into its texture (layout in the
@@ -540,21 +566,104 @@ internal sealed class ChunkRenderer
         var image = _aoImage;
         if (image == null || !GodotObject.IsInstanceValid(image)) _aoImage = image = new Image();
         image.SetData(width, height, false, Image.Format.R8, buf.AsSpan(0, width * height));
-        if (!r.AoTexture.IsValid)
+        if (r.AoLayer < 0) AllocLayer(r, width, height);
+        RenderingServer.Texture2DUpdate(_pages[r.AoPage].Texture, image, r.AoLayer);
+    }
+
+    private int AoLayerBytes => MeshData.OccupancyRowBytes * RegionSize * MeshData.OccupancyPad * RegionSize * MeshData.OccupancyPad * RegionSize;
+
+    /// <summary>Gives the region a layer of the first page that has one, growing a page (geometrically) or adding a page.</summary>
+    private void AllocLayer(Region r, int width, int height)
+    {
+        for (int i = 0; i < _pages.Count; i++)
         {
-            r.AoTexture = RenderingServer.Texture2DCreate(image);
-            r.AoMaterial = RenderingServer.MaterialCreate();
-            RenderingServer.MaterialSetShader(r.AoMaterial, _aoShader!.GetRid());
-            RenderingServer.MaterialSetParam(r.AoMaterial, "ao_occupancy", r.AoTexture);
-            // Same look as every other voxel mesh: take the shared material's tuning uniforms (set when created).
-            var shared = Conversions.SharedMaterial;
-            foreach (var name in SharedParams)
+            var p = _pages[i];
+            if (p.Free.Count > 0) { r.AoLayer = p.Free.Pop(); r.AoPage = i; return; }
+            if (p.Next >= p.Capacity)
             {
-                var value = shared.GetShaderParameter(name);
-                if (value.VariantType != Variant.Type.Nil) RenderingServer.MaterialSetParam(r.AoMaterial, name, value);
+                if (p.Capacity >= AoPageMaxLayers) continue;
+                GrowPage(i, width, height);
             }
+            r.AoLayer = p.Next++;
+            r.AoPage = i;
+            return;
         }
-        else RenderingServer.Texture2DUpdate(r.AoTexture, image, 0);
+        // First page: about 8 MB of layers to start with, at least 2 and at most 32.
+        int cap = Math.Clamp(8 * 1024 * 1024 / Math.Max(1, width * height), 2, 32);
+        _pages.Add(NewPage(cap, width, height));
+        var np = _pages[^1];
+        r.AoLayer = np.Next++;
+        r.AoPage = _pages.Count - 1;
+    }
+
+    private AoPage NewPage(int capacity, int width, int height)
+    {
+        var p = new AoPage { Capacity = capacity };
+        p.Texture = CreateArray(capacity, width, height, null);
+        p.Material = RenderingServer.MaterialCreate();
+        RenderingServer.MaterialSetShader(p.Material, _aoArrayShader!.GetRid());
+        RenderingServer.MaterialSetParam(p.Material, OccupancyParam, p.Texture);
+        // Same look as every other voxel mesh: take the shared material's tuning uniforms (kept in sync every frame).
+        var shared = Conversions.SharedMaterial;
+        for (int i = 0; i < SharedParams.Length; i++)
+        {
+            var value = shared.GetShaderParameter(SharedParams[i]);
+            if (value.VariantType != Variant.Type.Nil) { RenderingServer.MaterialSetParam(p.Material, SharedParams[i], value); _lastShared[i] = (float)value.AsDouble(); }
+        }
+        return p;
+    }
+
+    /// <summary>Texture array of <paramref name="capacity"/> layers; the layers of <paramref name="owners"/> (layer to region)
+    /// are filled from the regions' CPU copies, the rest are empty.</summary>
+    private Rid CreateArray(int capacity, int width, int height, Region?[]? owners)
+    {
+        var blank = Image.CreateEmpty(width, height, false, Image.Format.R8);
+        var layers = new Godot.Collections.Array<Image>();
+        var buf = new byte[width * height];
+        for (int l = 0; l < capacity; l++)
+        {
+            var owner = owners != null && l < owners.Length ? owners[l] : null;
+            if (owner == null) { layers.Add(blank); continue; }
+            Array.Clear(buf);
+            AoCopy(owner.Chunks, buf, width);
+            if (owner.Hot != null) AoCopy(owner.Hot.Keys, buf, width);
+            layers.Add(Image.CreateFromData(width, height, false, Image.Format.R8, buf));
+        }
+        return RenderingServer.Texture2DLayeredCreate(layers, RenderingServer.TextureLayeredType.Layered2DArray);
+    }
+
+    /// <summary>Doubles a page's layer count (at most <see cref="AoPageMaxLayers"/>): a new array is created from the
+    /// regions' CPU copies, the material is pointed at it and the old one is freed.</summary>
+    private void GrowPage(int index, int width, int height)
+    {
+        long t0 = Stopwatch.GetTimestamp();
+        var p = _pages[index];
+        int cap = Math.Min(AoPageMaxLayers, p.Capacity * 2);
+        var owners = new Region?[p.Capacity];
+        foreach (var rg in _regions.Values)
+            if (rg.AoPage == index && rg.AoLayer >= 0 && rg.AoLayer < owners.Length) owners[rg.AoLayer] = rg;
+        var old = p.Texture;
+        p.Texture = CreateArray(cap, width, height, owners);
+        p.Capacity = cap;
+        RenderingServer.MaterialSetParam(p.Material, OccupancyParam, p.Texture);
+        RenderingServer.FreeRid(old);
+        DebugAoGrowths++;
+        DebugAoGrowMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+    }
+
+    /// <summary>Copies changes of <see cref="Conversions.SharedMaterial"/>'s tuning uniforms to every page material.</summary>
+    private void SyncSharedParams()
+    {
+        var shared = Conversions.SharedMaterial;
+        for (int i = 0; i < SharedParams.Length; i++)
+        {
+            var value = shared.GetShaderParameter(SharedParams[i]);
+            if (value.VariantType == Variant.Type.Nil) continue;
+            float f = (float)value.AsDouble();
+            if (f == _lastShared[i]) continue;
+            _lastShared[i] = f;
+            foreach (var p in _pages) RenderingServer.MaterialSetParam(p.Material, SharedParams[i], value);
+        }
     }
 
     // ------------------------------------------------------------------ measurement
