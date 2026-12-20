@@ -4,6 +4,10 @@
 [![Tests](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/floriankraemer/godot-voxel/badges/tests.json)](https://github.com/floriankraemer/godot-voxel/actions/workflows/ci.yml)
 [![Core coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/floriankraemer/godot-voxel/badges/coverage.json)](https://github.com/floriankraemer/godot-voxel/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/gh/floriankraemer/godot-voxel/graph/badge.svg)](https://codecov.io/gh/floriankraemer/godot-voxel)
+[![Quality Gate](https://sonarcloud.io/api/project_badges/measure?project=floriankraemer_godot-voxel&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=floriankraemer_godot-voxel)
+[![Maintainability](https://sonarcloud.io/api/project_badges/measure?project=floriankraemer_godot-voxel&metric=sqale_rating)](https://sonarcloud.io/summary/new_code?id=floriankraemer_godot-voxel)
+[![Reliability](https://sonarcloud.io/api/project_badges/measure?project=floriankraemer_godot-voxel&metric=reliability_rating)](https://sonarcloud.io/summary/new_code?id=floriankraemer_godot-voxel)
+[![Security](https://sonarcloud.io/api/project_badges/measure?project=floriankraemer_godot-voxel&metric=security_rating)](https://sonarcloud.io/summary/new_code?id=floriankraemer_godot-voxel)
 [![CodeQL](https://github.com/floriankraemer/godot-voxel/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/floriankraemer/godot-voxel/actions/workflows/codeql.yml)
 [![License](https://img.shields.io/github/license/floriankraemer/godot-voxel)](LICENSE)
 

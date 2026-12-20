@@ -34,6 +34,7 @@ jobs:
 
       - name: SonarCloud begin
         if: runner.os == 'Linux' && env.SONAR_TOKEN != ''
+        continue-on-error: true   # a SonarCloud outage must not fail the build
         run: |
           dotnet tool install --global dotnet-sonarscanner
           dotnet sonarscanner begin /k:"floriankraemer_godot-voxel" /o:"floriankraemer" \
@@ -55,6 +56,7 @@ jobs:
 
       - name: SonarCloud end
         if: always() && runner.os == 'Linux' && env.SONAR_TOKEN != ''
+        continue-on-error: true
         run: dotnet sonarscanner end /d:sonar.token="${SONAR_TOKEN}"
 
       - name: Upload coverage to Codecov
