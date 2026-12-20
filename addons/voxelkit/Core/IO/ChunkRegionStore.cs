@@ -204,7 +204,7 @@ public sealed class ChunkRegionStore : IDisposable
 
     // ---- internals (all under _gate) ----
 
-    private void ThrowIfDisposed() { if (_disposed) throw new ObjectDisposedException(nameof(ChunkRegionStore)); }
+    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);
     private void Warn(string m) => _log?.Invoke(m);
 
     private (Int3 key, int idx) Locate(Int3 c)
@@ -354,7 +354,7 @@ public sealed class ChunkRegionStore : IDisposable
         }
     }
 
-    private bool RecordCrcOk(Region r, long pos)
+    private static bool RecordCrcOk(Region r, long pos)
     {
         byte[] hb = new byte[RecHeader];
         if (RandomAccess.Read(r.Handle, hb, pos) != RecHeader) return false;

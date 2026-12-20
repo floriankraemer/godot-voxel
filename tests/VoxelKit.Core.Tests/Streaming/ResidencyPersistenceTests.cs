@@ -6,11 +6,12 @@ namespace VoxelKit.Core.Tests;
 /// <summary>Edits through the residency manager and their persistence in a <see cref="ChunkRegionStore"/>.</summary>
 public class ResidencyPersistenceTests : IDisposable
 {
+    private static readonly System.Text.Json.JsonSerializerOptions StatsJson = new() { IncludeFields = true };
     private static readonly VoxelPalette Pal = TestData.Palette();
     private const float Vs = 0.08f;
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "vk-persist-" + Guid.NewGuid().ToString("N"));
 
-    public void Dispose() { try { Directory.Delete(_dir, true); } catch (IOException) { } }
+    public void Dispose() { GC.SuppressFinalize(this); try { Directory.Delete(_dir, true); } catch (IOException) { } }
 
     // ids 1 (hardness 10) and 2 (hardness 20): everything is carvable
     private static HeightmapGenerator Gen() => new() { Seed = 5, BaseHeight = 64, Amplitude = 30, Frequency = 1f / 128f, Bedrock = 2, Stone = 2, Dirt = 1, Grass = 1 };
@@ -25,7 +26,7 @@ public class ResidencyPersistenceTests : IDisposable
         public void Dispose() => _w.Dispose();
     }
 
-    private ResidencyOptions Opts(ChunkRegionStore? store, IGenerationExecutor? io = null, bool coarse = true) => new()
+    private static ResidencyOptions Opts(ChunkRegionStore? store, IGenerationExecutor? io = null, bool coarse = true) => new()
     {
         Clipmap = new ClipmapOptions { Levels = 3, RadiusH = 4, RadiusV = 4 },
         VoxelSize = Vs,
@@ -44,7 +45,7 @@ public class ResidencyPersistenceTests : IDisposable
         m.Update(focus, default, 0.016f);      // the layout follows the focus in Update: settled before it means nothing
         while (!(m.Settled && m.Layout.Initialised && (extra == null || extra())))
         {
-            Assert.True(sw.Elapsed.TotalSeconds < seconds, "did not settle: " + System.Text.Json.JsonSerializer.Serialize(m.GetStats(), new System.Text.Json.JsonSerializerOptions { IncludeFields = true }));
+            Assert.True(sw.Elapsed.TotalSeconds < seconds, "did not settle: " + System.Text.Json.JsonSerializer.Serialize(m.GetStats(), StatsJson));
             m.Update(focus, default, 0.016f);
             Thread.Sleep(1);
         }

@@ -564,7 +564,7 @@ public partial class VoxelTerrain : Node3D
             if (e.Lod != 0 || !e.Show || e.Mesh == null) continue;
             var data = e.Mesh;
             int faceCount = data.CollisionVertexCount;
-            var faces = colliders.Rent(faceCount);
+            var faces = ChunkColliders.Rent(faceCount);
             if (faceCount > 0) Conversions.CopyCollisionFaces(data, faces);
             int[]? cellEnds = data.CollisionSplit > 1 && faceCount > 0 ? data.CollisionCellEnds.AsSpan().ToArray() : null;
             colliders.Queue(e.Chunk, faces, faceCount, cellEnds);

@@ -26,10 +26,10 @@ public partial class ChunkVisTest : Node3D
         cam.LookAt(new Vector3(15.01f, 3, 15.01f));
         _parent = new Node3D();
         AddChild(_parent);
-        Run();
+        _ = Run();
     }
 
-    private async void Run()
+    private async Task Run()
     {
         try { await Tests(); }
         catch (Exception e) { _failures.Add("exception " + e); }
@@ -39,7 +39,7 @@ public partial class ChunkVisTest : Node3D
 
     private async Task Frames(int n) { for (int i = 0; i < n; i++) await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame); }
 
-    private VoxelVolume NewVolume(bool clearBox = false)
+    private static VoxelVolume NewVolume(bool clearBox = false)
     {
         var v = VoxelKit.Bench.BenchScene.CreateVolume();
         VoxelKit.Bench.BenchScene.Build(v);

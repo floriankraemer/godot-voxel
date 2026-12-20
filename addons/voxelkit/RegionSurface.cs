@@ -210,7 +210,7 @@ internal sealed class ChunkMeshCopy
 
     /// <summary>Debug check: the worker's packed form must equal what <see cref="ComputePacked"/> gives. Returns true
     /// when it does (the packed data may be used); on a mismatch warns once and returns false.</summary>
-    private bool VerifyAgainstPacked(MeshData d, float voxelSize)
+    private static bool VerifyAgainstPacked(MeshData d, float voxelSize)
     {
         _verifyPackedLeft--;
         int n = d.VertexCount;

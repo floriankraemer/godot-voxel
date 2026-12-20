@@ -92,14 +92,15 @@ internal static class Report
         return (p, f, s, i);
     }
 
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        WriteIndented = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.Never,
+        Converters = { new JsonStringEnumConverter() },
+    };
+
     public static void WriteJson(string path, IReadOnlyList<BenchRow> rows, bool quick, bool allPassed)
     {
-        var opts = new JsonSerializerOptions
-        {
-            WriteIndented = true,
-            DefaultIgnoreCondition = JsonIgnoreCondition.Never,
-            Converters = { new JsonStringEnumConverter() },
-        };
         var doc = new
         {
             generatedUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
@@ -115,6 +116,6 @@ internal static class Report
         };
         string? dir = Path.GetDirectoryName(Path.GetFullPath(path));
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-        File.WriteAllText(path, JsonSerializer.Serialize(doc, opts), new UTF8Encoding(false));
+        File.WriteAllText(path, JsonSerializer.Serialize(doc, JsonOpts), new UTF8Encoding(false));
     }
 }

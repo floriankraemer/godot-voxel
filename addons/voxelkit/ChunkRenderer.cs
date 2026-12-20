@@ -24,7 +24,7 @@ namespace VoxelKit.Engine;
 /// ((sz * 34 + pz) * 5R + sx * 5 + px / 8, sy * 34 + py), bit px % 8. About 46 KB of video memory per region of 2³ chunks;
 /// the CPU keeps 5.8 KB per chunk (<see cref="ChunkMeshCopy.Occupancy"/>).
 /// </summary>
-internal sealed class ChunkRenderer
+internal sealed class ChunkRenderer : IDisposable
 {
     /// <summary>Chunks per region edge as a power of two (0 to 3): 1 = 2×2×2 chunks. 0 draws every chunk on its own.
     /// See <see cref="VoxelWorld.RenderRegionShift"/>.</summary>
@@ -634,7 +634,10 @@ internal sealed class ChunkRenderer
         {
             var merged = new List<ChunkMeshCopy>();
             foreach (var kv in r.Hot!)
+                // S2583 false positive: `all` is copied from the mutable DebugMergeAll and is true when the debug switch is on.
+#pragma warning disable S2583
                 if (all || now - kv.Value.LastEdit >= idle) merged.Add(kv.Key);
+#pragma warning restore S2583
             foreach (var c in merged)
             {
                 FreeHot(r.Hot[c]);
@@ -1197,7 +1200,10 @@ internal sealed class ChunkRenderer
             var value = shared.GetShaderParameter(SharedParams[i]);
             if (value.VariantType == Variant.Type.Nil) continue;
             float f = (float)value.AsDouble();
+            // Change detection against the last value pushed (copied from the same double), not a tolerance comparison.
+#pragma warning disable S1244
             if (f == _lastShared[i]) continue;
+#pragma warning restore S1244
             _lastShared[i] = f;
             foreach (var p in _pages) RenderingServer.MaterialSetParam(p.Material, SharedParams[i], value);
             if (_compactMaterial.IsValid) RenderingServer.MaterialSetParam(_compactMaterial, SharedParams[i], value);

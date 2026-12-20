@@ -18,11 +18,14 @@ internal static class Budgets
     public const int IslandMaxVoxels = 20000;
 }
 
-internal static class Program
+internal static partial class Program
 {
     private static bool _quick, _residencyOnly;
-    [System.Runtime.InteropServices.DllImport("kernel32.dll")] private static extern bool QueryThreadCycleTime(IntPtr h, out ulong cycles);
-    [System.Runtime.InteropServices.DllImport("kernel32.dll")] private static extern IntPtr GetCurrentThread();
+    [System.Runtime.InteropServices.LibraryImport("kernel32.dll")]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static partial bool QueryThreadCycleTime(IntPtr h, out ulong cycles);
+    [System.Runtime.InteropServices.LibraryImport("kernel32.dll")]
+    private static partial IntPtr GetCurrentThread();
     private static ulong Cycles() { QueryThreadCycleTime(GetCurrentThread(), out ulong c); return c; }
     private static VoxelPalette _pal = null!;
     private static VoxelVolume? _vol;

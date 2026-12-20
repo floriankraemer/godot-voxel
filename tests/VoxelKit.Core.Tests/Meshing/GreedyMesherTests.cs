@@ -179,7 +179,7 @@ public class GreedyMesherTests
         // the quad over voxel x = 1: two corners at x = 1 are level 2 (204), the two at x = 2 are open (255)
         int narrow = floorTops.Single(i => Enumerable.Range(i, 4).Max(k => m.Positions[k].X) == 2f);
         var aos = Enumerable.Range(narrow, 4).Select(k => (int)(m.Colors[k] >> 24)).OrderBy(a => a).ToArray();
-        Assert.Equal(new[] { 204, 204, 255, 255 }, aos);
+        Assert.Equal(ExpectedAoRamp, aos);
         foreach (int k in Enumerable.Range(narrow, 4))
             Assert.Equal(m.Positions[k].X == 1f ? 204 : 255, (int)(m.Colors[k] >> 24));
 
@@ -385,7 +385,9 @@ public class GreedyMesherTests
         Assert.Equal(MeshCheck.ExposedFaces(g) * 2, MeshCheck.Triangles(m));
     }
 
-    private static MeshData BuildNoAo(IVoxelAccess src, Int3? min = null, Int3? size = null)
+    private static readonly int[] ExpectedAoRamp = { 204, 204, 255, 255 };
+
+    private static MeshData BuildNoAo(VoxelGrid src, Int3? min = null, Int3? size = null)
     {
         var m = new MeshData();
         GreedyMesher.Build(src, min ?? Int3.Zero, size ?? src.Size, Pal, 1f, m, true, bakeAo: false);

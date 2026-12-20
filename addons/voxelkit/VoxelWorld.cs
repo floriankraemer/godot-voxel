@@ -390,7 +390,7 @@ public partial class VoxelWorld : Node3D
             if (_culler != null) _culler.SetConnectivity(chunk, data.HasConnectivity ? data.Connectivity : ChunkConnectivity.AllConnected);
             long statF = VoxelKitStats.Now();
             int faceCount = data.CollisionVertexCount;
-            var faces = colliders.Rent(faceCount);
+            var faces = ChunkColliders.Rent(faceCount);
             Conversions.CopyCollisionFaces(data, faces);
             if (statF != 0)
             {

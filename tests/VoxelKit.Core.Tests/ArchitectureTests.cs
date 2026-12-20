@@ -8,12 +8,12 @@ namespace VoxelKit.Core.Tests;
 /// The Godot build compiles Core together with the Godot side, so a stray <c>using Godot;</c> would compile there;
 /// these tests catch it.
 /// </summary>
-public class ArchitectureTests
+public partial class ArchitectureTests
 {
     // Code references only; comments and strings mentioning Godot (conventions, docs) are fine.
-    private static readonly Regex EngineReference = new(
-        @"^\s*(global\s+)?using\s+(static\s+)?(\w+\s*=\s*)?Godot\b|\bGodot\s*\.\s*[A-Z]",
-        RegexOptions.Multiline | RegexOptions.Compiled);
+    [GeneratedRegex(@"^\s*(global\s+)?using\s+(static\s+)?(\w+\s*=\s*)?Godot\b|\bGodot\s*\.\s*[A-Z]", RegexOptions.Multiline)]
+    private static partial Regex EngineReferenceRegex();
+    private static readonly Regex EngineReference = EngineReferenceRegex();
 
     [Fact]
     public void CoreAssemblyReferencesNoEngineAssembly()

@@ -237,7 +237,10 @@ public sealed class ClipmapLayout
                     // else: outside the outermost level, nothing displayed there
                 }
             });
+            // S2583 false positive: ok is assigned inside the ForEachDesired callback, which the analyzer does not follow.
+#pragma warning disable S2583
             if (!ok) return false;
+#pragma warning restore S2583
         }
         return true;
     }

@@ -5,6 +5,7 @@ namespace VoxelKit.Core.Tests;
 
 public class ResidencyManagerTests
 {
+    private static readonly System.Text.Json.JsonSerializerOptions StatsJson = new() { IncludeFields = true };
     private static readonly VoxelPalette Pal = TestData.Palette();
     private const float Vs = 0.08f;
     private const float ChunkM = 32 * Vs;   // 2.56 m
@@ -76,7 +77,7 @@ public class ResidencyManagerTests
         var rng = new System.Random(1);
         while (!done())
         {
-            Assert.True(sw.Elapsed.TotalSeconds < seconds, "did not settle " + System.Text.Json.JsonSerializer.Serialize(m.GetStats(), new System.Text.Json.JsonSerializerOptions { IncludeFields = true }));
+            Assert.True(sw.Elapsed.TotalSeconds < seconds, "did not settle " + System.Text.Json.JsonSerializer.Serialize(m.GetStats(), StatsJson));
             ex?.RunSome(8, rng);
             m.Update(focus, vel, 0.016f);
             Thread.Sleep(1);

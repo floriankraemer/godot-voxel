@@ -96,7 +96,7 @@ public sealed class HeightmapGenerator : IVoxelGenerator
         return depth < 0 ? (byte)0 : depth == 0 ? Grass : depth <= DirtDepth ? Dirt : Stone;
     }
 
-    private void GetYRange(int cy, int lod, out long ymin, out long ymax)
+    private static void GetYRange(int cy, int lod, out long ymin, out long ymax)
     {
         long step = 1L << lod, half = lod > 0 ? step >> 1 : 0;
         ymin = (long)cy * N * step + half;

@@ -3,3 +3,21 @@ root = true
 [*.cs]
 # Unsafe code is deliberate in the hot paths (mesher, region encoding, chunk storage); see docs/performance.md.
 dotnet_diagnostic.S6640.severity = none
+
+# ---- Deliberate patterns, suppressed with a reason (SonarCloud / Roslyn) ----
+
+# CA2211: these are the public counter/switch fields of a documented API (Interlocked/ref use, plain `VoxelKitStats.Enabled = true`).
+# Turning them into properties would break callers, so they stay fields.
+[addons/voxelkit/{VoxelKitStats,Core/Streaming/StreamingAllocProbe}.cs]
+dotnet_diagnostic.CA2211.severity = none
+
+# S1244: exact float comparison is intended here. Mesh material parameters are looked up by bit-identical value (dedup of the
+# material table, comparison with the reference computation in the verify path), and axis normals are exactly 0/+-1 on the integer grid.
+[addons/voxelkit/{Core/Meshing/MeshData,RegionSurface,VoxelSurfaceEncoder}.cs]
+dotnet_diagnostic.S1244.severity = none
+
+# Benches, demo and test data: seeded System.Random is required for reproducible runs and hashes (S2245 is about security-relevant randomness);
+# S1244 in the bench compares against exact sentinel values.
+[{tools,demo}/**.cs]
+dotnet_diagnostic.S2245.severity = none
+dotnet_diagnostic.S1244.severity = none

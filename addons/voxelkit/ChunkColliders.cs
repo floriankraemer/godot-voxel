@@ -8,7 +8,7 @@ namespace VoxelKit.Engine;
 /// non-empty chunk, rebuilds at most a fixed number per frame, and keeps each chunk's triangle list so
 /// <see cref="VoxelWorld.GetCollisionFaces"/> can return it. No nodes.
 /// </summary>
-internal sealed class ChunkColliders
+internal sealed class ChunkColliders : IDisposable
 {
     private struct Entry
     {
@@ -70,7 +70,7 @@ internal sealed class ChunkColliders
 
     /// <summary>Rents a face buffer with room for at least <paramref name="count"/> vertices (empty array for 0).
     /// Hand it to <see cref="Queue"/>, which takes ownership.</summary>
-    public Vector3[] Rent(int count)
+    public static Vector3[] Rent(int count)
     {
         if (count == 0) return Array.Empty<Vector3>();
         return SizeClassPool<Vector3>.Rent(count, 256);

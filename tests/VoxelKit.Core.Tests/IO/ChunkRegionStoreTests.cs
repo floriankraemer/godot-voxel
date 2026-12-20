@@ -5,7 +5,7 @@ public class ChunkRegionStoreTests : IDisposable
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "vkr-" + Guid.NewGuid().ToString("N"));
     private readonly List<string> _log = new();
 
-    public void Dispose() { try { Directory.Delete(_dir, true); } catch (IOException) { } }
+    public void Dispose() { GC.SuppressFinalize(this); try { Directory.Delete(_dir, true); } catch (IOException) { } }
 
     private ChunkRegionStore Open(int region = 16, long minGarbage = 64 * 1024, bool deflate = true, int maxOpen = 16) =>
         new(_dir, new ChunkRegionStoreOptions { RegionSize = region, MaxOpenRegions = maxOpen, Deflate = deflate, CompactMinGarbageBytes = minGarbage, Log = m => { lock (_log) _log.Add(m); } });
