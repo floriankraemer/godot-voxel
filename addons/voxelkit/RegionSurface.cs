@@ -143,6 +143,8 @@ internal static class RegionSurface
     private static readonly uint[] ColorLut = new uint[256];
     private static bool _colorIdentity;
     private static int _verifyLeft = 3;
+    /// <summary>Test hook: verify every rebuild against the engine's own encoding, not only the first few. Slow.</summary>
+    internal static bool VerifyAlways;
 
     private static readonly float[] ByteToUnit = MakeByteTable();
 
@@ -335,7 +337,7 @@ internal static class RegionSurface
     /// </summary>
     public static void VerifyIfDue(List<ChunkMeshCopy> chunks, int vc, int ic, float vs, Godot.Collections.Dictionary fast)
     {
-        if (_verifyLeft <= 0 || !FastPath) return;
+        if ((_verifyLeft <= 0 && !VerifyAlways) || !FastPath) return;
         _verifyLeft--;
         var reference = ReadBack(BuildArrays(chunks, vc, ic, vs));
         string? diff = Compare(reference, fast);

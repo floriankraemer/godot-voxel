@@ -11,6 +11,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Remove="src/**;tests/**;tools/**;artifacts/**;.godot/**" />
+    <Compile Include="tools/VoxelKit.Bench/BenchScene.cs" Link="demo/perf/BenchScene.cs" />
     <None Remove="src/**;tests/**;tools/**;artifacts/**;.godot/**" />
   </ItemGroup>
 </Project>
