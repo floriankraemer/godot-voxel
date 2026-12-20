@@ -112,6 +112,8 @@ public sealed class MeshScheduler : IDisposable
     /// <summary>Opt-in: decides per chunk key whether its result carries collision triangles (true) or none (false; the mesher then skips the
     /// collision merge and the result has <see cref="MeshData.CollisionVertexCount"/> 0). Null (default): every chunk gets them, as before.
     /// Called from worker threads, so it must be pure and fast. Set before the first <see cref="Request"/>.</summary>
+    /// <summary>With shader AO on: chunks for which this returns false are meshed with baked AO and no occupancy instead (null: all use shader AO). Set before the first request.</summary>
+    public Func<Int3, bool>? ShaderAoFilter { get; set; }
     public Func<Int3, bool>? CollisionFilter { get => _collisionFilter; set => _collisionFilter = value; }
 
     private volatile bool _geometryHash;
@@ -468,7 +470,8 @@ public sealed class MeshScheduler : IDisposable
         int split = _collisionSplit;
         int lengths = scratch.Positions.Length + scratch.Indices.Length + scratch.CollisionTris.Length;
         var cf = _collisionFilter;
-        ctx.Emit(_pal, _voxelSize, scratch, withCollision: cf == null || cf(chunk), 0, 0, 0, bakeAo: !_shaderAo, collisionSplit: split);
+        bool shaderAo = _shaderAo && (ShaderAoFilter?.Invoke(chunk) ?? true);
+        ctx.Emit(_pal, _voxelSize, scratch, withCollision: cf == null || cf(chunk), 0, 0, 0, bakeAo: !shaderAo, collisionSplit: split);
         if (scratch.Positions.Length + scratch.Indices.Length + scratch.CollisionTris.Length != lengths)
         {
             // This chunk was bigger than anything before: tell the other workers.
@@ -503,7 +506,8 @@ public sealed class MeshScheduler : IDisposable
             data.PackRender(_voxelSize);
         }
         if (_geometryHash) data.ComputeGeometryHash();
-        if (_shaderAo)
+        data.HasOccupancy = false;
+        if (shaderAo)
         {
             data.Occupancy ??= new byte[MeshData.OccupancyBytes];
             ctx.CopyOccupancy(data.Occupancy);
