@@ -674,6 +674,8 @@ internal static class RegionSurface
         finally { RenderingServer.FreeRid(mesh); }
     }
 
+    private static bool Near(GVector3 a, GVector3 b) => MathF.Abs(a.X - b.X) < 1e-4f && MathF.Abs(a.Y - b.Y) < 1e-4f && MathF.Abs(a.Z - b.Z) < 1e-4f;
+
     internal static string? Compare(Godot.Collections.Dictionary a, Godot.Collections.Dictionary b)
     {
         if (a["format"].AsInt64() != b["format"].AsInt64()) return $"format {a["format"]} vs {b["format"]}";
@@ -687,7 +689,8 @@ internal static class RegionSurface
                 if (x[i] != y[i]) return $"{key} byte {i}: {x[i]} vs {y[i]}";
         }
         Aabb ba = a["aabb"].AsAabb(), bb = b["aabb"].AsAabb();
-        if (!ba.Position.IsEqualApprox(bb.Position) || !ba.Size.IsEqualApprox(bb.Size)) return $"aabb {ba} vs {bb}";
+        // absolute tolerance: the engine pads a flat (zero-thickness) region by 1e-5, which IsEqualApprox rejects against 0
+        if (!Near(ba.Position, bb.Position) || !Near(ba.Size, bb.Size)) return $"aabb {ba} vs {bb}";
         return null;
     }
 }
