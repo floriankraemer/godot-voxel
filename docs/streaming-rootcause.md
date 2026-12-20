@@ -84,10 +84,10 @@ is among the first three verified uploads and the path stays on. So:
   installed or evicted, seam mask, edit); `ResidencyManager` counts re-mesh requests and re-mesh results by cause, and
   whether the result drew the same geometry or stayed empty.
 - `StreamTest`: `--csv=path` writes one row per flight frame (63 columns: the parts, residency phases with `--profile`,
-  counts, server-call times, GC pause, the time from the end of pre-draw to `frame_post_draw`). `--exp=a,b` sets the
-  experiment switches listed in section 5.
-- Experiment switches are `internal static` fields named `Exp*` or `Debug*` in `ResidencyManager`, `ClipmapLayout`,
-  `RegionSurface`, `ChunkColliders`. They exist to reproduce the numbers here and should be deleted as the fixes land.
+  counts, server-call times, GC pause, the time from the end of pre-draw to `frame_post_draw`). `--exp=a,b` set the
+  experiment switches listed in section 5 (removed).
+- (Deleted in the follow-up, section 6 item 8: the experiment switches were `internal static` fields named `Exp*` or `Debug*` in `ResidencyManager`, `ClipmapLayout`,
+  `RegionSurface`, `ChunkColliders`. They existed to reproduce the numbers here.)
 
 ## 3. Cost model of a frame (seams on, 50 m/s, Debug)
 
@@ -436,7 +436,7 @@ In this order; each step is measured with the stream harness in both builds, and
 6. **Optimized add-on code for editor runs** (cause 2 b) **DONE** (Core as its own optimized assembly: Debug node 5.4 to 3.9 ms; `Optimize` in the game's Debug config; more `AggressiveOptimization` measured no gain; docs/performance.md "Running from the editor"), if games are expected to hit the targets when run from the
    editor.
 7. **Worker-side final encoding and partial occupancy fill** (cause 6), only if rebuilds still matter after 2 to 4.
-8. Delete the `Exp*` switches used here as their fixes land.
+8. Delete the `Exp*` switches used here as their fixes land. **DONE**: `ExpMinLevel` became `ClipmapLayout.MinLevel`, `closed` / `openmissing` became `ClosedChunks`, the others (`strictaabb`, `slowpath`, `shadowcopy`, `noevict`, `faceonly`, `evictcap`, `spacelast`) and `--exp=` are gone from the code. Kept: the re-mesh counters by cause (`ResidencyManager.DebugRemesh*`), the per-frame CSV trace, the `VoxelKitStats` server-call timers and the hole-sample breakdown.
 
 Measured so far on the way there, as experiments: steps 1 and 2 give 0.61 / 3.20 / 8.18 at 50 m/s and 0.88 / 3.74 / 8.61
 at 300 m/s; with step 3 as well 0.49 / 2.91 / 11.61 and 0.66 / 3.00 / 8.72 (the 11.61 is a collection pause, step 5).

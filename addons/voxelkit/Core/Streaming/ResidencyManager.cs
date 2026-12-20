@@ -404,10 +404,6 @@ public sealed class ResidencyManager : IDisposable
     internal readonly long[] DebugRemeshWhy = new long[128], DebugRemeshWhyDisplayed = new long[128];
     /// <summary>Diagnostics: accepted re-meshes by dirty reason: all, those that drew exactly what the previous mesh drew, and those that were and stayed empty.</summary>
     internal readonly long[] DebugRemeshResult = new long[128], DebugRemeshSame = new long[128], DebugRemeshEmpty = new long[128];
-    /// <summary>Experiment switches (docs/streaming-rootcause.md); all off = unchanged behaviour. NoEvictRemesh / FaceOnlyRemesh: skip re-meshes caused
-    /// only by an evicted neighbour / only by edge and corner neighbours. EvictCap: at most this many forced evictions per Update (0 = off).</summary>
-    internal static bool ExpNoEvictRemesh, ExpFaceOnlyRemesh;
-    internal static int ExpEvictCap;
     private readonly FinestLevelPolicy? _finest;
     private readonly Queue<Rec> _replaceQ = new();
     private int _dispSpent, _dispUnits, _acceptSpent;
@@ -1098,7 +1094,6 @@ public sealed class ResidencyManager : IDisposable
     {
         int done = 0;
         int floor = 16 + _evictQ.Count / 4;      // the backlog shrinks geometrically even with no time left
-        if (ExpEvictCap > 0) floor = Math.Min(floor, ExpEvictCap);
         while (_evictQ.Count > 0 && (done < floor || TimeLeft(1.0)))
         {
             Rec r = _evictQ.Dequeue();
@@ -1568,10 +1563,6 @@ public sealed class ResidencyManager : IDisposable
                 r.WhyAcc |= why;
                 if (r.MeshCount > 0)
                 {
-                    // experiments: skip re-meshes whose only cause cannot change what must be drawn
-                    const byte evict = SparseVolume.DirtyNeighbourEvict | SparseVolume.DirtyDiagonalEvict, diag = SparseVolume.DirtyDiagonalInstall | SparseVolume.DirtyDiagonalEvict;
-                    if (ExpNoEvictRemesh && (why & ~evict) == 0) continue;
-                    if (ExpFaceOnlyRemesh && (why & ~diag) == 0) continue;
                     DebugRemeshWhy[why & 127]++;
                     if (r.State == ResidencyState.Displayed) DebugRemeshWhyDisplayed[why & 127]++;
                 }

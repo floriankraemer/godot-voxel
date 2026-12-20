@@ -61,27 +61,11 @@ public partial class StreamTest : Node3D
 
     // ---- root-cause trace (docs/streaming-rootcause.md): one row of counters per flight frame, written as CSV with --csv=path ----
     private string? _csv;
-    private readonly HashSet<string> _exps = new();
     private readonly List<(string Name, Func<double> Get, bool Cumulative)> _cols = new();
     private double[] _colPrev = [];
     private readonly List<double[]> _rows = new();
     private long _drawTicks;
     private long _lastPreEndSeen;
-
-    /// <summary>--exp=a,b: measurement switches. strictaabb = bounds check as before the flat-region fix; slowpath = array upload path from the
-    /// first rebuild on; noevict / faceonly = skip re-meshes caused only by an evicted neighbour / by edge and corner neighbours.</summary>
-    private void ApplyExperiments()
-    {
-        RegionSurface.DebugStrictAabb = _exps.Contains("strictaabb");
-        RegionSurface.DebugArrayPathOnly = _exps.Contains("slowpath");
-        RegionSurface.DebugShadowCopy = _exps.Contains("shadowcopy");
-        ResidencyManager.ExpNoEvictRemesh = _exps.Contains("noevict");
-        ResidencyManager.ExpFaceOnlyRemesh = _exps.Contains("faceonly");
-        ResidencyManager.ExpEvictCap = 0;
-        foreach (var e in _exps) if (e.StartsWith("evictcap")) ResidencyManager.ExpEvictCap = int.Parse(e[8..]);
-        ChunkColliders.DebugSpaceLast = _exps.Contains("spacelast");
-        if (_exps.Count > 0) GD.Print($"PERF | stream experiments: {string.Join(",", _exps)}");
-    }
 
     private void OnPostDraw()
     {
@@ -235,9 +219,7 @@ public partial class StreamTest : Node3D
             else if (a == "--selftest") _self = true;
             else if (a.StartsWith("--screenshot=")) _shot = a[13..];
             else if (a.StartsWith("--csv=")) _csv = a[6..];
-            else if (a.StartsWith("--exp=")) foreach (var e in a[6..].Split(',')) _exps.Add(e);
         }
-        ApplyExperiments();
         VoxelKitStats.Enabled = true;
         if (_profile) { VoxelTerrain.DebugProfilePhases = true; StreamingAllocProbe.Enabled = true; }
         if (_allocTypes) _typeListener = new StreamAllocListener();
@@ -417,7 +399,7 @@ public partial class StreamTest : Node3D
         _stEnd = _terrain.GetStreamStats();
         _whyLine = RemeshWhyLine();
         _fastLine = $"PERF | stream flight end: direct encoding fast path {RegionSurface.FastPath} (compact {RegionSurfaceCompact.FastPath}); surface uploads {VoxelKitStats.SrvMeshAdds}, of them through the array path {VoxelKitStats.SrvSlowPathAdds}";
-        _serverLine = $"PERF | stream pre-draw split, ms per 30 s flight: encode loop {VoxelKitStats.Ms(VoxelKitStats.TerrainEncodeTicks - VoxelKitStats.SurfaceVariantTicks):0}, native arrays {VoxelKitStats.Ms(VoxelKitStats.SurfaceVariantTicks):0}, MeshAddSurface {VoxelKitStats.Ms(VoxelKitStats.SrvMeshAddTicks):0}, MeshClear {VoxelKitStats.Ms(VoxelKitStats.SrvMeshClearTicks):0}, mesh create+material {VoxelKitStats.Ms(VoxelKitStats.SrvMeshMiscTicks):0}, instance create {VoxelKitStats.Ms(VoxelKitStats.SrvInstTicks):0} ({VoxelKitStats.SrvCreates}), frees {VoxelKitStats.Ms(VoxelKitStats.SrvFreeTicks):0} ({VoxelKitStats.SrvFrees}), AO fill {VoxelKitStats.Ms(VoxelKitStats.AoFillTicks):0}, AO texture update {VoxelKitStats.Ms(VoxelKitStats.SrvTexTicks):0} ({VoxelKitStats.SrvTexUpdates}); chunks in rebuilt regions {VoxelKitStats.TerrainRebuiltChunks}, chunk shows {VoxelKitStats.TerrainShows} ({VoxelKitStats.TerrainShowVerts / 1000} k vertices; first shows {VoxelKitStats.TerrainShowsNew} with {VoxelKitStats.TerrainShowNewVerts / 1000} k), hides {VoxelKitStats.TerrainHides}; shadow copy {VoxelKitStats.Ms(VoxelKitStats.ShadowCopyTicks):0} ms; draw (pre-draw end to post-draw) {VoxelKitStats.Ms(_drawTicks):0} ms; colliders built {VoxelKitStats.Colliders} in {VoxelKitStats.Ms(VoxelKitStats.ColliderTicks):0} ms (ShapeSetData {VoxelKitStats.Ms(VoxelKitStats.ColliderShapeTicks):0}, face array {VoxelKitStats.Ms(VoxelKitStats.ColliderVariantTicks):0}, body calls {VoxelKitStats.Ms(VoxelKitStats.ColliderBodyTicks):0} of which add shape of a new body {VoxelKitStats.Ms(VoxelKitStats.ColliderAddTicks):0}, pick {VoxelKitStats.Ms(VoxelKitStats.ColliderPickTicks):0}), skipped {VoxelKitStats.ColliderSkipped}; GC pause {GC.GetTotalPauseDuration().TotalMilliseconds - _gcPause0:0} ms";
+        _serverLine = $"PERF | stream pre-draw split, ms per 30 s flight: encode loop {VoxelKitStats.Ms(VoxelKitStats.TerrainEncodeTicks - VoxelKitStats.SurfaceVariantTicks):0}, native arrays {VoxelKitStats.Ms(VoxelKitStats.SurfaceVariantTicks):0}, MeshAddSurface {VoxelKitStats.Ms(VoxelKitStats.SrvMeshAddTicks):0}, MeshClear {VoxelKitStats.Ms(VoxelKitStats.SrvMeshClearTicks):0}, mesh create+material {VoxelKitStats.Ms(VoxelKitStats.SrvMeshMiscTicks):0}, instance create {VoxelKitStats.Ms(VoxelKitStats.SrvInstTicks):0} ({VoxelKitStats.SrvCreates}), frees {VoxelKitStats.Ms(VoxelKitStats.SrvFreeTicks):0} ({VoxelKitStats.SrvFrees}), AO fill {VoxelKitStats.Ms(VoxelKitStats.AoFillTicks):0}, AO texture update {VoxelKitStats.Ms(VoxelKitStats.SrvTexTicks):0} ({VoxelKitStats.SrvTexUpdates}); chunks in rebuilt regions {VoxelKitStats.TerrainRebuiltChunks}, chunk shows {VoxelKitStats.TerrainShows} ({VoxelKitStats.TerrainShowVerts / 1000} k vertices; first shows {VoxelKitStats.TerrainShowsNew} with {VoxelKitStats.TerrainShowNewVerts / 1000} k), hides {VoxelKitStats.TerrainHides}; draw (pre-draw end to post-draw) {VoxelKitStats.Ms(_drawTicks):0} ms; colliders built {VoxelKitStats.Colliders} in {VoxelKitStats.Ms(VoxelKitStats.ColliderTicks):0} ms (ShapeSetData {VoxelKitStats.Ms(VoxelKitStats.ColliderShapeTicks):0}, face array {VoxelKitStats.Ms(VoxelKitStats.ColliderVariantTicks):0}, body calls {VoxelKitStats.Ms(VoxelKitStats.ColliderBodyTicks):0} of which add shape of a new body {VoxelKitStats.Ms(VoxelKitStats.ColliderAddTicks):0}, pick {VoxelKitStats.Ms(VoxelKitStats.ColliderPickTicks):0}), skipped {VoxelKitStats.ColliderSkipped}; GC pause {GC.GetTotalPauseDuration().TotalMilliseconds - _gcPause0:0} ms";
         _detailLine = DetailLine();
         _levelLine = $"PERF | stream region rebuilds per level (count / k vertices): {string.Join(" ", Enumerable.Range(0, _initialDisplayed.Length).Select(i => $"L{i} {VoxelKitStats.TerrainRebuildsByLod[i]}/{VoxelKitStats.TerrainVertsByLod[i] / 1000}"))}; AO texture upload {VoxelKitStats.Ms(VoxelKitStats.TerrainAoTicks):0} ms";
         _settling = true;
