@@ -18,7 +18,9 @@ public partial class PerfHarness : Node3D
     private int _carves = 200, _perFrame = 4, _shaderAo = 1, _hash;
     private float _radius = 1f, _cluster;
     private int _sub = 1;
-    private string? _raysPath;
+    private bool _hot = true;
+    private float _liveVariation = -1f; // --variation=v: set on Conversions.SharedMaterial after the load (tests live uniform changes)
+    private string? _raysPath, _shotPath;
 
     private enum Phase { Loading, Settle, Carving, Drain, Merge, Done }
     private Phase _phase = Phase.Loading;
@@ -42,7 +44,9 @@ public partial class PerfHarness : Node3D
             else if (a.StartsWith("--per-frame=")) _perFrame = int.Parse(a[12..]);
             else if (a.StartsWith("--radius=")) _radius = float.Parse(a[9..], System.Globalization.CultureInfo.InvariantCulture);
             else if (a == "--hash") _hash = 1;
-            else if (a == "--hot=0") ChunkRenderer.HotChunksEnabled = false;
+            else if (a == "--hot=0") _hot = false;
+            else if (a.StartsWith("--variation=")) _liveVariation = float.Parse(a[12..], CultureInfo.InvariantCulture);
+            else if (a.StartsWith("--screenshot=")) _shotPath = a[13..];
             else if (a.StartsWith("--cluster=")) _cluster = float.Parse(a[10..], CultureInfo.InvariantCulture);
             else if (a.StartsWith("--sub=")) _sub = int.Parse(a[6..]);
             else if (a.StartsWith("--rays=")) _raysPath = a[7..];
@@ -51,7 +55,7 @@ public partial class PerfHarness : Node3D
         }
         VoxelKitStats.Enabled = true;
         if (_hash != 0) ChunkRenderer.DebugHashes = new();
-        _world = new VoxelWorld { Name = "VoxelWorld", ShaderAo = _shaderAo != 0, CollisionSubdivision = _sub };
+        _world = new VoxelWorld { Name = "VoxelWorld", ShaderAo = _shaderAo != 0, CollisionSubdivision = _sub, HotChunks = _hot };
         AddChild(_world);
         AddChild(new DirectionalLight3D { RotationDegrees = new Vector3(-55, -35, 0), ShadowEnabled = true });
         _camera = new Camera3D { Position = new Vector3(15, 14, 15), Far = 200f };
@@ -81,7 +85,7 @@ public partial class PerfHarness : Node3D
                 }
                 break;
             case Phase.Settle:
-                if (++_settleFrames >= 60) { CastRays("before"); BeginCarving(); }
+                if (++_settleFrames >= 60) { CastRays("before"); Shot("before"); if (_liveVariation >= 0) Conversions.SharedMaterial.SetShaderParameter("variation", _liveVariation); BeginCarving(); }
                 break;
             case Phase.Carving:
                 RecordFrame(frameMs);
@@ -177,6 +181,15 @@ public partial class PerfHarness : Node3D
         GD.Print($"PERF | rays {tag}: {hits} hits of 10000");
     }
 
+    /// <summary>--screenshot=path: saves the viewport as path.tag.png (use a visible window; compare PNGs between builds).</summary>
+    private void Shot(string tag)
+    {
+        if (_shotPath == null) return;
+        var img = GetViewport().GetTexture().GetImage();
+        img.SavePng($"{_shotPath}.{tag}.png");
+        GD.Print($"PERF | screenshot {tag} {img.GetWidth()}x{img.GetHeight()}");
+    }
+
     private static double Percentile(List<double> v, double p)
     {
         if (v.Count == 0) return 0;
@@ -204,6 +217,7 @@ public partial class PerfHarness : Node3D
         GD.Print($"PERF | main-thread managed alloc {alloc / 1024.0:0} KiB ({alloc / 1024.0 / n:0.0} KiB/carve), gen0 GCs {gc0}");
         CastRays("after");
         GD.Print($"PERF | frame time avg {_frameMs.Average():0.00} ms, p99 {Percentile(_frameMs, 0.99):0.00} ms, max {_frameMs.Max():0.00} ms; apply-per-frame p99 {Percentile(_applyMs, 0.99):0.000} ms");
+        GD.Print($"PERF | AO array growths {ChunkRenderer.DebugAoGrowths} ({ChunkRenderer.DebugAoGrowMs:0.00} ms)");
         GD.Print($"PERF | instances now {ChunkRenderer.DebugInstances}, max {ChunkRenderer.DebugMaxInstances}, hot chunks created {ChunkRenderer.DebugHotCreated}, merged back {ChunkRenderer.DebugMerged}");
         if (_hash != 0) ChunkRenderer.DebugMergeAll = true;
         if (_hash != 0) { _phase = Phase.Merge; _quiet = 0; return; }
@@ -223,6 +237,7 @@ public partial class PerfHarness : Node3D
             GD.Print($"PERF | collision hash {h:x16} over {cf.Length} vertices");
         }
         if (_hash != 0) GD.Print($"PERF | final upload hash {ChunkRenderer.DebugFinalHash():x16} over {ChunkRenderer.DebugHashes!.Count} regions");
+        Shot("after");
         _phase = Phase.Done;
         GetTree().Quit();
     }

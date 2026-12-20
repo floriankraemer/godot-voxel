@@ -35,7 +35,7 @@ The folder contains:
 | --- | --- |
 | `addons/voxelkit/Core/**` | Engine-independent core, namespace `VoxelKit`. Uses `System.Numerics` only. |
 | `addons/voxelkit/*.cs` | Godot side, namespace `VoxelKit.Engine`. |
-| `addons/voxelkit/shaders/` | `voxel.gdshader`, `voxel.gdshaderinc`, `voxel_shader_ao.gdshader`. |
+| `addons/voxelkit/shaders/` | `voxel.gdshader`, `voxel.gdshaderinc`, `voxel_shader_ao.gdshader`, `voxel_shader_ao_array.gdshader` (world regions in shader-AO mode). |
 | `addons/voxelkit/plugin.cfg`, `VoxelKitPlugin.cs` | Optional editor plugin entry. |
 
 The Godot C# build compiles every `.cs` file under the project folder into the game assembly. Core and Godot side are

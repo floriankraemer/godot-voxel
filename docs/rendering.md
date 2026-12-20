@@ -52,7 +52,10 @@ mesh therefore has fewer quads. The shader computes the same corner rule per fra
   (`MeshData.Occupancy`).
 - The fragment shader reads the solidity of the voxels around the face, applies the same rule, and interpolates bilinearly
   across the face.
-- Each region has its own material with the `voxel_shader_ao` shader.
+- The occupancy textures of all regions are layers of one `Texture2DArray` (a "page", at most 256 layers; a bigger world
+  gets more pages). All regions of a page, hot chunks included, draw with **one** material using
+  `voxel_shader_ao_array.gdshader`; each instance names its layer through the instance uniform `region_layer`.
+  `voxel_shader_ao.gdshader` is unchanged for projects that use it directly.
 
 The source comment in `VoxelWorld.ShaderAo` reports 15 to 45 percent fewer quads on typical built scenes. That figure
 was not re-measured for this documentation. Use the benchmark or your own scene to check it.
@@ -131,11 +134,16 @@ Conversions.SharedMaterial.SetShaderParameter("ao_albedo", 0.35f);
 | --- | --- | --- | --- | --- |
 | `variation` | `float` | `0.06` | 0 to 0.3 | Strength of the per-voxel brightness variation. 0.05 is plus or minus 2.5 percent. |
 | `ao_albedo` | `float` | `0.25` | 0 to 1 | How much of the AO also darkens the albedo. The rest goes through the AO channel, which only affects ambient light. |
-| `ao_occupancy` | `sampler2D` | (set per region) | — | Shader-AO mode only. Set by the renderer on each region's own material. |
+| `ao_occupancy` | `sampler2DArray` | (set by the renderer) | — | Shader-AO mode only, in `voxel_shader_ao_array.gdshader`. One layer per render region. |
+| `region_layer` | `instance uniform int` | `0` | — | Shader-AO mode only. Set by the renderer on each region and hot-chunk instance. |
 
-In shader-AO mode each render region of the world gets its **own** material (it needs its own `ao_occupancy`
-texture). When the renderer creates such a material, it copies `variation` and `ao_albedo` from `SharedMaterial`. Set
-these uniforms before the world loads. A change made later reaches only regions created after it.
+In shader-AO mode the world's regions share a few materials of their own (one per page of up to 256 regions, so usually
+one) instead of one each. The renderer copies `variation` and `ao_albedo` from `SharedMaterial` to them whenever they
+change (checked once per frame), so **changes to these uniforms apply to the world at once**, also after `Load`. Earlier
+versions copied them once when a region was created, so a later change reached only new regions. The values are copied,
+not shared: replacing the shader or setting other uniforms on `SharedMaterial` does not affect the world.
+Growing a page (it doubles when full, starting at about 8 MB of layers) re-creates the array from the CPU copies, about
+8 ms per growth for the bench scene (2 growths while loading 64 regions).
 
 ### Vertex streams
 
@@ -239,8 +247,7 @@ Ownership: an instance taken from `MeshScheduler.TryTakeResult` belongs to the c
 
 ## Notes
 
-- Shader-AO region materials copy `SharedMaterial`'s uniforms once, when they are created (see above). Set the
-  uniforms before calling `Load`.
+- Shader-AO region materials follow `SharedMaterial`'s `variation` and `ao_albedo` live (see above).
 - Crumbs from debris are drawn with a Godot `StandardMaterial3D`, not the voxel shader. See
   [destruction-and-debris.md](destruction-and-debris.md#crumb-behaviour).
 - The region format check and its fallback are internal. They need no setting. `RegionSurface` is an internal class.
