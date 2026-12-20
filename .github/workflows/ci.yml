@@ -50,7 +50,7 @@ jobs:
         shell: bash
         run: |
           coverage=()
-          if [ "${{ runner.os }}" = "Linux" ]; then coverage=(--collect "XPlat Code Coverage" -- DataCollectionRunSettings.DataCollector.Configuration.Format=cobertura,opencover); fi
+          if [ "${{ runner.os }}" = "Linux" ]; then coverage=(--collect "XPlat Code Coverage" --settings tests/VoxelKit.Core.Tests/coverage.runsettings); fi
           dotnet test tests/VoxelKit.Core.Tests --no-build --logger "trx;LogFileName=results.trx" --results-directory TestResults "${coverage[@]}"
 
       - name: SonarCloud end
