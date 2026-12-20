@@ -32,6 +32,8 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
+      # Coverage is measured for the engine-independent Core (unit tests); the Godot side, demo and tools are
+      # verified in-engine by the demo/perf harness (hashes, screenshot tests), not by unit tests.
       - name: SonarCloud begin
         if: runner.os == 'Linux' && env.SONAR_TOKEN != ''
         continue-on-error: true   # a SonarCloud outage must not fail the build
@@ -40,7 +42,8 @@ jobs:
           dotnet sonarscanner begin /k:"floriankraemer_godot-voxel" /o:"floriankraemer" \
             /d:sonar.host.url="https://sonarcloud.io" /d:sonar.token="${SONAR_TOKEN}" \
             /d:sonar.cs.opencover.reportsPaths="TestResults/**/coverage.opencover.xml" \
-            /d:sonar.cs.vstest.reportsPaths="TestResults/*.trx"
+            /d:sonar.cs.vstest.reportsPaths="TestResults/*.trx" \
+            /d:sonar.coverage.exclusions="addons/voxelkit/*.cs,demo/**,tools/**,tests/**"
 
       # VoxelKit.sln holds Core, tests, bench and the demo (add-on Godot side, built against Godot.NET.Sdk from NuGet; no Godot binary needed).
       - name: Build
