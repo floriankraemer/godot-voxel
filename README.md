@@ -3,6 +3,7 @@
 [![CI](https://github.com/floriankraemer/godot-voxel/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/floriankraemer/godot-voxel/actions/workflows/ci.yml)
 [![Tests](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/floriankraemer/godot-voxel/badges/tests.json)](https://github.com/floriankraemer/godot-voxel/actions/workflows/ci.yml)
 [![Core coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/floriankraemer/godot-voxel/badges/coverage.json)](https://github.com/floriankraemer/godot-voxel/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/floriankraemer/godot-voxel/graph/badge.svg)](https://codecov.io/gh/floriankraemer/godot-voxel)
 [![CodeQL](https://github.com/floriankraemer/godot-voxel/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/floriankraemer/godot-voxel/actions/workflows/codeql.yml)
 [![License](https://img.shields.io/github/license/floriankraemer/godot-voxel)](LICENSE)
 

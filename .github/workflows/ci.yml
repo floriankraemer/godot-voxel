@@ -16,6 +16,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write   # publish the badge data to the `badges` branch
+      id-token: write   # Codecov upload via OIDC (no token secret)
     strategy:
       fail-fast: false
       matrix:
@@ -23,12 +24,22 @@ jobs:
     env:
       DOTNET_NOLOGO: true
       DOTNET_CLI_TELEMETRY_OPTOUT: true
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}   # SonarCloud analysis runs only when this secret is set (not on fork PRs)
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
+
+      - name: SonarCloud begin
+        if: runner.os == 'Linux' && env.SONAR_TOKEN != ''
+        run: |
+          dotnet tool install --global dotnet-sonarscanner
+          dotnet sonarscanner begin /k:"floriankraemer_godot-voxel" /o:"floriankraemer" \
+            /d:sonar.host.url="https://sonarcloud.io" /d:sonar.token="${SONAR_TOKEN}" \
+            /d:sonar.cs.opencover.reportsPaths="TestResults/**/coverage.opencover.xml" \
+            /d:sonar.cs.vstest.reportsPaths="TestResults/*.trx"
 
       # VoxelKit.sln holds Core, tests, bench and the demo (add-on Godot side, built against Godot.NET.Sdk from NuGet; no Godot binary needed).
       - name: Build
@@ -39,8 +50,21 @@ jobs:
         shell: bash
         run: |
           coverage=()
-          if [ "${{ runner.os }}" = "Linux" ]; then coverage=(--collect "XPlat Code Coverage"); fi
+          if [ "${{ runner.os }}" = "Linux" ]; then coverage=(--collect "XPlat Code Coverage" -- DataCollectionRunSettings.DataCollector.Configuration.Format=cobertura,opencover); fi
           dotnet test tests/VoxelKit.Core.Tests --no-build --logger "trx;LogFileName=results.trx" --results-directory TestResults "${coverage[@]}"
+
+      - name: SonarCloud end
+        if: always() && runner.os == 'Linux' && env.SONAR_TOKEN != ''
+        run: dotnet sonarscanner end /d:sonar.token="${SONAR_TOKEN}"
+
+      - name: Upload coverage to Codecov
+        if: always() && runner.os == 'Linux' && github.event.pull_request.head.repo.fork != true
+        uses: codecov/codecov-action@v7
+        with:
+          use_oidc: true
+          files: TestResults/**/coverage.cobertura.xml
+          flags: core
+          fail_ci_if_error: false
 
       # Badge data (shields.io endpoint JSON) computed from this run's results; published to the `badges` branch on pushes to main.
       - name: Badge data
