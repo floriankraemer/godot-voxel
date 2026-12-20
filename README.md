@@ -1,5 +1,11 @@
 # VoxelKit for Godot
 
+[![CI](https://github.com/floriankraemer/godot-voxel/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/floriankraemer/godot-voxel/actions/workflows/ci.yml)
+[![Tests](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/floriankraemer/godot-voxel/badges/tests.json)](https://github.com/floriankraemer/godot-voxel/actions/workflows/ci.yml)
+[![Core coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/floriankraemer/godot-voxel/badges/coverage.json)](https://github.com/floriankraemer/godot-voxel/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/floriankraemer/godot-voxel/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/floriankraemer/godot-voxel/actions/workflows/codeql.yml)
+[![License](https://img.shields.io/github/license/floriankraemer/godot-voxel)](LICENSE)
+
 Destructible voxel worlds for Godot 4 in C#. VoxelKit stores large worlds in chunks, meshes them with a greedy
 mesher on worker threads, gives them collision, and lets you carve them at runtime. Loose pieces break off and fall as
 rigid bodies, and small fragments fly off as debris.

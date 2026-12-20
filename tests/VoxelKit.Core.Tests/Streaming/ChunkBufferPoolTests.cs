@@ -164,7 +164,8 @@ public class ChunkBufferPoolTests
         var wr = new Random(7);
         var sw = System.Diagnostics.Stopwatch.StartNew();
         int ops = 0;
-        while (sw.Elapsed.TotalSeconds < 3)
+        // at least 3 s and 2000 writer ops (slow runners and coverage instrumentation need longer), at most 60 s
+        while ((sw.Elapsed.TotalSeconds < 3 || ops < 2000) && sw.Elapsed.TotalSeconds < 60)
         {
             Int3 c = Pick(wr);
             if (vol.IsResident(c)) vol.EvictChunk(c);
@@ -193,7 +194,7 @@ public class ChunkBufferPoolTests
         var live = new HashSet<Int3>();
         int taken = 0;
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        while (sw.Elapsed.TotalSeconds < 3)
+        while ((sw.Elapsed.TotalSeconds < 3 || taken < 200) && sw.Elapsed.TotalSeconds < 60)   // work-bounded on slow runners
         {
             var c = new Int3(rng.Next(8), rng.Next(2), rng.Next(8));
             if (live.Contains(c) && rng.Next(2) == 0) { vol.EvictChunk(c); live.Remove(c); }
@@ -201,6 +202,7 @@ public class ChunkBufferPoolTests
             for (int k = 0; k < 4; k++) if (sched.TryTakeResult(out _, out MeshData m)) { taken++; sched.Return(m); }
             pool.Reclaim();
         }
+        sw.Restart();
         while (sched.Pending > 0 && sw.Elapsed.TotalSeconds < 10) { while (sched.TryTakeResult(out _, out MeshData m)) { taken++; sched.Return(m); } Thread.Sleep(1); }
         Assert.True(taken > 100, $"{taken} meshes");
     }

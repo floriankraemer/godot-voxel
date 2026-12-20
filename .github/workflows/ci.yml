@@ -14,6 +14,8 @@ jobs:
   test:
     name: Build and test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write   # publish the badge data to the `badges` branch
     strategy:
       fail-fast: false
       matrix:
@@ -32,8 +34,31 @@ jobs:
       - name: Build
         run: dotnet build VoxelKit.sln
 
+      # Coverage (coverlet) is collected on Ubuntu only; it covers the engine-independent Core.
       - name: Test
-        run: dotnet test tests/VoxelKit.Core.Tests --no-build --logger "trx;LogFileName=results.trx" --results-directory TestResults
+        shell: bash
+        run: |
+          coverage=()
+          if [ "${{ runner.os }}" = "Linux" ]; then coverage=(--collect "XPlat Code Coverage"); fi
+          dotnet test tests/VoxelKit.Core.Tests --no-build --logger "trx;LogFileName=results.trx" --results-directory TestResults "${coverage[@]}"
+
+      # Badge data (shields.io endpoint JSON) computed from this run's results; published to the `badges` branch on pushes to main.
+      - name: Badge data
+        if: always() && runner.os == 'Linux'
+        run: python3 .github/scripts/badges.py TestResults badges >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish badges
+        if: always() && runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd badges
+          git init -q -b badges
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Badges for ${GITHUB_SHA::7}"
+          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" badges
 
       - name: Upload test results
         if: always()
