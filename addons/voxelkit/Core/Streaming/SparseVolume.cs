@@ -92,12 +92,13 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource, IReadEpochSource,
         public Payload Payload;         // replaced with Volatile.Write
         public bool Dirty;              // writer only
         public bool Dead;               // writer only
+        public uint Open;               // IChunkSource.OpenFaces: written by the writer inside a version window, read with Volatile
         public Slot(int x, int y, int z, uint version, Payload payload) { X = x; Y = y; Z = z; Version = version; Payload = payload; }
 
         /// <summary>Writer thread, pooled volumes: a slot that left the table and passed the reclaim grace starts a new life.</summary>
         public void Reinit(int x, int y, int z, uint version, Payload payload)
         {
-            X = x; Y = y; Z = z; Version = version; Payload = payload; Dirty = false; Dead = false;
+            X = x; Y = y; Z = z; Version = version; Payload = payload; Dirty = false; Dead = false; Open = 0;
         }
     }
 
@@ -297,6 +298,28 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource, IReadEpochSource,
     {
         Slot? s = Find(chunk);
         return s == null ? 0u : Volatile.Read(ref s.Version);
+    }
+
+    /// <inheritdoc/>
+    public uint OpenFaces(Int3 chunk)
+    {
+        Slot? s = Find(chunk);
+        return s == null ? 0u : Volatile.Read(ref s.Open);
+    }
+
+    /// <summary>Sets the faces whose neighbour the mesher treats as empty (<see cref="IChunkSource.OpenFaces"/>); writer thread.
+    /// Bumps the chunk's version and, with <paramref name="markDirty"/>, marks it dirty when the mask changes; returns whether it changed.
+    /// False for a chunk that is not resident.</summary>
+    public bool SetOpenFaces(Int3 chunk, uint mask, bool markDirty = true)
+    {
+        Slot? s = Find(_table, chunk.X, chunk.Y, chunk.Z);
+        if (s == null || s.Open == mask) return false;
+        ref uint ver = ref s.Version;
+        Volatile.Write(ref ver, ver + 1);
+        Volatile.Write(ref s.Open, mask);
+        Volatile.Write(ref ver, ver + 1);
+        if (markDirty) MarkDirty(s);
+        return true;
     }
 
     /// <inheritdoc/>

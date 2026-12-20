@@ -163,6 +163,9 @@ public sealed class ResidencyOptions
     public bool PackRender { get; init; }
     /// <summary>Also hash the geometry of every mesh on the workers (<see cref="MeshScheduler.GeometryHash"/>), so a renderer can skip re-uploading a re-mesh that changed nothing visible. Default false.</summary>
     public bool GeometryHash { get; init; }
+    /// <summary>Build border walls on chunk faces that touch another level (<see cref="ClipmapLayout.SeamMask"/>) so no cracks open between
+    /// levels of different cell size. Costs some extra faces and meshes the underground chunks along level borders. Default false.</summary>
+    public bool LodSeams { get; init; }
     /// <summary>Collision sub-cells per chunk edge, 1 (default), 2 or 4 (<see cref="MeshScheduler.CollisionSplit"/>). The mesher builds collision triangles for every level; only a game that uses them (level 0) reads them.</summary>
     public int CollisionSplit { get; init; } = 1;
     /// <summary>Highest level whose meshes carry collision triangles (default <see cref="int.MaxValue"/>: all, as before). A renderer that only
@@ -267,6 +270,7 @@ public sealed class ResidencyManager : IDisposable
         public byte Saved;          // store lookup: 0 not asked, 1 asked, 2 not in the store, 3 in the store (load it instead of generating)
         public ushort Conn = ChunkConnectivity.AllConnected;   // LOD 0: from the last mesh (ResidencyOptions.Connectivity)
         public bool HasConn;
+        public uint Seam;           // OpenFaces mask the volume holds (a superset of what is needed until the next mesh, see UpdateSeam)
     }
 
     private struct Entry { public Rec R; public int Gen; public double Key; }
@@ -878,7 +882,11 @@ public sealed class ResidencyManager : IDisposable
                     if (desired)
                     {
                         if (r == null) Create(n, c);
-                        else if (!r.Wanted) MakeWanted(r);
+                        else
+                        {
+                            if (!r.Wanted) MakeWanted(r);
+                            if (_o.LodSeams) UpdateSeam(r);
+                        }
                     }
                     else if (r != null && r.Wanted) MakeUnwanted(r);
                 }
@@ -941,7 +949,7 @@ public sealed class ResidencyManager : IDisposable
         Rec r = _recPool.Count > 0 ? _recPool.Pop() : new Rec();
         r.Lod = lod; r.C = c; r.Gen = _nextGen++; r.State = state; r.Wanted = wanted;
         r.MeshPending = false; r.Air = false; r.Visible = false; r.Mesh = null;
-        r.RequestedAt = _time; r.MeshCount = 0; r.BlockedEpoch = -1; r.Waiting = false; r.InstalledAt = 0; r.Pooled = false; r.Edited = false; r.Saved = 0; r.Conn = ChunkConnectivity.AllConnected; r.HasConn = false;
+        r.RequestedAt = _time; r.MeshCount = 0; r.BlockedEpoch = -1; r.Waiting = false; r.InstalledAt = 0; r.Pooled = false; r.Edited = false; r.Saved = 0; r.Conn = ChunkConnectivity.AllConnected; r.HasConn = false; r.Seam = 0;
         return r;
     }
 
@@ -1178,11 +1186,98 @@ public sealed class ResidencyManager : IDisposable
         }
     }
 
+    /// <summary>Gives an installed chunk the seam mask its position needs now (a change remeshes it, see <see cref="SeamMaskChanges"/>).</summary>
+    private void UpdateSeam(Rec r)
+    {
+        if (r.State < ResidencyState.Installed || r.State == ResidencyState.Evicting || r.Air) return;
+        uint m = NeededSeams(r.Lod, r.C);
+        // A wall that is no longer needed only costs faces buried in the terrain, so it is dropped at the next mesh (RequestMesh)
+        // instead of remeshing the chunk for it; a wall that is newly needed (a coarser neighbour appeared) must go in at once.
+        if ((m & ~r.Seam) == 0) return;
+        m |= r.Seam;
+        r.Seam = m;
+        if (_vols[r.Lod].SetOpenFaces(r.C, m) && r.MeshCount > 0) SeamMaskChanges++;
+    }
+
+    private bool UniformSolid(int lod, Int3 c) => _vols[lod].IsChunkUniform(c, out byte id) && id != 0;
+
+    private static Int3 Step(Int3 c, int face) => (face >> 1) switch
+    {
+        0 => new Int3(c.X + ((face & 1) == 0 ? 1 : -1), c.Y, c.Z),
+        1 => new Int3(c.X, c.Y + ((face & 1) == 0 ? 1 : -1), c.Z),
+        _ => new Int3(c.X, c.Y, c.Z + ((face & 1) == 0 ? 1 : -1)),
+    };
+
+    /// <summary>The structural seam mask without the faces whose neighbouring chunks in the other level are known to be solid throughout
+    /// (a wall there would be buried: deep underground chunks along a level border stay unmeshed).</summary>
+    private uint NeededSeams(int lod, Int3 c)
+    {
+        uint m = _layout.SeamMask(lod, c);
+        for (int f = 0; f < 6; f++)
+        {
+            if ((m & 1u << f) == 0) continue;
+            Int3 nb = Step(c, f);
+            bool solid;
+            if (!_layout.InFootprint(lod, nb)) solid = UniformSolid(lod + 1, new Int3(nb.X >> 1, nb.Y >> 1, nb.Z >> 1));
+            else
+            {
+                // the 2 x 2 chunks of the finer level that touch the shared face
+                int a = f >> 1, near = (f & 1) == 0 ? 0 : 1;
+                solid = true;
+                for (int i = 0; i < 4 && solid; i++)
+                {
+                    int u = i & 1, v = i >> 1;
+                    Int3 fc = a switch
+                    {
+                        0 => new Int3(2 * nb.X + near, 2 * nb.Y + u, 2 * nb.Z + v),
+                        1 => new Int3(2 * nb.X + u, 2 * nb.Y + near, 2 * nb.Z + v),
+                        _ => new Int3(2 * nb.X + u, 2 * nb.Y + v, 2 * nb.Z + near),
+                    };
+                    solid = UniformSolid(lod - 1, fc);
+                }
+            }
+            if (solid) m &= ~(1u << f);
+        }
+        return m;
+    }
+
+    /// <summary>A chunk appeared or changed: the chunks across its level borders may need (or no longer need) their walls.</summary>
+    private void PokeAcross(Rec r)
+    {
+        uint m = _layout.SeamMask(r.Lod, r.C);
+        for (int f = 0; f < 6; f++)
+        {
+            if ((m & 1u << f) == 0) continue;
+            Int3 nb = Step(r.C, f);
+            if (!_layout.InFootprint(r.Lod, nb))
+            {
+                if (_recs[r.Lod + 1].TryGetValue(new Int3(nb.X >> 1, nb.Y >> 1, nb.Z >> 1), out Rec? o)) UpdateSeam(o);
+                continue;
+            }
+            int a = f >> 1, near = (f & 1) == 0 ? 0 : 1;
+            for (int i = 0; i < 4; i++)
+            {
+                int u = i & 1, v = i >> 1;
+                Int3 fc = a switch
+                {
+                    0 => new Int3(2 * nb.X + near, 2 * nb.Y + u, 2 * nb.Z + v),
+                    1 => new Int3(2 * nb.X + u, 2 * nb.Y + near, 2 * nb.Z + v),
+                    _ => new Int3(2 * nb.X + u, 2 * nb.Y + v, 2 * nb.Z + near),
+                };
+                if (_recs[r.Lod - 1].TryGetValue(fc, out Rec? o)) UpdateSeam(o);
+            }
+        }
+    }
+
+    /// <summary>Meshed chunks that were queued for a new mesh because the level next to them changed (<see cref="ResidencyOptions.LodSeams"/>).</summary>
+    public long SeamMaskChanges;
+
     private void OnInstalled(Rec r)
     {
         r.State = ResidencyState.Installed;
         r.InstalledAt = _time;
         r.Air = _vols[r.Lod].IsChunkUniform(r.C, out byte id) && id == 0;
+        if (_o.LodSeams) { r.Seam = 0; UpdateSeam(r); PokeAcross(r); }
         if (r.Wanted && r.Air)
         {
             r.State = ResidencyState.Meshed;
@@ -1211,6 +1306,11 @@ public sealed class ResidencyManager : IDisposable
 
     private void RequestMesh(Rec r)
     {
+        if (_o.LodSeams && r.Seam != 0)
+        {
+            uint m = NeededSeams(r.Lod, r.C);
+            if (m != r.Seam) { r.Seam = m; _vols[r.Lod].SetOpenFaces(r.C, m, markDirty: false); }
+        }
         if (!r.MeshPending) { r.MeshPending = true; _meshPendingCount++; }
         _reqKeys.Add(LodChunkSource.Key(r.Lod, r.C));      // flushed under one scheduler lock at the end of RequestMeshes
         _reqPri.Add(MeshPriority(r));
@@ -1277,6 +1377,7 @@ public sealed class ResidencyManager : IDisposable
             {
                 if (!_recs[n].TryGetValue(c, out Rec? r) || r.State < ResidencyState.Installed || r.State == ResidencyState.Evicting) continue;
                 bool air = v.IsChunkUniform(c, out byte id) && id == 0;
+                if (_o.LodSeams && r.MeshCount > 0) PokeAcross(r);       // an edit may have changed what the chunks across a level border see
                 if (air && r.Air) continue;
                 r.Air = air;
                 if (!r.Wanted) continue;      // retired chunks are meshed when they become wanted again
@@ -1697,4 +1798,6 @@ internal sealed class LodChunkSource : IChunkSource, IReadEpochSource
     }
 
     public uint ChunkVersion(Int3 chunk) => Pick(chunk, out Int3 c)?.ChunkVersion(c) ?? 0;
+
+    public uint OpenFaces(Int3 chunk) => Pick(chunk, out Int3 c)?.OpenFaces(c) ?? 0;
 }
