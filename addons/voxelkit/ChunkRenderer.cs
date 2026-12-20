@@ -522,6 +522,8 @@ internal sealed class ChunkRenderer
     /// node's _Process and before the frame is drawn. Does nothing (and allocates nothing) when no region is dirty.</summary>
     /// <summary>Stopwatch ticks spent in the pre-draw upload of every renderer so far (main thread; the streaming node differences it per frame to learn what an upload costs).</summary>
     internal static long PreDrawTicksTotal;
+    /// <summary>Measurement hook: stopwatch ticks and count of transform re-applications to all region instances (node moves, floating-origin shifts).</summary>
+    internal static long XfApplyTicks, XfApplyCount;
 
     private void OnFramePreDraw()
     {
@@ -541,6 +543,7 @@ internal sealed class ChunkRenderer
         if (_xfChanged)
         {
             _xfChanged = false;
+            long xt0 = Stopwatch.GetTimestamp();
             foreach (var r in _regions.Values)
             {
                 if (r.Instance.IsValid) RenderingServer.InstanceSetTransform(r.Instance, RegionTransform(r));
@@ -548,6 +551,8 @@ internal sealed class ChunkRenderer
                     foreach (var h in r.Hot.Values)
                         if (h.Instance.IsValid) RenderingServer.InstanceSetTransform(h.Instance, RegionTransform(r));
             }
+            XfApplyTicks += Stopwatch.GetTimestamp() - xt0;
+            XfApplyCount++;
         }
         if (_atomic.Count > 0 && _batchDepth == 0) ProcessAtomic();
         if (_dirty.Count == 0)

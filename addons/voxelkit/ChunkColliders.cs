@@ -351,15 +351,19 @@ internal sealed class ChunkColliders
 
     private Transform3D _xf = Transform3D.Identity;
     private Int3 _origin;
+    /// <summary>Measurement hook: stopwatch ticks spent moving the chunk bodies for floating-origin shifts.</summary>
+    internal static long ShiftTicks;
 
     /// <summary>Floating origin in level-0 voxels: teleports every chunk body by the change (a transform write each; shapes untouched).</summary>
     public void SetOrigin(Int3 originVoxels)
     {
         if (originVoxels == _origin) return;
         _origin = originVoxels;
+        long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
         foreach (var (chunk, e) in _chunks)
             PhysicsServer3D.BodySetState(e.Body, PhysicsServer3D.BodyState.Transform,
                 Variant.From(ChunkRenderer.ChunkTransform(chunk, _xf, _voxelSize, 0, _origin)));
+        ShiftTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
     }
 
     public void CollectFaces(Aabb worldBounds, Transform3D worldXf, List<Vector3> output)

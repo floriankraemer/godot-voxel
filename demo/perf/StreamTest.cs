@@ -56,6 +56,11 @@ public partial class StreamTest : Node3D
     private readonly List<double[]> _coverage = new();
     private int _settleFrames;
     private int _selfStep;
+    private float _rebase, _rtPos = 8000f;
+    private bool _rtest;
+    private int _rtStep;
+    private readonly List<int> _shiftAt = new();
+    private int _shiftsSeen;
     private Vector3 _selfPoint;
     private string _selfPath = "";
 
@@ -217,6 +222,9 @@ public partial class StreamTest : Node3D
             else if (a.StartsWith("--coarse-ao=")) _coarseAo = a[12..] != "0";
             else if (a.StartsWith("--coarse-shift=")) _coarseShift = int.Parse(a[15..]);
             else if (a == "--selftest") _self = true;
+            else if (a.StartsWith("--rebase=")) _rebase = float.Parse(a[9..], CultureInfo.InvariantCulture);
+            else if (a == "--rebasetest") _rtest = true;
+            else if (a.StartsWith("--rebasepos=")) _rtPos = float.Parse(a[12..], CultureInfo.InvariantCulture);
             else if (a.StartsWith("--screenshot=")) _shot = a[13..];
             else if (a.StartsWith("--csv=")) _csv = a[6..];
         }
@@ -225,7 +233,8 @@ public partial class StreamTest : Node3D
         if (_allocTypes) _typeListener = new StreamAllocListener();
         _gen = TerrainWorld.CreateGenerator();
         _selfPath = $"user://voxelkit_selftest_{Stopwatch.GetTimestamp()}";
-        _terrain = new VoxelTerrain { Name = "VoxelTerrain", ShaderAo = _ao, OcclusionCulling = _occ, CompactVertices = _compact, LodSeams = _seams, CoarseRegionShift = _coarseShift, CoarseShaderAo = _coarseAo, SavePath = _self ? _selfPath : null, AdaptiveDetail = _adaptive, ClosedChunks = _closed, FrameBudgetMs = _frameBudget, AdaptiveDetailSeconds = _adaptiveSeconds };
+        _terrain = new VoxelTerrain { Name = "VoxelTerrain", ShaderAo = _ao, OcclusionCulling = _occ, CompactVertices = _compact, LodSeams = _seams, CoarseRegionShift = _coarseShift, CoarseShaderAo = _coarseAo, SavePath = _self ? _selfPath : null, AdaptiveDetail = _adaptive, ClosedChunks = _closed, FrameBudgetMs = _frameBudget, AdaptiveDetailSeconds = _adaptiveSeconds, RebaseThreshold = _rtest ? 0f : _rebase };
+        _terrain.OriginShifted += d => { _cam.GlobalPosition -= d; _shiftsSeen++; _shiftAt.Add(_nodeMs.Count); };
         AddChild(_terrain);
         AddChild(new DirectionalLight3D { RotationDegrees = new Vector3(-45, -35, 0), ShadowEnabled = true, DirectionalShadowMaxDistance = 150f });
         AddChild(new WorldEnvironment
@@ -239,7 +248,8 @@ public partial class StreamTest : Node3D
                 AmbientLightEnergy = 0.6f,
             },
         });
-        _pos = new Vector3(0, TerrainWorld.GroundY(_gen, 0, 0) + 6f, 0);
+        float sx = _rtest ? _rtPos + 0.037f : 0f, sz = _rtest ? _rtPos * 0.3f + 0.0123f : 0f;
+        _pos = new Vector3(sx, TerrainWorld.GroundY(_gen, sx, sz) + 6f, sz);
         _cam = new Camera3D { Position = _pos, Near = 0.2f, Far = 12000f };
         AddChild(_cam);
         _cam.LookAt(_pos + new Vector3(1, -0.1f, 0.3f));
@@ -270,6 +280,7 @@ public partial class StreamTest : Node3D
         if (!_loaded && _frame % 60 == 0 && _trace && _terrain.GetStreamStats() is { } ls) GD.Print($"PERF | stream load f{_frame} resident {ls.Resident.Sum()} displayed {ls.Displayed.Sum()} requested {ls.Requested} generating {ls.Generating} meshing {ls.MeshPending} wts {ls.WaitingToShow} wn {ls.WaitingForNeighbours} colliders pending {_terrain.PendingChunks}");
         if (!_loaded) { if (Stopwatch.GetElapsedTime(_startTs).TotalSeconds > 120) { GD.Print("PERF | stream: initial detail not reached in 120 s"); Finish(); } return; }
         if (_self) { SelfTest(); return; }
+        if (_rtest) { RebaseTest(); return; }
         if (_settling) { SettleStep(); return; }
         if (!_flying)
         {
@@ -302,7 +313,7 @@ public partial class StreamTest : Node3D
         float dt = (float)delta;
         _pos += new Vector3(_speed, 0, _speed * 0.3f) * dt;
         _pos.Y = TerrainWorld.GroundY(_gen, _pos.X, _pos.Z) + 6f;
-        _cam.Position = _pos;
+        _cam.Position = _pos - _terrain.OriginOffset;
         _flown += dt;
 
         if (_warmGc0 < 0 && _flown >= 10.0) { _warmGc0 = GC.CollectionCount(0); _warmGc2 = GC.CollectionCount(2); _warmAlloc = GC.GetTotalAllocatedBytes(); }
@@ -375,6 +386,166 @@ public partial class StreamTest : Node3D
                 break;
         }
     }
+
+    private sealed record RtSnap(int Accepted, int Meshed, int Requested, int Generating, int MeshPending, string Resident, string Displayed, int Colliders, int Records);
+    private RtSnap Snap()
+    {
+        var st = _terrain.GetStreamStats()!;
+        return new RtSnap(st.MeshesAccepted, st.ChunksMeshed, st.Requested, st.Generating, st.MeshPending, string.Join("/", st.Resident), string.Join("/", st.Displayed), _terrain.ColliderCount, st.Records);
+    }
+    private RtSnap? _rtS0;
+    private Vector3 _rtCarveAbs;
+    private double _rtCarveBefore;
+    private Int3 _rtVoxel0;
+    private byte _rtMat0;
+    private Vector3d _rtHitAbs0, _rtPhysAbs0;
+    private int _rtFails;
+
+    private readonly record struct Vector3d(double X, double Y, double Z)
+    {
+        public static Vector3d Abs(Vector3 w, Vector3 off) => new((double)w.X + off.X, (double)w.Y + off.Y, (double)w.Z + off.Z);
+        public double Dist(Vector3d o) => Math.Sqrt((X - o.X) * (X - o.X) + (Y - o.Y) * (Y - o.Y) + (Z - o.Z) * (Z - o.Z));
+    }
+
+    private void RtCheck(string what, bool ok, string detail = "")
+    {
+        if (!ok) _rtFails++;
+        GD.Print($"PERF | rebasetest {(ok ? "OK  " : "FAIL")} {what}{(detail.Length > 0 ? ": " + detail : "")}");
+    }
+
+    /// <summary>Precision probe: 64 downward rays on a grid around the camera; per ray the physics hit (collider position) against the exact voxel hit, as absolute coordinates in double.</summary>
+    private (double MeanErr, double MaxErr, int N) RtProbe()
+    {
+        var space = GetWorld3D().DirectSpaceState;
+        var off = _terrain.OriginOffset;
+        double sum = 0, max = 0; int n = 0;
+        for (int i = 0; i < 64; i++)
+        {
+            float dx = ((i % 8) - 3.5f) * 1.37f + 0.0371f, dz = ((i / 8) - 3.5f) * 1.37f + 0.0113f;
+            var from = _cam.GlobalPosition + new Vector3(dx, 0, dz);
+            var to = from + Vector3.Down * 30f;
+            if (!_terrain.RaycastVoxels(from, to, out var h)) continue;
+            var r = space.IntersectRay(PhysicsRayQueryParameters3D.Create(from, to));
+            if (r.Count == 0) continue;
+            var p = r["position"].AsVector3();
+            double e = Math.Abs((double)p.Y - h.Point.Y);   // same world frame, only the vertical difference is meaningful for a flat voxel top
+            sum += e; max = Math.Max(max, e); n++;
+        }
+        return (n > 0 ? sum / n : 0, max, n);
+    }
+
+    private static double XfMs(long t) => t * 1000.0 / Stopwatch.Frequency;
+
+    private void RebaseTest()
+    {
+        _frame++;
+        switch (_rtStep)
+        {
+            case 0:
+            {
+                if (_frame < 30) return;
+                var from = _cam.GlobalPosition;
+                var off = _terrain.OriginOffset;
+                bool ok = _terrain.RaycastVoxels(from, from + Vector3.Down * 30f, out var hit);
+                RtCheck("raycast down hits terrain", ok, $"abs point {Vector3d.Abs(hit.Point, off)}");
+                _rtVoxel0 = hit.Voxel; _rtMat0 = hit.Material; _rtHitAbs0 = Vector3d.Abs(hit.Point, off);
+                var r = GetWorld3D().DirectSpaceState.IntersectRay(PhysicsRayQueryParameters3D.Create(from, from + Vector3.Down * 30f));
+                _rtPhysAbs0 = r.Count > 0 ? Vector3d.Abs(r["position"].AsVector3(), off) : default;
+                RtCheck("physics ray hits terrain", r.Count > 0 && r["collider"].AsGodotObject() == _terrain, $"abs point {_rtPhysAbs0}, distance to voxel hit {_rtPhysAbs0.Dist(_rtHitAbs0) * 1000:0.00} mm");
+                var pt = hit.Point + Vector3.Down * 0.05f;
+                _rtCarveAbs = pt + off;   // float: only used to find the point again (centimetre accuracy is enough)
+                bool before = _terrain.IsSolidAt(pt);
+                var cr = _terrain.Carve(pt, 0.5f, 200, false);
+                RtCheck("carve removes voxels", before && cr.Removed > 0 && !_terrain.IsSolidAt(pt), $"removed {cr.Removed}");
+                _rtStep = 1; _frame = 0;
+                break;
+            }
+            case 1:
+            {
+                if (_frame < 120) return;
+                _rtS0 = Snap();
+                {
+                    var f0 = _cam.GlobalPosition; var o0 = _terrain.OriginOffset;
+                    _terrain.RaycastVoxels(f0, f0 + Vector3.Down * 30f, out var h0);
+                    _rtVoxel0 = h0.Voxel; _rtMat0 = h0.Material; _rtHitAbs0 = Vector3d.Abs(h0.Point, o0);
+                    var r0 = GetWorld3D().DirectSpaceState.IntersectRay(PhysicsRayQueryParameters3D.Create(f0, f0 + Vector3.Down * 30f));
+                    _rtPhysAbs0 = r0.Count > 0 ? Vector3d.Abs(r0["position"].AsVector3(), o0) : default;
+                }
+                var pr = RtProbe();
+                GD.Print($"PERF | rebasetest probe before shift (origin {_terrain.OriginVoxels}, camera world {_cam.GlobalPosition}): physics vs voxel hit height error mean {pr.MeanErr * 1000:0.000} mm max {pr.MaxErr * 1000:0.000} mm over {pr.N} rays");
+                if (_shot != null) Shot("before");
+                _rtCam0 = _cam.GlobalPosition + _terrain.OriginOffset;
+                _rtCamBasis = _cam.GlobalBasis;
+                if (_rebase > 0) _terrain.RebaseThreshold = _rebase;
+                _rtStep = 2; _frame = 0;
+                break;
+            }
+            case 2:
+            {
+                if (_frame < 120) return;
+                var s1 = Snap();
+                var off = _terrain.OriginOffset;
+                GD.Print($"PERF | rebasetest after: shifts {_terrain.ShiftCount}, origin {_terrain.OriginVoxels}, offset {off}, camera world {_cam.GlobalPosition}, absolute {Vector3d.Abs(_cam.GlobalPosition, off)}");
+                if (_terrain.ShiftCount > 0)
+                {
+                    int shifts = _terrain.ShiftCount;
+                    var rc = _terrain.RenderCounts;
+                    GD.Print($"PERF | rebasetest shift cost with {rc.Chunks} chunks in {rc.Regions} regions on 9 levels and {_terrain.ColliderCount} colliders: instance transforms {XfMs(ChunkRenderer.XfApplyTicks) / shifts:0.000} ms per shift ({ChunkRenderer.XfApplyCount / shifts} level passes), collider bodies {XfMs(ChunkColliders.ShiftTicks) / shifts:0.000} ms per shift");
+                }
+                if (_rebase > 0) RtCheck("exactly one shift happened", _terrain.ShiftCount == 1 && _shiftsSeen == 1, $"{_terrain.ShiftCount}");
+                RtCheck("no loads, meshes, evictions or collider rebuilds were caused by the shift", s1 == _rtS0, $"before {_rtS0} after {s1}");
+                var from = _cam.GlobalPosition;
+                bool ok = _terrain.RaycastVoxels(from, from + Vector3.Down * 30f, out var hit);
+                RtCheck("raycast hits the same absolute voxel and material", ok && hit.Voxel == _rtVoxel0 && hit.Material == _rtMat0, $"{hit.Voxel} vs {_rtVoxel0}");
+                RtCheck("raycast hit point agrees (absolute, double)", ok && Vector3d.Abs(hit.Point, off).Dist(_rtHitAbs0) < 0.002, $"{Vector3d.Abs(hit.Point, off).Dist(_rtHitAbs0) * 1000:0.000} mm");
+                var r = GetWorld3D().DirectSpaceState.IntersectRay(PhysicsRayQueryParameters3D.Create(from, from + Vector3.Down * 30f));
+                var physAbs = r.Count > 0 ? Vector3d.Abs(r["position"].AsVector3(), off) : default;
+                RtCheck("physics ray hits the same absolute point", r.Count > 0 && physAbs.Dist(_rtPhysAbs0) < 0.005, $"{physAbs.Dist(_rtPhysAbs0) * 1000:0.000} mm");
+                RtCheck("collider surface agrees with rendered voxel surface", r.Count > 0 && ok && physAbs.Dist(Vector3d.Abs(hit.Point, off)) < 0.01, $"{physAbs.Dist(Vector3d.Abs(hit.Point, off)) * 1000:0.000} mm");
+                var pr2 = RtProbe();
+                GD.Print($"PERF | rebasetest probe after shift (origin {_terrain.OriginVoxels}, camera world {_cam.GlobalPosition}): physics vs voxel hit height error mean {pr2.MeanErr * 1000:0.000} mm max {pr2.MaxErr * 1000:0.000} mm over {pr2.N} rays");
+                var carvedWorld = _rtCarveAbs - off;
+                RtCheck("earlier carve is still carved at the same absolute spot", !_terrain.IsSolidAt(carvedWorld) && _terrain.MaterialAt(carvedWorld) == 0);
+                var side = carvedWorld + new Vector3(1.5f, -0.3f, 0f);
+                bool solidSide = _terrain.IsSolidAt(side);
+                var wv = _terrain.WorldToVoxel(carvedWorld);
+                RtCheck("WorldToVoxel/VoxelToWorld round trip", _terrain.WorldToVoxel(_terrain.VoxelToWorld(wv)) == wv && (_terrain.VoxelToWorld(wv) - carvedWorld).Length() < 0.1f, $"{wv}");
+                // a new carve after the shift: carve + IsSolidAt + RaycastVoxels agree
+                var p2 = hit.Point + new Vector3(0.9f, -0.05f, 0.4f);
+                bool ray2 = _terrain.RaycastVoxels(p2 + Vector3.Up * 3f, p2 + Vector3.Down * 3f, out var h2);
+                var q = h2.Point + Vector3.Down * 0.05f;
+                bool b2 = _terrain.IsSolidAt(q);
+                var c2 = _terrain.Carve(q, 0.4f, 200, false);
+                RtCheck("carve after the shift edits the voxels IsSolidAt and the ray see", ray2 && b2 && c2.Removed > 0 && !_terrain.IsSolidAt(q) && _terrain.RaycastVoxels(h2.Point + Vector3.Up * 3f, h2.Point + Vector3.Down * 3f, out var h3) && h3.Distance > h2.Distance + 0.1f, $"removed {c2.Removed}");
+                // camera creep: 0.1 mm per step for 200 steps; how far the camera node's stored float position is from the exact absolute position
+                var camSaved = _cam.GlobalPosition;
+                double maxErr = 0, absX = (double)camSaved.X + _terrain.OriginOffset.X;
+                var offNow = _terrain.OriginOffset;
+                for (int i = 0; i < 200; i++)
+                {
+                    absX += 0.0001;
+                    _cam.GlobalPosition = new Vector3((float)(absX - offNow.X), _cam.GlobalPosition.Y, _cam.GlobalPosition.Z);
+                    maxErr = Math.Max(maxErr, Math.Abs((_cam.GlobalPosition.X + (double)offNow.X) - absX));
+                }
+                GD.Print($"PERF | rebasetest camera creep (200 steps of 0.1 mm at absolute x {absX:0.0} m): max position error of the node's float transform {maxErr * 1000:0.0000} mm (float spacing at that coordinate {MathF.BitIncrement(MathF.Abs(_cam.GlobalPosition.X)) - MathF.Abs(_cam.GlobalPosition.X):0.0000} m)");
+                _cam.GlobalPosition = camSaved;
+                _rtStep = 3; _frame = 0;
+                break;
+            }
+            case 3:
+            {
+                if (_frame < 30) return;
+                if (_shot != null) Shot("after");
+                GD.Print($"PERF | rebasetest {(_rtFails == 0 ? "PASS" : "FAIL " + _rtFails)}");
+                _terrain.Stop();
+                GetTree().Quit();
+                _done = true;
+                break;
+            }
+        }
+    }
+    private Vector3 _rtCam0;
+    private Basis _rtCamBasis;
 
     private int _gcE0, _gcE1, _gcE2;
     private long _allocE, _mainAllocE;
@@ -483,6 +654,11 @@ public partial class StreamTest : Node3D
         GD.Print($"PERF | stream {_speed} m/s over {_flown:0.0} s, {_frameMs.Count} frames");
         GD.Print($"PERF | stream frame ms avg {fa:0.00} p99 {f99:0.00} max {fm:0.00}; frames over 33 ms: {spikes}");
         GD.Print($"PERF | stream NODE main-thread ms (avg/p99/max) incl. pre-draw upload: {na:0.00}/{n99:0.00}/{nm:0.00}");
+        if (_rebase > 0)
+        {
+            double msF(long t) => t * 1000.0 / Stopwatch.Frequency;
+            GD.Print($"PERF | rebase threshold {_rebase} m: {_terrain.ShiftCount} shifts, origin {_terrain.OriginVoxels}, offset {_terrain.OriginOffset}; instance transform pass {msF(ChunkRenderer.XfApplyTicks) / Math.Max(1, ChunkRenderer.XfApplyCount):0.000} ms avg over {ChunkRenderer.XfApplyCount} passes, collider body moves {msF(ChunkColliders.ShiftTicks) / Math.Max(1, _terrain.ShiftCount):0.000} ms avg per shift; node ms in the frame after each shift: {string.Join(", ", _shiftAt.Where(i => i < _nodeMs.Count).Select(i => _nodeMs[i].ToString("0.00")))}");
+        }
         if (_terrain.Residency is { } rmS) GD.Print($"PERF | stream seams={_seams}: meshes accepted during flight {rmS.GetStats().MeshesAccepted - _meshes0}, of them remeshes caused by a level border change {rmS.SeamMaskChanges - _seamChanges0}");
         GD.Print(_detailLine ?? DetailLine());
         if (_levelLine != null) GD.Print(_levelLine);
