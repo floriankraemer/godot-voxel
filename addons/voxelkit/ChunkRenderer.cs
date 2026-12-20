@@ -347,7 +347,7 @@ internal sealed class ChunkRenderer
 
     /// <summary>Whether this renderer's instances are drawn at all (every pass). Independent of cave culling, which only
     /// switches instances to shadows-only. Applies to instances that exist now and to those created later. Default true.
-    /// Not wired into <see cref="VoxelWorld"/> (the node's own <c>Visible</c> does not reach it today).</summary>
+    /// <see cref="VoxelWorld"/> and <see cref="VoxelTerrain"/> forward their node visibility here.</summary>
     internal void SetVisible(bool visible)
     {
         if (_visible == visible) return;

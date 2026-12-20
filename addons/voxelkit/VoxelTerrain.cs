@@ -64,6 +64,10 @@ public partial class VoxelTerrain : Node3D
 
     // ---- settings ----
 
+    /// <summary>Build border walls where levels of different detail meet, so no cracks show between them (default true;
+    /// see docs/streaming.md "Seams"). Takes effect at <see cref="Start"/>.</summary>
+    public bool LodSeams { get; set; } = true;
+
     /// <summary>Directory of the edit store; null or empty (default) = edits are not saved. <c>user://</c> and <c>res://</c> paths are
     /// globalized. Read by <see cref="Start"/>. Only edited chunks are written (see "Persistence" in docs/streaming.md).</summary>
     public string? SavePath { get; set; }
@@ -287,6 +291,7 @@ public partial class VoxelTerrain : Node3D
             MaxLeadMetres = o?.MaxLeadMetres ?? 20f,
             AgingPerSecond = o?.AgingPerSecond ?? 16f,
             MissingSolidId = o?.MissingSolidId ?? 1,
+            LodSeams = LodSeams,
             PackedStorage = o?.PackedStorage ?? true,
             UpdateBudgetMs = o?.UpdateBudgetMs ?? UpdateBudgetMs,
             MeshNeighbourWaitSeconds = o?.MeshNeighbourWaitSeconds ?? 0.25f,

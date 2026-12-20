@@ -70,6 +70,19 @@ public partial class VoxelWorld : Node3D
     /// </summary>
     public bool ShaderAo { get; set; } = true;
 
+    /// <summary>
+    /// Render layers of the world's chunks (<c>VisualInstance3D.Layers</c>, one bit per layer, default 1): cameras and
+    /// lights with a cull mask see the world only on these layers. Live. The chunks are drawn through the RenderingServer,
+    /// not as child nodes, so this is the world's own setting; the node's <c>Visible</c> is honoured the same way.
+    /// </summary>
+    public uint Layers
+    {
+        get => _layers;
+        set { _layers = value; _renderer?.SetLayerMask(value); }
+    }
+
+    private uint _layers = 1;
+
     /// <summary>Chunks per render region edge as a power of two, 0 to 3. Default 1: regions of 2×2×2 chunks, one draw
     /// call each. 0 draws every chunk on its own; larger regions mean fewer draw calls but bigger re-uploads after an
     /// edit. Read when a pass starts, like <see cref="ShaderAo"/>.</summary>
@@ -203,6 +216,12 @@ public partial class VoxelWorld : Node3D
 
     public override void _ExitTree() => Teardown();
 
+    public override void _Notification(int what)
+    {
+        // Chunks are RenderingServer instances, not child nodes: hiding the node (or a parent) must reach them explicitly.
+        if (what == NotificationVisibilityChanged) _renderer?.SetVisible(IsVisibleInTree());
+    }
+
     private void StartPass()
     {
         var vol = _volume!;
@@ -210,6 +229,8 @@ public partial class VoxelWorld : Node3D
         vol.ClearDirty();
         bool shaderAo = ShaderAo;
         _renderer = new ChunkRenderer(world.Scenario, _voxelSize, shaderAo, RenderRegionShift, CompactVertices ? _palette : null) { HotChunks = HotChunks };
+        _renderer.SetLayerMask(_layers);
+        _renderer.SetVisible(IsVisibleInTree());
         _culler = OcclusionCulling ? new CaveCuller(vol.SizeInChunks) : null;
         _lastCullCell = new Int3(int.MinValue, 0, 0);
         _renderer.Culler = _culler;

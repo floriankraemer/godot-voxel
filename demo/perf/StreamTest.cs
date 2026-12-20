@@ -16,7 +16,8 @@ namespace VoxelKitDemo;
 public partial class StreamTest : Node3D
 {
     private float _speed = 50f, _seconds = 30f;
-    private bool _ao = true, _occ, _compact, _coarseAo = true;
+    private bool _ao = true, _occ, _compact, _seams = true, _coarseAo = true;
+    private long _meshes0, _seamChanges0;
     private string? _shot;
     private VoxelTerrain _terrain = null!;
     private Camera3D _cam = null!;
@@ -63,6 +64,7 @@ public partial class StreamTest : Node3D
             else if (a.StartsWith("--ao=")) _ao = a[5..] != "0";
             else if (a.StartsWith("--occlusion=")) _occ = a[12..] == "1";
             else if (a == "--compact=1") _compact = true;
+            else if (a.StartsWith("--seams=")) _seams = a[8..] != "0";
             else if (a == "--trace") _trace = true;
             else if (a == "--profile") _profile = true;
             else if (a == "--alloc-types") _allocTypes = true;
@@ -78,7 +80,7 @@ public partial class StreamTest : Node3D
         if (_allocTypes) _typeListener = new StreamAllocListener();
         _gen = TerrainWorld.CreateGenerator();
         _selfPath = $"user://voxelkit_selftest_{Stopwatch.GetTimestamp()}";
-        _terrain = new VoxelTerrain { Name = "VoxelTerrain", ShaderAo = _ao, OcclusionCulling = _occ, CompactVertices = _compact, CoarseRegionShift = _coarseShift, CoarseShaderAo = _coarseAo, SavePath = _self ? _selfPath : null };
+        _terrain = new VoxelTerrain { Name = "VoxelTerrain", ShaderAo = _ao, OcclusionCulling = _occ, CompactVertices = _compact, LodSeams = _seams, CoarseRegionShift = _coarseShift, CoarseShaderAo = _coarseAo, SavePath = _self ? _selfPath : null };
         AddChild(_terrain);
         AddChild(new DirectionalLight3D { RotationDegrees = new Vector3(-45, -35, 0), ShadowEnabled = true, DirectionalShadowMaxDistance = 150f });
         AddChild(new WorldEnvironment
@@ -140,6 +142,7 @@ public partial class StreamTest : Node3D
             _mainAlloc0 = GC.GetAllocatedBytesForCurrentThread();
             if (_typeListener != null) lock (_typeListener.Bytes) { _typeListener.Bytes.Clear(); _typeListener.GcLog.Clear(); }
             StreamingAllocProbe.Reset();
+            if (_terrain.Residency is { } rm0) { _meshes0 = rm0.GetStats().MeshesAccepted; _seamChanges0 = rm0.SeamMaskChanges; }
             VoxelKitStats.Reset();
             (_pRes, _pEv, _pCol, _pTot, _pPre, _pAtom) = (0, 0, 0, 0, 0, 0);
             return;
@@ -313,6 +316,7 @@ public partial class StreamTest : Node3D
         GD.Print($"PERF | stream {_speed} m/s over {_flown:0.0} s, {_frameMs.Count} frames");
         GD.Print($"PERF | stream frame ms avg {fa:0.00} p99 {f99:0.00} max {fm:0.00}; frames over 33 ms: {spikes}");
         GD.Print($"PERF | stream NODE main-thread ms (avg/p99/max) incl. pre-draw upload: {na:0.00}/{n99:0.00}/{nm:0.00}");
+        if (_terrain.Residency is { } rmS) GD.Print($"PERF | stream seams={_seams}: meshes accepted during flight {rmS.GetStats().MeshesAccepted - _meshes0}, of them remeshes caused by a level border change {rmS.SeamMaskChanges - _seamChanges0}");
         GD.Print(_detailLine ?? DetailLine());
         if (_levelLine != null) GD.Print(_levelLine);
         GD.Print($"PERF | stream main-thread parts (avg/p99/max): _Process {ta:0.00}/{t99:0.00}/{tm:0.00}; residency update {ra:0.00}/{r99:0.00}/{rm:0.00}; events+render copy {ea:0.00}/{e99:0.00}/{em:0.00}; colliders {ca:0.00}/{c99:0.00}/{cm:0.00}; pre-draw upload {pa:0.00}/{p99:0.00}/{pm:0.00} of which atomic swaps {aa:0.00}/{a99:0.00}/{am:0.00}");

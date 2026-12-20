@@ -89,6 +89,7 @@ All properties are read and written on the main thread.
 | Property | Type | Default | Read when | Meaning |
 | --- | --- | --- | --- | --- |
 | `ShaderAo` | `bool` | `true` | at the start of a pass (`Load`, or entering the tree) | Ambient occlusion mode for the world's chunks. `true`: computed per fragment in the shader. `false`: baked into vertex colours. See [rendering.md](rendering.md#ambient-occlusion). Only the world uses this. Bodies, debris and models always bake AO. |
+| `Layers` | `uint` | `1` | live | Render layers of the world's chunks (`VisualInstance3D.Layers`): cameras and lights with a cull mask see the world only on these layers. |
 | `RenderRegionShift` | `int` | `1` | at the start of a pass | Chunks per render region edge as a power of two, clamped to 0 to 3. `1` gives regions of 2 x 2 x 2 chunks. `0` draws every chunk on its own. See [rendering.md](rendering.md#render-regions). |
 | `HotChunks` | `bool` | `true` | at the start of a pass | A chunk of an uploaded render region that is edited gets its own mesh and draw call, so repeated edits re-encode only that chunk (about 0.7 ms per carve instead of re-uploading whole regions); it merges back after 2 s without edits. Trade-off: up to one extra draw call (every pass, shadows included) per recently edited chunk, about 240 at the peak of the 200-carve bench. `false`: every edit re-uploads the whole region, no extra draw calls, costlier edits. Pixels are the same either way. See [rendering.md](rendering.md#render-regions). |
 | `CompactVertices` | `bool` | `false` | at the start of a pass | Opt-in. Uploads the world's render meshes with 16 bytes per vertex instead of 36 (position plus one packed value: palette id, baked AO, face axis), about 15 % less main-thread time per carve in the harness and 55 % less vertex memory. The picture is pixel-identical. Uses the shaders `voxel_compact.gdshader` / `voxel_compact_shader_ao_array.gdshader`, so a game that replaces the world's material or shader must leave it `false` (or build its shader on `voxel.gdshaderinc` with `#define VOXEL_COMPACT`). See [rendering.md](rendering.md#compact-vertices-opt-in). |
@@ -103,6 +104,7 @@ All properties are read and written on the main thread.
 
 Two rules:
 
+- Hiding the node or one of its parents (`Visible = false`) hides the world's chunks; they are RenderingServer instances, so the node forwards its visibility to them. Collision stays active while hidden, as for any hidden node.
 - Set `ShaderAo`, `RenderRegionShift`, `HotChunks`, `CompactVertices` and `OcclusionCulling` before `Load`. They are read when a pass starts. Changing them later has no
   effect until the next `Load` or the next time the node enters the tree. The demo does this when you press Tab.
 - `ApplyBudgetMs`, `MaxCollidersPerFrame` and `IslandMaxVoxels` take effect at once.
@@ -359,7 +361,7 @@ collision stop.
 
 | Kind | Members |
 | --- | --- |
-| Settings | `ShaderAo`, `RenderRegionShift`, `HotChunks`, `CompactVertices`, `OcclusionCulling`, `ApplyBudgetMs`, `MaxCollidersPerFrame`, `IslandMaxVoxels`, `MeshWorkers`, `CollisionLayer`, `Debris` |
+| Settings | `ShaderAo`, `Layers`, `RenderRegionShift`, `HotChunks`, `CompactVertices`, `OcclusionCulling`, `ApplyBudgetMs`, `MaxCollidersPerFrame`, `IslandMaxVoxels`, `MeshWorkers`, `CollisionLayer`, `Debris` |
 | State | `Volume`, `Palette`, `VoxelSize`, `IsLoaded`, `LoadProgress`, `PendingChunks` |
 | Lifecycle | `Load(VoxelVolume, VoxelPalette, float)` |
 | Events | `Loaded`, `Carved` |

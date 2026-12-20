@@ -138,6 +138,24 @@ public sealed class ClipmapLayout
     /// <summary>True when the whole chunk lies in the hole, i.e. it is covered by finer levels. Level 0 has no hole.</summary>
     public bool InHole(int level, Int3 c) => level > 0 && InFootprint(level - 1, new Int3(c.X << 1, c.Y << 1, c.Z << 1));
 
+    /// <summary>
+    /// Seam mask of a chunk of a level: bit i (0 +X, 1 -X, 2 +Y, 3 -Y, 4 +Z, 5 -Z) is set when the face neighbour is shown by another
+    /// level, a finer one (it lies in the hole) or a coarser one (outside the footprint; never for the outermost level). Such faces
+    /// get border walls from the mesher (<see cref="IChunkSource.OpenFaces"/>).
+    /// </summary>
+    public uint SeamMask(int level, Int3 c)
+    {
+        uint m = 0;
+        for (int i = 0; i < 6; i++)
+        {
+            int s = (i & 1) == 0 ? 1 : -1;
+            Int3 nb = (i >> 1) switch { 0 => new Int3(c.X + s, c.Y, c.Z), 1 => new Int3(c.X, c.Y + s, c.Z), _ => new Int3(c.X, c.Y, c.Z + s) };
+            if (!InFootprint(level, nb)) { if (level + 1 < _levels) m |= 1u << i; }
+            else if (InHole(level, nb)) m |= 1u << i;
+        }
+        return m;
+    }
+
     /// <summary>True when the chunk belongs to the displayed shell of its level.</summary>
     public bool IsDesired(int level, Int3 c) => (uint)level < (uint)_levels && InFootprint(level, c) && !InHole(level, c);
 
