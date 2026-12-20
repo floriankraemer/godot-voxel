@@ -43,6 +43,23 @@ internal sealed class ChunkMeshCopy
     /// <summary>Array length for n items: the next power of two (at least 1024), so a pooled copy rarely has to grow again.</summary>
     private static int Cap(int n) => (int)System.Numerics.BitOperations.RoundUpToPowerOf2((uint)Math.Max(n, 1024));
 
+    /// <summary>Makes <paramref name="a"/> hold at least n elements: the old array goes back to the size-class pool, a fitting one comes out of it.</summary>
+    private static void Grow<T>(ref T[] a, int n)
+    {
+        if (a.Length >= n) return;
+        SizeClassPool<T>.Return(a);
+        a = SizeClassPool<T>.Rent(n);
+    }
+
+    /// <summary>Gives every array back to the size-class pool (the copy is no longer shown); the next <see cref="CopyFrom"/> rents what it needs.</summary>
+    public void Release()
+    {
+        SizeClassPool<uint>.Return(PosNrm); SizeClassPool<uint>.Return(Colors);
+        SizeClassPool<ushort>.Return(Mat); SizeClassPool<byte>.Return(MatId); SizeClassPool<int>.Return(Indices);
+        PosNrm = []; Colors = []; Mat = []; MatId = []; Indices = [];
+        VertexCount = IndexCount = 0;
+    }
+
     public ChunkMeshCopy(int ox, int oy, int oz) { Ox = ox; Oy = oy; Oz = oz; }
 
     /// <summary>Makes a pooled copy ready for a chunk at another place: the arrays are kept, the content is replaced by the next <see cref="CopyFrom"/>.</summary>
@@ -67,8 +84,8 @@ internal sealed class ChunkMeshCopy
     public void CopyFrom(MeshData d, float voxelSize, CompactPalette? compact = null)
     {
         int n = d.VertexCount, ni = d.IndexCount;
-        if (Colors.Length < n) Colors = new uint[Cap(n)];
-        if (Indices.Length < ni) Indices = new int[Cap(ni)];
+        Grow(ref Colors, n);
+        Grow(ref Indices, ni);
         VertexCount = n;
         IndexCount = ni;
 
@@ -80,8 +97,8 @@ internal sealed class ChunkMeshCopy
         {
             // copied, not swapped: swapping moved arrays between pooled mesh buffers of different size classes and the copies, which
             // kept both sides reallocating (streaming churns thousands of chunks per second)
-            if (PosNrm.Length < n) PosNrm = new uint[Cap(n)];
-            if (Mat.Length < n) Mat = new ushort[Cap(n)];
+            Grow(ref PosNrm, n);
+            Grow(ref Mat, n);
             d.PackedPosNrm.AsSpan(0, n).CopyTo(PosNrm);
             d.PackedMat.AsSpan(0, n).CopyTo(Mat);
             int mc = d.PackedMatCount;
@@ -94,14 +111,14 @@ internal sealed class ChunkMeshCopy
         }
         else
         {
-            if (PosNrm.Length < n) PosNrm = new uint[Cap(n)];
-            if (Mat.Length < n) Mat = new ushort[Cap(n)];
+            Grow(ref PosNrm, n);
+            Grow(ref Mat, n);
             bad = ComputePacked(d, voxelSize);
         }
         d.Colors.AsSpan(0, n).CopyTo(Colors);
         if (compact != null)
         {
-            if (MatId.Length < n) MatId = new byte[Cap(n)];
+            Grow(ref MatId, n);
             compact.Fill(Colors, Mat, MatTable, n, MatId);
         }
         d.Indices.AsSpan(0, ni).CopyTo(Indices);

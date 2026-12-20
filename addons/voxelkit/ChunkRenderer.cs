@@ -295,7 +295,7 @@ internal sealed class ChunkRenderer
 
     // Streaming churns chunk copies (every show allocates one with its arrays, about 30 KB with shader AO): finished ones are reused.
     private readonly Stack<ChunkMeshCopy> _copyPool = new();
-    private const int CopyPoolMax = 1024;
+    private const int CopyPoolMax = 4096;
 
     private ChunkMeshCopy RentCopy(int ox, int oy, int oz)
     {
@@ -305,6 +305,7 @@ internal sealed class ChunkRenderer
 
     private void ReturnCopy(ChunkMeshCopy c)
     {
+        c.Release();      // its arrays go to the size-class pool; the pooled object only keeps its occupancy buffer
         if (_copyPool.Count < CopyPoolMax) _copyPool.Push(c);
     }
 

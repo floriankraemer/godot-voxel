@@ -40,7 +40,6 @@ internal sealed class ChunkColliders
     private int _maxPooled = 32;
     /// <summary>Face buffers kept for reuse (default 32). A streaming world turns over hundreds of colliders per second, so it raises this.</summary>
     public int PoolCapacity { get => _maxPooled; set => _maxPooled = Math.Max(0, value); }
-    private readonly List<Vector3[]> _pool = new();
     // One reused dictionary for PhysicsServer3D.ShapeSetData; only the "faces" entry is replaced per build.
     private readonly Godot.Collections.Dictionary _shapeData = new() { { "faces", new Variant() }, { "backface_collision", true } };
     private (int X, int Y, int Z) _orderCell;
@@ -74,21 +73,12 @@ internal sealed class ChunkColliders
     public Vector3[] Rent(int count)
     {
         if (count == 0) return Array.Empty<Vector3>();
-        // the newest buffers first, a few of them: the first one that is long enough (swap-remove)
-        for (int i = _pool.Count - 1, tries = 0; i >= 0 && tries < 16; i--, tries++)
-        {
-            var b = _pool[i];
-            if (b.Length < count) continue;
-            _pool[i] = _pool[^1];
-            _pool.RemoveAt(_pool.Count - 1);
-            return b;
-        }
-        return new Vector3[Math.Max(count + count / 4, 256)];
+        return SizeClassPool<Vector3>.Rent(count, 256);
     }
 
     private void Return(Vector3[] b)
     {
-        if (b.Length != 0 && _pool.Count < _maxPooled) _pool.Add(b);
+        if (b.Length != 0 && _maxPooled > 0) SizeClassPool<Vector3>.Return(b);
     }
 
     /// <summary>Queues new collision for a chunk (chunk-local triangles in the first <paramref name="count"/> entries of a buffer
@@ -394,7 +384,6 @@ internal sealed class ChunkColliders
         }
         _chunks.Clear();
         _pending.Clear();
-        _pool.Clear();
         _orderCount = 0;
         _orderCursor = 0;
         _orderDirty = true;

@@ -42,6 +42,8 @@ default.
 - Streaming residency: the layout diff after a recentre touches only the slabs that moved (was: every cell of the level and every record), evictions of hidden chunks are
   deferred to the update budget. Debug build, 50 m/s: residency update 2.4 / 6.1 ms (avg / p99) to 1.9 / 3.3 ms.
 
+- Chunk copies and collider face buffers rent their arrays from a size-class pool (main-thread allocation of a 30 s streaming flight 140 to 63 MB, no collections after warm-up).
+
 ### New, opt-in (off by default)
 - `ResidencyManager.DisplayBudget` / `VoxelTerrain.FrameBudgetMs` (default off): releases swaps, new chunks and replacement meshes in units under a vertex budget per update. Measured as not worth it
   (docs/streaming.md).

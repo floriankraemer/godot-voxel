@@ -470,6 +470,21 @@ Stream harness, seams on, closed meshes, no adaptive detail, node avg / p99 / ma
 
 **Frame budget (`ResidencyManager.DisplayBudget`, `VoxelTerrain.FrameBudgetMs`, default off).** `DisplayBudget` caps the vertices of new meshes one `Update` puts into the event list: the work is released in units (a parent's hide with its children's shows, a chunk newly shown, a replacement mesh of a displayed chunk), nearest first, at least one unit per update, and what does not fit waits with the parent still displayed. Chunks that fill space nothing displays are never held back (a first version that did showed 1 200 holes at 300 m/s). Refinements that only add detail under a displayed coarser chunk are parked (up to 192) when the budget of the update is spent. The node derives the budget from the measured pre-draw cost per vertex and shortens the catch-up collider build. Tests: `DisplayBudget_*` (no hole, no overlap, bounded shows per update). Measured, optimized: 50 m/s 2.75 / 5.42 / 38.4 with the budget against 2.89 / 5.75 / 38.5 without (about -5 %); **300 m/s 3.75 / 10.08 against 2.94 / 6.84, with 950 MB allocated instead of 209 MB** (the backlog of parked meshes and held replacements drains the mesh buffer pool and every parked unit is scanned again each frame), and in a Debug build at 50 m/s a stall of 800 ms in `FreeRid` appeared in two runs. So the budget is off by default (`FrameBudgetMs` 0); the Core option stays for callers that want bounded events per update and is covered by tests. Adaptive detail is what bounds the work at speed.
 
+### Size-class array pooling (measured)
+
+Root cause 7. `SizeClassPool<T>` (Godot side, main thread only) keeps arrays by power-of-two length. A chunk copy (`ChunkMeshCopy`) rents the arrays its mesh needs and gives them all back when the chunk is hidden (`Release`), and the collider face buffers (`ChunkColliders.Rent`) come from the same pool; before, the pooled copy objects kept whatever arrays they had held, and a small copy that met a large chunk reallocated four arrays (the round-3 attempt only pooled arrays a copy had outgrown, which are never the size the next request needs). `VoxelWorld` uses the same copy class; its output hashes are unchanged.
+
+Optimized build, seams and closed meshes on, 30 s flight (GCs and allocation after the first 10 s in brackets):
+
+| | allocated, main thread | GC gen0 / gen2 | node max |
+|---|---|---|---|
+| 50 m/s, before | 180 MB, 140 MB | 5 / 1 (2 / 0 after warm-up) | 28 to 45 ms |
+| 50 m/s, after | 102 MB, 63 MB | 2 / 0 (0 / 0) | 15 ms |
+| 50 m/s adaptive, before / after | 57 / 24 MB | 3 / 1 -> 1 / 0 (0 / 0) | 8 -> 6.9 ms |
+| 300 m/s adaptive, before / after | 38 / 13 MB | 2 / 0 -> 1 / 0 (0 / 0) | 14 -> 9.6 ms |
+
+The remainder is Godot's own wrapper objects per native array handed to the servers (`Disposer`, `WeakReference`, about 17 bytes per call), the mesh workers' buffers and per-chunk region data.
+
 ### Frame-time round 3 (what was tried, what was kept)
 
 Node main-thread ms (incl. pre-draw), median of 3, 30 s, same machine as above, after merging the LOD seam walls:
