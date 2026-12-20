@@ -97,6 +97,17 @@ How updates work:
 
 A chunk applied in a frame is visible in that same frame.
 
+**Hot chunks.** Re-encoding a whole region for a one-chunk edit is the main cost of repeated edits. So when a chunk of an
+already uploaded region changes in play (not during the initial load), the renderer gives that chunk its own server mesh and
+instance and takes it out of the region surface. The region is re-encoded once without it; every further edit of that chunk
+only re-encodes the chunk. The hot chunk uses the region's transform and material, and its vertices are encoded with the same
+region-relative offsets, so it looks the same (same vertices, same AO, shadows per instance). In shader-AO mode the region's
+occupancy texture still covers hot chunks and is rewritten when one changes. A hot chunk that has not been edited for 2 s
+(internal constant `ChunkRenderer.HotIdleSeconds`) is merged back into its region in a frame with nothing else to upload, one
+region per frame, so the draw count returns to one instance per region. While you are editing, the instance count is higher:
+up to one extra instance per recently edited chunk (about +170 after 200 random carves of the bench scene, back to 64 two
+seconds after the last one). Nothing changes in the public API.
+
 Vertex positions are relative to the region's origin. They stay on the voxel grid because region offsets are whole chunks.
 
 ## The shared material and its uniforms

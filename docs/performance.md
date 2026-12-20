@@ -218,6 +218,26 @@ Two hooks prove that a change does not alter what is uploaded (both internal, of
 - `--verify` compares every region upload and every worker-packed mesh with the engine's own array path and with the
   per-vertex computation, and warns on a difference.
 
+### Hot chunks (edited chunks get their own mesh)
+
+Debug build, bench scene, 200 carves of r = 1 m, 4 per frame, mean of 3 runs. "Before" is `--hot=0` (internal switch that
+re-uploads the whole region per edit, the previous behavior). `--cluster=8` carves inside an 8 m square (repeated edits of the
+same chunks).
+
+| Case | region encode+server / carve | total apply / carve | apply-per-frame p99 | instances at end of carving |
+| --- | --- | --- | --- | --- |
+| shader AO, before | 0.90 ms | 0.92 ms | 4.64 ms | 64 |
+| shader AO, hot chunks | 0.66 ms | 0.69 ms | 4.29 ms | about 237 (max 262), 64 again 2 s after |
+| baked AO (`--ao=0`), before | 1.07 ms | 1.10 ms | 4.96 ms | 64 |
+| baked AO, hot chunks | 0.61 ms | 0.64 ms | 4.17 ms | about 237 (max 262), 64 again 2 s after |
+| shader AO, `--cluster=8`, before | 0.40 ms | 0.41 ms | 3.7 ms | 64 |
+| shader AO, `--cluster=8`, hot chunks | 0.26 ms | 0.27 ms | 4.2 ms | 103 |
+
+The first edit of a chunk costs about what it did before (one region re-encode plus the chunk), so random carves spread over
+the whole world gain 25 to 40 %; repeated edits in one area gain more per edit. The per-frame p99 does not improve much
+because it is set by first edits. `--hash` (which merges every hot chunk back before hashing) gives the same hash as with
+`--hot=0` for `--ao=1` (`eb9b98aed8b2b3d1`) and `--ao=0` (`62bf3a94875ebdbf`); `--verify` is clean.
+
 ## Memory figures
 
 From the source comments and from the field types:

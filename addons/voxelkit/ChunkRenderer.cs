@@ -49,8 +49,37 @@ internal sealed class ChunkRenderer
         /// <summary>Shader-AO mode only: occupancy texture and the region's material.</summary>
         public Rid AoTexture, AoMaterial;
         public bool Queued;
+        /// <summary>The region surface (cold chunks) must be re-encoded.</summary>
+        public bool ColdDirty;
+        /// <summary>The occupancy texture must be rewritten (a hot chunk changed or went away).</summary>
+        public bool AoDirty;
+        /// <summary>Chunks edited in play: drawn by their own mesh and instance, not part of <see cref="Chunks"/>.</summary>
+        public Dictionary<ChunkMeshCopy, HotChunk>? Hot;
         public Region(Int3 key) => Key = key;
     }
+
+    /// <summary>A chunk of an uploaded region that was edited in play. It has its own server mesh and instance (encoded
+    /// with the same region-relative offsets, drawn with the region's transform and material, so the pixels are the
+    /// same). It goes back into its region's surface once it has been left alone for <see cref="HotIdleSeconds"/>.</summary>
+    private sealed class HotChunk
+    {
+        public Rid Mesh, Instance;
+        public bool Dirty;
+        public long LastEdit;
+    }
+
+    /// <summary>Seconds a hot chunk stays unedited before it is merged back into its region surface.</summary>
+    internal static double HotIdleSeconds = 2.0;
+    /// <summary>Off: every edit re-uploads the whole region (the behavior before hot chunks). Test and measurement hook.</summary>
+    internal static bool HotChunksEnabled = true;
+    /// <summary>Test hook: merge every hot chunk back as soon as possible (so a hash covers the merged state).</summary>
+    internal static bool DebugMergeAll;
+    /// <summary>Measurement hooks: server instances alive now, the most seen, hot chunks created, merge-backs done.</summary>
+    internal static int DebugInstances, DebugMaxInstances, DebugHotCreated, DebugMerged;
+    private static void InstanceDelta(int d) { DebugInstances += d; if (DebugInstances > DebugMaxInstances) DebugMaxInstances = DebugInstances; }
+
+    private readonly HashSet<Region> _hotRegions = new();
+    private readonly List<ChunkMeshCopy> _one = new(1);
 
     private readonly Dictionary<Int3, ChunkMeshCopy> _chunks = new();
     private readonly Dictionary<Int3, Region> _regions = new();
@@ -124,11 +153,30 @@ internal sealed class ChunkRenderer
             copy = new ChunkMeshCopy((chunk.X - key.X * RegionSize) * cs, (chunk.Y - key.Y * RegionSize) * cs, (chunk.Z - key.Z * RegionSize) * cs);
             _chunks[chunk] = copy;
             region.Chunks.Add(copy);
+            region.ColdDirty = true;
             MarkDirty(region);
         }
         else
         {
-            MarkDirty(_regions[RegionOf(chunk)]);
+            var region = _regions[RegionOf(chunk)];
+            if (region.Hot != null && region.Hot.TryGetValue(copy, out var hot))
+            {
+                hot.Dirty = true;
+                hot.LastEdit = t0;
+            }
+            else if (HotChunksEnabled && !_loading && region.Mesh.IsValid)
+            {
+                // First edit of a chunk of an uploaded region: it leaves the region surface (one re-encode, as before)
+                // and gets its own mesh; further edits only re-encode this chunk.
+                region.Chunks.Remove(copy);
+                region.Hot ??= new();
+                region.Hot[copy] = new HotChunk { Dirty = true, LastEdit = t0 };
+                _hotRegions.Add(region);
+                region.ColdDirty = true;
+                DebugHotCreated++;
+            }
+            else region.ColdDirty = true;
+            MarkDirty(region);
         }
         copy.CopyFrom(data, _voxelSize);
         _applyTicksThisFrame += Stopwatch.GetTimestamp() - t0;
@@ -150,8 +198,26 @@ internal sealed class ChunkRenderer
     {
         if (!_chunks.Remove(chunk, out var copy)) return;
         var region = _regions[RegionOf(chunk)];
-        region.Chunks.Remove(copy);
+        if (region.Hot != null && region.Hot.Remove(copy, out var hot))
+        {
+            FreeHot(hot);
+            region.AoDirty = true;
+            if (region.Hot.Count == 0) { region.Hot = null; _hotRegions.Remove(region); }
+        }
+        else
+        {
+            region.Chunks.Remove(copy);
+            region.ColdDirty = true;
+        }
         MarkDirty(region);
+    }
+
+    private static void FreeHot(HotChunk h)
+    {
+        if (h.Instance.IsValid) { RenderingServer.FreeRid(h.Instance); InstanceDelta(-1); }
+        if (h.Mesh.IsValid) RenderingServer.FreeRid(h.Mesh);
+        h.Instance = default;
+        h.Mesh = default;
     }
 
     /// <summary>Frees every server object.</summary>
@@ -163,6 +229,7 @@ internal sealed class ChunkRenderer
             RenderingServer.Singleton.Disconnect(RenderingServer.SignalName.FramePreDraw, _preDraw);
         foreach (var r in _regions.Values) FreeRids(r);
         _regions.Clear();
+        _hotRegions.Clear();
         _chunks.Clear();
         _dirty.Clear();
     }
@@ -201,10 +268,16 @@ internal sealed class ChunkRenderer
         {
             _xfChanged = false;
             foreach (var r in _regions.Values)
+            {
                 if (r.Instance.IsValid) RenderingServer.InstanceSetTransform(r.Instance, RegionTransform(r));
+                if (r.Hot != null)
+                    foreach (var h in r.Hot.Values)
+                        if (h.Instance.IsValid) RenderingServer.InstanceSetTransform(h.Instance, RegionTransform(r));
+            }
         }
         if (_dirty.Count == 0)
         {
+            if (_hotRegions.Count > 0) MergeIdleHot();
             _applyTicksThisFrame = 0;
             if (_loading && ++_quietFrames >= LoadQuietFrames) { _loading = false; RegionStats.EndLoad(this); }
             return;
@@ -220,7 +293,7 @@ internal sealed class ChunkRenderer
         {
             var r = _dirty.Dequeue();
             r.Queued = false;
-            Rebuild(r);
+            Process(r);
             rebuilt++;
             if (Stopwatch.GetElapsedTime(start).TotalMilliseconds >= budgetMs) break;
         }
@@ -234,16 +307,118 @@ internal sealed class ChunkRenderer
         }
     }
 
-    private void Rebuild(Region r)
+    /// <summary>Merges the hot chunks that were left alone long enough back into their region (one region per frame,
+    /// only in frames with nothing else to upload); the region is rebuilt in the next frame.</summary>
+    private void MergeIdleHot()
+    {
+        long now = Stopwatch.GetTimestamp();
+        long idle = (long)(HotIdleSeconds * Stopwatch.Frequency);
+        bool all = DebugMergeAll;
+        List<Region>? due = null;
+        foreach (var r in _hotRegions)
+        {
+            foreach (var h in r.Hot!.Values)
+                if (all || now - h.LastEdit >= idle) { (due ??= new()).Add(r); break; }
+            if (due != null && !all) break;
+        }
+        if (due == null) return;
+        foreach (var r in due)
+        {
+            var merged = new List<ChunkMeshCopy>();
+            foreach (var kv in r.Hot!)
+                if (all || now - kv.Value.LastEdit >= idle) merged.Add(kv.Key);
+            foreach (var c in merged)
+            {
+                FreeHot(r.Hot[c]);
+                r.Hot.Remove(c);
+                r.Chunks.Add(c);
+                DebugMerged++;
+            }
+            if (r.Hot.Count == 0) { r.Hot = null; _hotRegions.Remove(r); }
+            r.ColdDirty = true;
+            r.AoDirty = true;
+            MarkDirty(r);
+        }
+    }
+
+    private void Process(Region r)
+    {
+        bool aoDone = false;
+        if (r.ColdDirty)
+        {
+            r.ColdDirty = false;
+            aoDone = RebuildCold(r);
+            if (!_regions.ContainsKey(r.Key)) return; // region emptied
+        }
+        if (r.Hot == null) { r.AoDirty = false; return; }
+        if (_shaderAo && !aoDone && (r.AoDirty || r.Hot.Values.Any(h => h.Dirty))) UpdateAo(r, false);
+        r.AoDirty = false;
+        foreach (var kv in r.Hot)
+        {
+            var h = kv.Value;
+            if (!h.Dirty) continue;
+            h.Dirty = false;
+            var c = kv.Key;
+            if (c.VertexCount == 0 || c.IndexCount == 0) { FreeHot(h); continue; }
+            bool fresh = !h.Mesh.IsValid;
+            if (fresh) h.Mesh = RenderingServer.MeshCreate();
+            else RenderingServer.MeshClear(h.Mesh);
+            _one.Clear();
+            _one.Add(c);
+            AddSurface(h.Mesh, _one, c.VertexCount, c.IndexCount, default, false);
+            RenderingServer.MeshSurfaceSetMaterial(h.Mesh, 0, _shaderAo ? r.AoMaterial : _material);
+            if (fresh)
+            {
+                h.Instance = RenderingServer.InstanceCreate2(h.Mesh, _scenario);
+                RenderingServer.InstanceSetTransform(h.Instance, RegionTransform(r));
+                InstanceDelta(1);
+            }
+            RegionStats.Rebuilt(c.VertexCount);
+        }
+    }
+
+    private void AddSurface(Rid mesh, List<ChunkMeshCopy> chunks, int vc, int ic, Int3 hashKey, bool hash)
+    {
+        if (RegionSurface.FastPath)
+        {
+            long te = Stopwatch.GetTimestamp();
+            var surface = RegionSurface.Encode(chunks, vc, ic, _voxelSize);
+            RegionStats.EncodeTicks += Stopwatch.GetTimestamp() - te;
+            RegionSurface.VerifyIfDue(chunks, vc, ic, _voxelSize, surface);
+            if (hash && DebugHashes != null && RegionSurface.FastPath) DebugHashes[hashKey] = HashSurface(surface);
+            if (RegionSurface.FastPath) { RenderingServer.MeshAddSurface(mesh, surface); RegionSurface.ReleaseSurface(); }
+            else
+            {
+                RegionSurface.ReleaseSurface();
+                RenderingServer.MeshAddSurfaceFromArrays(mesh, RenderingServer.PrimitiveType.Triangles, RegionSurface.BuildArrays(chunks, vc, ic, _voxelSize));
+            }
+        }
+        else
+        {
+            RenderingServer.MeshAddSurfaceFromArrays(mesh, RenderingServer.PrimitiveType.Triangles, RegionSurface.BuildArrays(chunks, vc, ic, _voxelSize));
+        }
+    }
+
+    /// <summary>Re-encodes the region surface from its cold chunks. Returns whether the occupancy texture was written.</summary>
+    private bool RebuildCold(Region r)
     {
         int vc = 0, ic = 0;
         foreach (var c in r.Chunks) { vc += c.VertexCount; ic += c.IndexCount; }
         if (vc == 0 || ic == 0)
         {
             DebugHashes?.Remove(r.Key);
+            if (r.Hot != null)
+            {
+                // Only hot chunks left: drop the empty region mesh, keep the texture and material they use.
+                if (r.Instance.IsValid) { RenderingServer.FreeRid(r.Instance); InstanceDelta(-1); }
+                if (r.Mesh.IsValid) RenderingServer.FreeRid(r.Mesh);
+                r.Instance = default;
+                r.Mesh = default;
+                return false;
+            }
             FreeRids(r);
             _regions.Remove(r.Key);
-            return;
+            return false;
         }
 
         // Test hook: a canonical chunk order, so that the bytes do not depend on the order the workers finished in.
@@ -252,27 +427,10 @@ internal sealed class ChunkRenderer
         if (fresh) r.Mesh = RenderingServer.MeshCreate();
         else RenderingServer.MeshClear(r.Mesh);
 
-        if (RegionSurface.FastPath)
-        {
-            long te = Stopwatch.GetTimestamp();
-            var surface = RegionSurface.Encode(r.Chunks, vc, ic, _voxelSize);
-            RegionStats.EncodeTicks += Stopwatch.GetTimestamp() - te;
-            RegionSurface.VerifyIfDue(r.Chunks, vc, ic, _voxelSize, surface);
-            if (DebugHashes != null && RegionSurface.FastPath) DebugHashes[r.Key] = HashSurface(surface);
-            if (RegionSurface.FastPath) { RenderingServer.MeshAddSurface(r.Mesh, surface); RegionSurface.ReleaseSurface(); }
-            else
-            {
-                RegionSurface.ReleaseSurface();
-                RenderingServer.MeshAddSurfaceFromArrays(r.Mesh, RenderingServer.PrimitiveType.Triangles, RegionSurface.BuildArrays(r.Chunks, vc, ic, _voxelSize));
-            }
-        }
-        else
-        {
-            RenderingServer.MeshAddSurfaceFromArrays(r.Mesh, RenderingServer.PrimitiveType.Triangles, RegionSurface.BuildArrays(r.Chunks, vc, ic, _voxelSize));
-        }
+        AddSurface(r.Mesh, r.Chunks, vc, ic, r.Key, true);
         if (_shaderAo)
         {
-            UpdateAo(r);
+            UpdateAo(r, true);
             RenderingServer.MeshSurfaceSetMaterial(r.Mesh, 0, r.AoMaterial);
         }
         else RenderingServer.MeshSurfaceSetMaterial(r.Mesh, 0, _material);
@@ -281,8 +439,10 @@ internal sealed class ChunkRenderer
         {
             r.Instance = RenderingServer.InstanceCreate2(r.Mesh, _scenario);
             RenderingServer.InstanceSetTransform(r.Instance, RegionTransform(r));
+            InstanceDelta(1);
         }
         RegionStats.Rebuilt(vc);
+        return _shaderAo;
     }
 
     private Transform3D RegionTransform(Region r)
@@ -319,9 +479,10 @@ internal sealed class ChunkRenderer
         return h;
     }
 
-    private static void FreeRids(Region r)
+    private void FreeRids(Region r)
     {
-        if (r.Instance.IsValid) RenderingServer.FreeRid(r.Instance);
+        if (r.Hot != null) { foreach (var h in r.Hot.Values) FreeHot(h); r.Hot = null; _hotRegions.Remove(r); }
+        if (r.Instance.IsValid) { RenderingServer.FreeRid(r.Instance); InstanceDelta(-1); }
         if (r.Mesh.IsValid) RenderingServer.FreeRid(r.Mesh);
         if (r.AoMaterial.IsValid) RenderingServer.FreeRid(r.AoMaterial);
         if (r.AoTexture.IsValid) RenderingServer.FreeRid(r.AoTexture);
@@ -333,15 +494,32 @@ internal sealed class ChunkRenderer
 
     /// <summary>Shader-AO mode: writes the occupancy of every chunk of the region into its texture (layout in the
     /// class summary) and creates the texture and the region's material on first use.</summary>
-    private void UpdateAo(Region r)
+    private void UpdateAo(Region r, bool hash)
     {
-        const int pad = MeshData.OccupancyPad, rb = MeshData.OccupancyRowBytes, cs = VoxelVolume.ChunkSize;
+        const int pad = MeshData.OccupancyPad, rb = MeshData.OccupancyRowBytes;
         int n = RegionSize;
         int width = rb * n * pad * n, height = pad * n;
         if (_aoScratch == null || _aoScratch.Length != width * height) _aoScratch = new byte[width * height];
         var buf = _aoScratch;
         Array.Clear(buf);
-        foreach (var c in r.Chunks)
+        AoCopy(r.Chunks, buf, width);
+        if (r.Hot != null) AoCopy(r.Hot.Keys, buf, width);
+
+        if (hash && DebugHashes != null)
+        {
+            ulong h = 14695981039346656037UL;
+            foreach (byte b in buf) h = (h ^ b) * 1099511628211UL;
+            DebugHashes.TryGetValue(r.Key, out ulong prev);
+            DebugHashes[r.Key] = prev ^ h;
+        }
+        UploadAoImage(r, buf, width, height);
+    }
+
+    private void AoCopy(IEnumerable<ChunkMeshCopy> chunks, byte[] buf, int width)
+    {
+        const int pad = MeshData.OccupancyPad, rb = MeshData.OccupancyRowBytes, cs = VoxelVolume.ChunkSize;
+        int n = RegionSize;
+        foreach (var c in chunks)
         {
             byte[]? occ = c.Occupancy;
             if (occ == null) continue;
@@ -353,14 +531,10 @@ internal sealed class ChunkRenderer
                     occ.AsSpan((pz * pad + py) * rb, rb).CopyTo(buf.AsSpan((sy * pad + py) * width + col, rb));
             }
         }
+    }
 
-        if (DebugHashes != null)
-        {
-            ulong h = 14695981039346656037UL;
-            foreach (byte b in buf) h = (h ^ b) * 1099511628211UL;
-            DebugHashes.TryGetValue(r.Key, out ulong prev);
-            DebugHashes[r.Key] = prev ^ h;
-        }
+    private void UploadAoImage(Region r, byte[] buf, int width, int height)
+    {
         // One image object for all regions: SetData replaces its contents (the server copies them), so a rebuild does not
         // allocate a managed Image. The span overload makes the one native copy the API needs.
         var image = _aoImage;

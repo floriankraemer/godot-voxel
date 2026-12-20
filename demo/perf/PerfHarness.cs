@@ -16,9 +16,9 @@ public partial class PerfHarness : Node3D
     private VoxelWorld _world = null!;
     private Camera3D _camera = null!;
     private int _carves = 200, _perFrame = 4, _shaderAo = 1, _hash;
-    private float _radius = 1f;
+    private float _radius = 1f, _cluster;
 
-    private enum Phase { Loading, Settle, Carving, Drain, Done }
+    private enum Phase { Loading, Settle, Carving, Drain, Merge, Done }
     private Phase _phase = Phase.Loading;
     private readonly List<Vector3> _points = new();
     private int _next, _quiet, _frame;
@@ -40,6 +40,8 @@ public partial class PerfHarness : Node3D
             else if (a.StartsWith("--per-frame=")) _perFrame = int.Parse(a[12..]);
             else if (a.StartsWith("--radius=")) _radius = float.Parse(a[9..], System.Globalization.CultureInfo.InvariantCulture);
             else if (a == "--hash") _hash = 1;
+            else if (a == "--hot=0") ChunkRenderer.HotChunksEnabled = false;
+            else if (a.StartsWith("--cluster=")) _cluster = float.Parse(a[10..], CultureInfo.InvariantCulture);
             else if (a == "--verify") { RegionSurface.VerifyAlways = true; ChunkMeshCopy.VerifyPacked = true; }
             else if (a.StartsWith("--ao=")) _shaderAo = int.Parse(a[5..]);
         }
@@ -88,6 +90,9 @@ public partial class PerfHarness : Node3D
                 if (_world.PendingChunks == 0) _quiet++; else _quiet = 0;
                 if (_quiet >= 20) Finish();
                 break;
+            case Phase.Merge:
+                if (++_quiet >= 120) FinishHash();
+                break;
         }
     }
 
@@ -107,7 +112,8 @@ public partial class PerfHarness : Node3D
         int guard = 0;
         while (_points.Count < _carves && guard++ < _carves * 50)
         {
-            float x = 2f + (float)rng.NextDouble() * (wx - 4f), z = 2f + (float)rng.NextDouble() * (wz - 4f);
+            float span = _cluster > 0 ? _cluster : wx - 4f, spanZ = _cluster > 0 ? _cluster : wz - 4f;
+            float x = 2f + (float)rng.NextDouble() * span, z = 2f + (float)rng.NextDouble() * spanZ;
             if (_world.RaycastVoxels(new Vector3(x, size.Y * vs + 1f, z), new Vector3(x, -1f, z), out var hit) && hit.Material != 1)
                 _points.Add(hit.Point);
         }
@@ -149,7 +155,6 @@ public partial class PerfHarness : Node3D
 
     private void Finish()
     {
-        _phase = Phase.Done;
         long alloc = GC.GetAllocatedBytesForCurrentThread() - _allocStart;
         int gc0 = GC.CollectionCount(0) - _gcStart;
         double wall = Stopwatch.GetElapsedTime(_carveStartTs).TotalMilliseconds;
@@ -167,7 +172,17 @@ public partial class PerfHarness : Node3D
         GD.Print($"PERF | collision faces {faces:0.00} ms ({VoxelKitStats.CollisionVertices * 12 / 1024} KiB of Vector3[]), colliders {coll:0.00} ms, world _Process total {world:0.00} ms");
         GD.Print($"PERF | main-thread managed alloc {alloc / 1024.0:0} KiB ({alloc / 1024.0 / n:0.0} KiB/carve), gen0 GCs {gc0}");
         GD.Print($"PERF | frame time avg {_frameMs.Average():0.00} ms, p99 {Percentile(_frameMs, 0.99):0.00} ms, max {_frameMs.Max():0.00} ms; apply-per-frame p99 {Percentile(_applyMs, 0.99):0.000} ms");
+        GD.Print($"PERF | instances now {ChunkRenderer.DebugInstances}, max {ChunkRenderer.DebugMaxInstances}, hot chunks created {ChunkRenderer.DebugHotCreated}, merged back {ChunkRenderer.DebugMerged}");
+        if (_hash != 0) ChunkRenderer.DebugMergeAll = true;
+        if (_hash != 0) { _phase = Phase.Merge; _quiet = 0; return; }
+        FinishHash();
+    }
+
+    private void FinishHash()
+    {
+        if (_hash != 0) GD.Print($"PERF | instances after merge {ChunkRenderer.DebugInstances}, merged {ChunkRenderer.DebugMerged}");
         if (_hash != 0) GD.Print($"PERF | final upload hash {ChunkRenderer.DebugFinalHash():x16} over {ChunkRenderer.DebugHashes!.Count} regions");
+        _phase = Phase.Done;
         GetTree().Quit();
     }
 }
