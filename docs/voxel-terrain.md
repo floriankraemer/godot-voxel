@@ -46,6 +46,7 @@ Read by `Start` unless marked live.
 | Property | Default | Meaning |
 | --- | --- | --- |
 | `ShaderAo` | true | As `VoxelWorld.ShaderAo`. |
+| `CoarseShaderAo` | true | With `ShaderAo`: false meshes levels above 0 with the mesher's baked AO (no occupancy texture). Measured a net loss, see streaming.md; off by default. |
 | `CompactVertices` | false | As `VoxelWorld.CompactVertices` (all levels). |
 | `OcclusionCulling` | false | Cave culling of level 0 over a `CaveCullerWindow` of (2R+1) x (2RV+1) x (2R+1) chunks around the camera. As `VoxelWorld`: culled chunks still cast shadows; assumes one camera. Coarse levels are never culled. |
 | `HotChunks` | **false** | As `VoxelWorld.HotChunks` for level 0 (live). Default differs: the streamer remeshes chunks when neighbours arrive, which would look like edits and cost draw calls. |
