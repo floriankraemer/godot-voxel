@@ -88,7 +88,12 @@ internal sealed class ChunkRenderer
     private readonly Dictionary<Int3, Region> _regions = new();
     private readonly Queue<Region> _dirty = new();
     private readonly Rid _scenario;
-    private readonly Rid _material;
+    private Rid _material;
+    /// <summary>Compact vertex mode (<see cref="VoxelWorld.CompactVertices"/>): the palette texture and lookup; null in the normal format.</summary>
+    private readonly CompactPalette? _compact;
+    private Rid _compactMaterial;
+    private Godot.Vector3[]? _axisNormals;
+    private static readonly Godot.Vector3[] ExactAxes = [new(1, 0, 0), new(-1, 0, 0), new(0, 1, 0), new(0, -1, 0), new(0, 0, 1), new(0, 0, -1)];
     private readonly bool _shaderAo;
     private readonly float _voxelSize;
     private readonly Callable _preDraw;
@@ -108,6 +113,10 @@ internal sealed class ChunkRenderer
 
     private const string AoArrayShaderPath = "res://addons/voxelkit/shaders/voxel_shader_ao_array.gdshader";
     private static Shader? _aoArrayShader;
+    private const string CompactShaderPath = "res://addons/voxelkit/shaders/voxel_compact.gdshader";
+    private const string CompactAoArrayShaderPath = "res://addons/voxelkit/shaders/voxel_compact_shader_ao_array.gdshader";
+    private static Shader? _compactShader, _compactAoArrayShader;
+    private static readonly StringName PaletteParam = "voxel_palette", VoxelSizeParam = "voxel_size", AxisNormalParam = "voxel_axis_normal";
     /// <summary>Layers per page at most (the minimum array-layer limit of the graphics APIs Godot targets is 256).</summary>
     internal const int AoPageMaxLayers = 256;
     private static readonly StringName LayerParam = "region_layer";
@@ -129,13 +138,25 @@ internal sealed class ChunkRenderer
 
     /// <param name="shaderAo">The meshes come without baked AO and with occupancy (a scheduler in shader-AO mode).</param>
     /// <param name="regionShift">Chunks per region edge as a power of two, clamped to 0..3.</param>
-    public ChunkRenderer(Rid scenario, float voxelSize, bool shaderAo = false, int regionShift = 1)
+    /// <param name="compactPalette">Not null: compact vertex mode (<see cref="VoxelWorld.CompactVertices"/>), with this palette as the material table.</param>
+    public ChunkRenderer(Rid scenario, float voxelSize, bool shaderAo = false, int regionShift = 1, VoxelPalette? compactPalette = null)
     {
         _scenario = scenario;
         _voxelSize = voxelSize;
         _shaderAo = shaderAo;
         RegionShift = Math.Clamp(regionShift, 0, 3);
         _material = Conversions.SharedMaterial.GetRid();
+        if (compactPalette != null)
+        {
+            _compact = new CompactPalette(compactPalette);
+            if (_compactShader == null || !GodotObject.IsInstanceValid(_compactShader)) _compactShader = GD.Load<Shader>(CompactShaderPath);
+            if (_compactAoArrayShader == null || !GodotObject.IsInstanceValid(_compactAoArrayShader)) _compactAoArrayShader = GD.Load<Shader>(CompactAoArrayShaderPath);
+            if (!shaderAo)
+            {
+                _compactMaterial = MakeCompactMaterial(_compactShader!);
+                _material = _compactMaterial;
+            }
+        }
         if (shaderAo && (_aoArrayShader == null || !GodotObject.IsInstanceValid(_aoArrayShader))) _aoArrayShader = GD.Load<Shader>(AoArrayShaderPath);
         _preDraw = Callable.From(OnFramePreDraw);
         RenderingServer.Singleton.Connect(RenderingServer.SignalName.FramePreDraw, _preDraw);
@@ -200,7 +221,7 @@ internal sealed class ChunkRenderer
             else region.ColdDirty = true;
             MarkDirty(region);
         }
-        copy.CopyFrom(data, _voxelSize);
+        copy.CopyFrom(data, _voxelSize, _compact);
         _applyTicksThisFrame += Stopwatch.GetTimestamp() - t0;
         if (statT0 != 0)
         {
@@ -256,6 +277,9 @@ internal sealed class ChunkRenderer
             if (p.Texture.IsValid) RenderingServer.FreeRid(p.Texture);
         }
         _pages.Clear();
+        if (_compactMaterial.IsValid) RenderingServer.FreeRid(_compactMaterial);
+        _compactMaterial = default;
+        _compact?.Dispose();
         _regions.Clear();
         _hotRegions.Clear();
         _chunks.Clear();
@@ -292,7 +316,7 @@ internal sealed class ChunkRenderer
     private void OnFramePreDraw()
     {
         if (_disposed) return;
-        if (_pages.Count > 0) SyncSharedParams();
+        if (_pages.Count > 0 || _compactMaterial.IsValid) SyncSharedParams();
         if (_xfChanged)
         {
             _xfChanged = false;
@@ -312,7 +336,8 @@ internal sealed class ChunkRenderer
             return;
         }
         _quietFrames = 0;
-        if (!RegionSurface.Calibrated) RegionSurface.Calibrate(_voxelSize);
+        if (_compact != null) { if (!RegionSurfaceCompact.Calibrated) RegionSurfaceCompact.Calibrate(_voxelSize); }
+        else if (!RegionSurface.Calibrated) RegionSurface.Calibrate(_voxelSize);
 
         long start = Stopwatch.GetTimestamp();
         double budgetMs = _loading ? LoadBudgetMs : PlayBudgetMs - _applyTicksThisFrame * 1000.0 / Stopwatch.Frequency;
@@ -409,6 +434,21 @@ internal sealed class ChunkRenderer
 
     private void AddSurface(Rid mesh, List<ChunkMeshCopy> chunks, int vc, int ic, Int3 hashKey, bool hash)
     {
+        if (_compact != null)
+        {
+            if (RegionSurfaceCompact.FastPath)
+            {
+                long te = Stopwatch.GetTimestamp();
+                var surface = RegionSurfaceCompact.Encode(chunks, vc, ic, _voxelSize);
+                RegionStats.EncodeTicks += Stopwatch.GetTimestamp() - te;
+                RegionSurfaceCompact.VerifyIfDue(chunks, vc, ic, _voxelSize, surface);
+                if (hash && DebugHashes != null && RegionSurfaceCompact.FastPath) DebugHashes[hashKey] = HashSurface(surface);
+                if (RegionSurfaceCompact.FastPath) { RenderingServer.MeshAddSurface(mesh, surface); RegionSurfaceCompact.ReleaseSurface(); return; }
+                RegionSurfaceCompact.ReleaseSurface();
+            }
+            RegionSurfaceCompact.AddFromArrays(mesh, chunks, vc, ic, _voxelSize);
+            return;
+        }
         if (RegionSurface.FastPath)
         {
             long te = Stopwatch.GetTimestamp();
@@ -603,7 +643,8 @@ internal sealed class ChunkRenderer
         var p = new AoPage { Capacity = capacity };
         p.Texture = CreateArray(capacity, width, height, null);
         p.Material = RenderingServer.MaterialCreate();
-        RenderingServer.MaterialSetShader(p.Material, _aoArrayShader!.GetRid());
+        RenderingServer.MaterialSetShader(p.Material, (_compact != null ? _compactAoArrayShader! : _aoArrayShader!).GetRid());
+        if (_compact != null) ConfigureCompact(p.Material);
         RenderingServer.MaterialSetParam(p.Material, OccupancyParam, p.Texture);
         // Same look as every other voxel mesh: take the shared material's tuning uniforms (kept in sync every frame).
         var shared = Conversions.SharedMaterial;
@@ -653,6 +694,30 @@ internal sealed class ChunkRenderer
         DebugAoGrowMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
     }
 
+    /// <summary>Compact vertex mode: the material of a world without shader AO (shared by every region).</summary>
+    private Rid MakeCompactMaterial(Shader shader)
+    {
+        var m = RenderingServer.MaterialCreate();
+        RenderingServer.MaterialSetShader(m, shader.GetRid());
+        ConfigureCompact(m);
+        var shared = Conversions.SharedMaterial;
+        for (int i = 0; i < SharedParams.Length; i++)
+        {
+            var value = shared.GetShaderParameter(SharedParams[i]);
+            if (value.VariantType != Variant.Type.Nil) { RenderingServer.MaterialSetParam(m, SharedParams[i], value); _lastShared[i] = (float)value.AsDouble(); }
+        }
+        return m;
+    }
+
+    /// <summary>Compact vertex mode: the palette texture and voxel edge a material's shader reads.</summary>
+    private void ConfigureCompact(Rid material)
+    {
+        RenderingServer.MaterialSetParam(material, PaletteParam, _compact!.Texture);
+        RenderingServer.MaterialSetParam(material, VoxelSizeParam, _voxelSize);
+        _axisNormals ??= RegionSurface.DecodedAxisNormals(_voxelSize) ?? ExactAxes;
+        RenderingServer.MaterialSetParam(material, AxisNormalParam, Variant.From(_axisNormals));
+    }
+
     /// <summary>Copies changes of <see cref="Conversions.SharedMaterial"/>'s tuning uniforms to every page material.</summary>
     private void SyncSharedParams()
     {
@@ -665,6 +730,7 @@ internal sealed class ChunkRenderer
             if (f == _lastShared[i]) continue;
             _lastShared[i] = f;
             foreach (var p in _pages) RenderingServer.MaterialSetParam(p.Material, SharedParams[i], value);
+            if (_compactMaterial.IsValid) RenderingServer.MaterialSetParam(_compactMaterial, SharedParams[i], value);
         }
     }
 

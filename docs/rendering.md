@@ -158,6 +158,41 @@ The shader reads these vertex attributes (from `Conversions.MakeSurfaceArrays`):
 | `UV2.x` | Metallic. Clamped to 0 to 1. |
 | `UV2.y` | Voxel edge in metres. Sets the size of the per-voxel brightness cell. |
 
+### Compact vertices (opt-in)
+
+`VoxelWorld.CompactVertices = true` (default `false`) changes how the **world's** chunks are uploaded; nothing else
+(bodies, debris, standalone meshes) is affected. The standard format is 36 bytes per vertex: position (12), octahedral
+normal and tangent (4 + 4 in the engine's layout), `COLOR` (4), `UV` (8), `UV2` (8). The compact format is 16 bytes:
+
+| Stream | Content |
+| --- | --- |
+| `VERTEX` | Region-local position in metres (3 floats, on the voxel grid), as before. |
+| `CUSTOM0` | RGBA8 unorm, read as `value * 255`: `r` palette id, `g` baked AO (255 = open; unused in shader-AO mode), `b` face axis (0 to 5 = +X, -X, +Y, -Y, +Z, -Z), `a` 0. |
+
+There is no normal stream. The shader rebuilds the normal from the axis, and reads albedo, emission, roughness and metallic
+from a 256 x 2 RGBA32F palette texture (`voxel_palette`: texel (id, 0) = albedo rgb and emission, texel (id, 1) =
+roughness and metallic), built from the world's `VoxelPalette` when the pass starts. The voxel edge is the uniform
+`voxel_size`. The six normals are the values the engine's own normal stream decodes to (a few 1e-5 off the exact axes),
+passed as the uniform array `voxel_axis_normal`, which makes the picture **pixel-identical** to the standard format
+(checked with screenshots: 0 differing pixels, shader AO and baked AO, hot chunks on and off).
+
+Shaders: `voxel_compact.gdshader` (baked AO) and `voxel_compact_shader_ao_array.gdshader` (shader AO, shared material per page),
+both thin wrappers over `voxel.gdshaderinc` with `#define VOXEL_COMPACT`. Without that define the include file compiles
+exactly as before, so existing shaders are unaffected.
+
+**Custom shaders.** A game that gives the world's chunks its own material or shader reads the standard streams and must leave
+`CompactVertices` off, or write its shader on `voxel.gdshaderinc` with `#define VOXEL_COMPACT` (and set `voxel_palette`,
+`voxel_size`, `voxel_axis_normal` on its material; the renderer does this only for its own materials). The palette is read when the pass starts: a
+material changed afterwards in the `VoxelPalette` does not reach compact meshes (the standard format has the same limit,
+since colours are baked into the mesh).
+
+The compact direct encoder (`RegionSurfaceCompact`) is calibrated against the engine the same way as the standard one and
+falls back to the array path when the engine's layout differs. Rejected alternative: the engine's own attribute
+compression (`ARRAY_FLAG_COMPRESS_ATTRIBUTES`): 24 bytes per vertex and not pixel-identical (positions are 16-bit
+relative to the bounds; 6,651 pixels differed by up to 114 levels in the harness scene).
+
+Measured on the 200-carve harness (Debug build, bench scene, mean of 3): see [performance.md](performance.md#compact-vertices).
+
 ### Fragment behaviour
 
 Per fragment, the shader:
