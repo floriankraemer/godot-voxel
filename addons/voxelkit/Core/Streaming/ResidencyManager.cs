@@ -273,6 +273,11 @@ public sealed class ResidencyManager : IDisposable
         public ushort Conn = ChunkConnectivity.AllConnected;   // LOD 0: from the last mesh (ResidencyOptions.Connectivity)
         public bool HasConn;
         public uint Seam;           // OpenFaces mask the volume holds (a superset of what is needed until the next mesh, see UpdateSeam)
+        // diagnostics: dirty reasons since the last accepted mesh, and what that mesh drew
+        public byte WhyAcc;
+        public bool HasLast;
+        public int LastVerts;
+        public ulong LastHash;
     }
 
     private struct Entry { public Rec R; public int Gen; public double Key; }
@@ -370,6 +375,20 @@ public sealed class ResidencyManager : IDisposable
     /// <summary>Accepted meshes by what they did: first mesh of an installed chunk, replaced a mesh still waiting to be shown, replaced a displayed one, dropped (not wanted).</summary>
     internal int AcceptedFirst, AcceptedReplacedPending, AcceptedReplacedDisplayed, AcceptedUnwanted;
     private int _meshesAccepted, _chunksMeshed;
+    /// <summary>Diagnostics (docs/streaming-rootcause.md): levels recentred by the last Update (bit n = level n); chunks installed, evicted and
+    /// meshes requested so far; re-mesh requests of already meshed chunks by dirty reason (index = SparseVolume.Dirty* bits), and of displayed ones.</summary>
+    internal uint DebugRecentreMask;
+    internal long DebugInstalls, DebugUniformInstalls, DebugEvictions, DebugMeshRequests;
+    internal readonly long[] DebugRemeshWhy = new long[128], DebugRemeshWhyDisplayed = new long[128];
+    /// <summary>Diagnostics: accepted re-meshes by dirty reason: all, those that drew exactly what the previous mesh drew, and those that were and stayed empty.</summary>
+    internal readonly long[] DebugRemeshResult = new long[128], DebugRemeshSame = new long[128], DebugRemeshEmpty = new long[128];
+    /// <summary>Experiment switches (docs/streaming-rootcause.md); all off = unchanged behaviour. NoEvictRemesh / FaceOnlyRemesh: skip re-meshes caused
+    /// only by an evicted neighbour / only by edge and corner neighbours. Closed: chunks that are not uniform are meshed with walls on all six faces and
+    /// never re-meshed for a neighbour or a level border. OpenMissing: a face toward a chunk that is not resident gets a wall, and a chunk is not
+    /// re-meshed when a neighbour arrives or leaves (level borders still re-mesh). EvictCap: at most this many forced evictions per Update (0 = off).</summary>
+    internal static bool ExpNoEvictRemesh, ExpFaceOnlyRemesh, ExpClosed, ExpOpenMissing;
+    internal static int ExpEvictCap;
+    private bool _expMinApplied;
     private readonly byte[] _childBuf = new byte[VoxelVolume.ChunkVolume];
     private int _inFlight, _requestedCount, _meshPendingCount, _nextGen = 1;
     private bool _displayDirty;
@@ -808,6 +827,9 @@ public sealed class ResidencyManager : IDisposable
         _budgetTicks = _o.UpdateBudgetMs > 0 ? (long)(_o.UpdateBudgetMs / 1000.0 * Stopwatch.Frequency) : 0;
 
         uint changed = _layout.Recentre(focusVox);
+        if (ClipmapLayout.ExpMinLevel > 0 && _expMinApplied) changed &= ~((1u << ClipmapLayout.ExpMinLevel) - 1);      // experiment: skipped levels are never diffed again
+        _expMinApplied = true;
+        DebugRecentreMask = changed;
         if (changed != 0) MarkLayout(changed | changed << 1);
         // queued mesh jobs follow the camera once it crosses a level-0 chunk
         var fc = new Int3((int)MathF.Floor(focusVox.X / 32f), (int)MathF.Floor(focusVox.Y / 32f), (int)MathF.Floor(focusVox.Z / 32f));
@@ -879,7 +901,7 @@ public sealed class ResidencyManager : IDisposable
                 {
                     if ((i & 63) == 63 && _lvAge[n] == 0 && !TimeLeft(0.35)) break;
                     var c = new Int3(a.X + i % dx, a.Y + i / dx % dy, a.Z + i / (dx * dy));
-                    bool desired = !_layout.InHole(n, c);
+                    bool desired = n >= ClipmapLayout.ExpMinLevel && !_layout.InHole(n, c);
                     level.TryGetValue(c, out Rec? r);
                     if (desired)
                     {
@@ -931,6 +953,7 @@ public sealed class ResidencyManager : IDisposable
     {
         int done = 0;
         int floor = 16 + _evictQ.Count / 4;      // the backlog shrinks geometrically even with no time left
+        if (ExpEvictCap > 0) floor = Math.Min(floor, ExpEvictCap);
         while (_evictQ.Count > 0 && (done < floor || TimeLeft(1.0)))
         {
             Rec r = _evictQ.Dequeue();
@@ -952,6 +975,7 @@ public sealed class ResidencyManager : IDisposable
         r.Lod = lod; r.C = c; r.Gen = _nextGen++; r.State = state; r.Wanted = wanted;
         r.MeshPending = false; r.Air = false; r.Visible = false; r.Mesh = null;
         r.RequestedAt = _time; r.MeshCount = 0; r.BlockedEpoch = -1; r.Waiting = false; r.InstalledAt = 0; r.Pooled = false; r.Edited = false; r.Saved = 0; r.Conn = ChunkConnectivity.AllConnected; r.HasConn = false; r.Seam = 0;
+        r.WhyAcc = 0; r.HasLast = false;
         return r;
     }
 
@@ -1029,6 +1053,7 @@ public sealed class ResidencyManager : IDisposable
         if (r.State == ResidencyState.Evicting) return;
         if (r.Edited && r.State >= ResidencyState.Installed && UsesStore(r.Lod)) SaveRec(r);      // copy before the chunk leaves the store
         if (r.State >= ResidencyState.Installed && r.State != ResidencyState.Evicting) _vols[r.Lod].EvictChunk(r.C);
+        DebugEvictions++;
         DropMesh(r);
         if (r.State == ResidencyState.Requested) _requestedCount--;
         r.State = ResidencyState.Evicting;
@@ -1116,6 +1141,7 @@ public sealed class ResidencyManager : IDisposable
                 {
                     _requestedCount--;
                     _vols[n].InstallUniform(r.C, id);
+                    DebugUniformInstalls++;
                     OnInstalled(r);
                 }
                 else
@@ -1181,6 +1207,7 @@ public sealed class ResidencyManager : IDisposable
             }
             budget--;
             _vols[r.Lod].InstallPrepared(r.C, d.Prep);
+            DebugInstalls++;
             OnInstalled(r);
             if (r.Saved == 3 && r.Lod == 0 && !_o.PersistCoarseLevels) NotifyEdited(r.C);      // no saved coarse levels: derive them from the loaded edits
             // a few installs always go through; the rest wait for the share of the budget
@@ -1314,6 +1341,7 @@ public sealed class ResidencyManager : IDisposable
             if (m != r.Seam) { r.Seam = m; _vols[r.Lod].SetOpenFaces(r.C, m, markDirty: false); }
         }
         if (!r.MeshPending) { r.MeshPending = true; _meshPendingCount++; }
+        DebugMeshRequests++;
         _reqKeys.Add(LodChunkSource.Key(r.Lod, r.C));      // flushed under one scheduler lock at the end of RequestMeshes
         _reqPri.Add(MeshPriority(r));
     }
@@ -1375,7 +1403,7 @@ public sealed class ResidencyManager : IDisposable
         for (int n = 0; n < _levels && budget > 0; n++)
         {
             SparseVolume v = _vols[n];
-            while (budget > 0 && ((++taken & 63) != 0 || TimeLeft(0.85)) && v.TryDequeueDirty(out Int3 c))
+            while (budget > 0 && ((++taken & 63) != 0 || TimeLeft(0.85)) && v.TryDequeueDirty(out Int3 c, out byte why))
             {
                 if (!_recs[n].TryGetValue(c, out Rec? r) || r.State < ResidencyState.Installed || r.State == ResidencyState.Evicting) continue;
                 bool air = v.IsChunkUniform(c, out byte id) && id == 0;
@@ -1390,6 +1418,21 @@ public sealed class ResidencyManager : IDisposable
                     continue;
                 }
                 if (r.Waiting) continue;
+                r.WhyAcc |= why;
+                if (r.MeshCount > 0)
+                {
+                    // experiments: skip re-meshes whose only cause cannot change what must be drawn
+                    const byte evict = SparseVolume.DirtyNeighbourEvict | SparseVolume.DirtyDiagonalEvict, diag = SparseVolume.DirtyDiagonalInstall | SparseVolume.DirtyDiagonalEvict;
+                    if (ExpNoEvictRemesh && (why & ~evict) == 0) continue;
+                    if (ExpFaceOnlyRemesh && (why & ~diag) == 0) continue;
+                    if ((ExpClosed || ExpOpenMissing) && !v.IsChunkUniform(c, out _))
+                    {
+                        const byte own = SparseVolume.DirtySelfInstall | SparseVolume.DirtyEdit;
+                        if (ExpClosed ? (why & own) == 0 : (why & (own | SparseVolume.DirtyOpenFaces)) == 0) continue;
+                    }
+                    DebugRemeshWhy[why & 127]++;
+                    if (r.State == ResidencyState.Displayed) DebugRemeshWhyDisplayed[why & 127]++;
+                }
                 if (RequestOrWait(r)) budget--;
             }
         }
@@ -1435,6 +1478,18 @@ public sealed class ResidencyManager : IDisposable
         r.MeshPending = false;
         _meshesAccepted++; if (r.MeshCount++ == 0) _chunksMeshed++;
         _meshPendingCount--;
+        {
+            int verts = m.IsEmpty ? 0 : m.VertexCount;
+            ulong hash = m.HasGeometryHash ? m.GeometryHash : 0;
+            if (r.MeshCount > 1 && r.HasLast)
+            {
+                int w = r.WhyAcc & 127;
+                DebugRemeshResult[w]++;
+                if (verts == 0 && r.LastVerts == 0) DebugRemeshEmpty[w]++;
+                else if (verts == r.LastVerts && hash == r.LastHash) DebugRemeshSame[w]++;
+            }
+            r.HasLast = true; r.LastVerts = verts; r.LastHash = hash; r.WhyAcc = 0;
+        }
         if (lod == 0 && m.HasConnectivity)
         {
             if (!r.HasConn || r.Conn != m.Connectivity) _connRevision++;
@@ -1496,6 +1551,7 @@ public sealed class ResidencyManager : IDisposable
         if (r.Visible) { _events.Add(new DisplayEvent(false, r.C, r.Lod, null)); r.Visible = false; }
         _obsolete.Remove(r);
         if (_layout.InFootprint(r.Lod, r.C)) r.State = ResidencyState.Installed;   // kept resident for when it is wanted again
+        else if (ExpEvictCap > 0) { r.State = ResidencyState.Installed; _evictQ.Enqueue(r); }      // experiment: evicted later, within the cap, instead of inside the swap
         else Evict(r);
     }
 
@@ -1801,5 +1857,21 @@ internal sealed class LodChunkSource : IChunkSource, IReadEpochSource
 
     public uint ChunkVersion(Int3 chunk) => Pick(chunk, out Int3 c)?.ChunkVersion(c) ?? 0;
 
-    public uint OpenFaces(Int3 chunk) => Pick(chunk, out Int3 c)?.OpenFaces(c) ?? 0;
+    public uint OpenFaces(Int3 chunk)
+    {
+        SparseVolume? v = Pick(chunk, out Int3 c);
+        if (v == null) return 0;
+        uint m = v.OpenFaces(c);
+        if ((ResidencyManager.ExpClosed || ResidencyManager.ExpOpenMissing) && !v.IsChunkUniform(c, out _))
+        {
+            if (ResidencyManager.ExpClosed) return 63;
+            if (!v.IsResident(new Int3(c.X + 1, c.Y, c.Z))) m |= 1;
+            if (!v.IsResident(new Int3(c.X - 1, c.Y, c.Z))) m |= 2;
+            if (!v.IsResident(new Int3(c.X, c.Y + 1, c.Z))) m |= 4;
+            if (!v.IsResident(new Int3(c.X, c.Y - 1, c.Z))) m |= 8;
+            if (!v.IsResident(new Int3(c.X, c.Y, c.Z + 1))) m |= 16;
+            if (!v.IsResident(new Int3(c.X, c.Y, c.Z - 1))) m |= 32;
+        }
+        return m;
+    }
 }

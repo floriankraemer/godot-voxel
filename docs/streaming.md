@@ -425,6 +425,11 @@ Node main-thread ms (incl. pre-draw), median of 3, 30 s, same machine as above, 
 Frame p99 with seams on 21.8 / 24.7 ms, off 18.3 / 18.6 ms; 0 holes in every run. The seams roughly double node time (border remeshes
 each re-encode a region); the targets (p99 4 ms, max 8 ms) are not met either way.
 
+**Correction (see [streaming-rootcause.md](streaming-rootcause.md)).** The "seams on" row was measured with the direct region encoding switched off
+by a bug (a flat region failed the bounds check; fixed since). With the fix seams on is 5.38 / 12.02 / 30.69 at 50 m/s and 4.77 / 14.13 / 33.03 at
+300 m/s: seams cost about 1.3 ms on average, not 3.8. That document also has the per-frame cost model, the ranked root causes and the experiments
+(speed-dependent finest level, optimized build, closed chunk meshes) that the next steps are based on.
+
 | Idea | Result |
 |---|---|
 | `VoxelTerrain.CoarseShaderAo = false` (levels above 0 mesh with baked AO, no occupancy texture; kept as an option, default true) | AO texture upload 493 to 131 ms per 30 s, but baked AO stops greedy merging on coarse levels: vertices encoded 35 M to 71 M, encode 1.2 to 2.3 s. Node avg 4.2 to 4.8 ms, p99 10.3 to 11.9 ms at 50 m/s. A net loss; the AO texture write is no longer the largest cost (0.5 s per 30 s now). |

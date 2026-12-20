@@ -470,6 +470,33 @@ internal static class RegionSurface
         // chunks of a region in parallel was measured and was slower for single edits (thread-pool wake-up).
         for (int k = 0; k < chunks.Count; k++) job.Run(k);
         job.Chunks = null!;
+        if (DebugShadowCopy)
+        {
+            // measurement: what assembling the same bytes from per-chunk blobs made in advance would cost (one copy per stream per chunk, and the index rebase)
+            long ts = System.Diagnostics.Stopwatch.GetTimestamp();
+            Ensure(ref _shadowV, vbytes); Ensure(ref _shadowA, abytes); Ensure(ref _shadowI, ibytes);
+            int isz = job.Wide ? 4 : 2;
+            for (int k = 0; k < chunks.Count; k++)
+            {
+                int bv0 = job.BaseV[k], n = chunks[k].VertexCount, bi0 = job.BaseI[k], ni = chunks[k].IndexCount;
+                job.Vb.AsSpan(bv0 * _posStride, n * _posStride).CopyTo(_shadowV.AsSpan(bv0 * _posStride));
+                job.Vb.AsSpan((int)nrmOff + bv0 * _nrmStride, n * _nrmStride).CopyTo(_shadowV.AsSpan((int)nrmOff + bv0 * _nrmStride));
+                job.Ab.AsSpan(bv0 * _attrStride, n * _attrStride).CopyTo(_shadowA.AsSpan(bv0 * _attrStride));
+                if (job.Wide)
+                {
+                    var src = MemoryMarshal.Cast<byte, int>(job.Ib.AsSpan(bi0 * 4, ni * 4));
+                    var dst = MemoryMarshal.Cast<byte, int>(_shadowI.AsSpan(bi0 * 4, ni * 4));
+                    ShadowAdd(src, bv0, dst);
+                }
+                else
+                {
+                    var src = MemoryMarshal.Cast<byte, ushort>(job.Ib.AsSpan(bi0 * 2, ni * 2));
+                    var dst = MemoryMarshal.Cast<byte, ushort>(_shadowI.AsSpan(bi0 * 2, ni * 2));
+                    ShadowAdd(src, (ushort)bv0, dst);
+                }
+            }
+            VoxelKitStats.ShadowCopyTicks += System.Diagnostics.Stopwatch.GetTimestamp() - ts;
+        }
 
         if (_surface == null)
         {
@@ -481,12 +508,14 @@ internal static class RegionSurface
         var d = _surface;
         // Variant.CreateFrom(Span) makes the one native copy of the bytes; the temporaries are disposed so that the
         // native arrays are referenced by the dictionary only.
+        long tv = VoxelKitStats.Now();
         using (var v = Variant.CreateFrom(job.Vb.AsSpan(0, vbytes))) d[KVertexData] = v;
         using (var v = Variant.CreateFrom(job.Ab.AsSpan(0, abytes))) d[KAttributeData] = v;
         using (var v = Variant.CreateFrom(job.Ib.AsSpan(0, ibytes))) d[KIndexData] = v;
         d[KVertexCount] = vc;
         d[KIndexCount] = ic;
         d[KAabb] = Bounds(chunks, vs);
+        if (tv != 0) VoxelKitStats.SurfaceVariantTicks += VoxelKitStats.Since(tv);
         return d;
     }
 
@@ -507,6 +536,7 @@ internal static class RegionSurface
     /// </summary>
     public static void VerifyIfDue(List<ChunkMeshCopy> chunks, int vc, int ic, float vs, Godot.Collections.Dictionary fast)
     {
+        if (DebugArrayPathOnly && FastPath) { FastPath = false; return; }
         if ((_verifyLeft <= 0 && !VerifyAlways) || !FastPath) return;
         _verifyLeft--;
         var reference = ReadBack(BuildArrays(chunks, vc, ic, vs));
@@ -674,6 +704,20 @@ internal static class RegionSurface
         finally { RenderingServer.FreeRid(mesh); }
     }
 
+    /// <summary>Measurement hooks (docs/streaming-rootcause.md): compare bounds as before the flat-region fix (relative tolerance), and
+    /// switch the direct encoding off at the first rebuild (what that bug did when one of the first verified regions was flat).</summary>
+    internal static bool DebugStrictAabb, DebugArrayPathOnly, DebugShadowCopy;
+    private static byte[] _shadowV = [], _shadowA = [], _shadowI = [];
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+    private static void ShadowAdd<T>(ReadOnlySpan<T> src, T add, Span<T> dst) where T : unmanaged, System.Numerics.INumber<T>
+    {
+        int i = 0, w = System.Numerics.Vector<T>.Count;
+        var va = new System.Numerics.Vector<T>(add);
+        for (; i <= src.Length - w; i += w) (new System.Numerics.Vector<T>(src.Slice(i)) + va).CopyTo(dst.Slice(i));
+        for (; i < src.Length; i++) dst[i] = src[i] + add;
+    }
+
     private static bool Near(GVector3 a, GVector3 b) => MathF.Abs(a.X - b.X) < 1e-4f && MathF.Abs(a.Y - b.Y) < 1e-4f && MathF.Abs(a.Z - b.Z) < 1e-4f;
 
     internal static string? Compare(Godot.Collections.Dictionary a, Godot.Collections.Dictionary b)
@@ -690,7 +734,8 @@ internal static class RegionSurface
         }
         Aabb ba = a["aabb"].AsAabb(), bb = b["aabb"].AsAabb();
         // absolute tolerance: the engine pads a flat (zero-thickness) region by 1e-5, which IsEqualApprox rejects against 0
-        if (!Near(ba.Position, bb.Position) || !Near(ba.Size, bb.Size)) return $"aabb {ba} vs {bb}";
+        if (DebugStrictAabb ? !ba.Position.IsEqualApprox(bb.Position) || !ba.Size.IsEqualApprox(bb.Size)
+                            : !Near(ba.Position, bb.Position) || !Near(ba.Size, bb.Size)) return $"aabb {ba} vs {bb}";
         return null;
     }
 }
