@@ -147,12 +147,15 @@ thread) requests chunks, takes finished meshes each frame, and gives back the bu
 
 ```csharp
 public MeshScheduler(VoxelVolume volume, VoxelPalette pal, float voxelSize, int workers, bool shaderAo = false);
+public MeshScheduler(IChunkSource source, VoxelPalette pal, float voxelSize, int workers, bool shaderAo = false);
 ```
+
+The second constructor takes any [`IChunkSource`](#chunk-sources-ichunksource); the first is the same with a `VoxelVolume`.
 
 | Method or member | Signature | Behaviour |
 | --- | --- | --- |
 | constructor | `MeshScheduler(VoxelVolume volume, VoxelPalette pal, float voxelSize, int workers, bool shaderAo = false)` | Starts `workers` background threads (at least 1). `shaderAo` makes results carry no baked AO and an occupancy block. |
-| `Request` | `void Request(Int3 chunk, int priority)` | Queues a chunk. Lower `priority` is meshed sooner. Pass the squared distance to the camera, in chunk units. Re-requesting a queued chunk keeps one entry and takes the lower priority. A chunk outside the volume is ignored. Calls after `Dispose` are ignored. |
+| `Request` | `void Request(Int3 chunk, int priority)` | Queues a chunk. Lower `priority` is meshed sooner. Pass the squared distance to the camera, in chunk units. Re-requesting a queued chunk keeps one entry and takes the lower priority. A chunk the source reports out of bounds (`ChunkInBounds`) is ignored; chunk coordinates may be negative or large. Calls after `Dispose` are ignored. |
 | `PriorityOf` | `static int PriorityOf(Int3 chunk, Vector3 cameraChunk)` | The priority `Request` expects: squared distance from the chunk centre to the camera (both in chunk units) times 64, clamped to 1e9. `VoxelWorld` uses it too. |
 | `Reprioritize` | `void Reprioritize(Vector3 cameraChunk)` | Re-ranks every chunk that is still queued by its distance to `cameraChunk` (camera in chunk units). Chunks being meshed or finished are not touched; no job is added, dropped or duplicated. Call it when the camera moves to another chunk cell. O(queued) under the scheduler lock: about 0.1 ms for 8000 queued chunks. Replaces any priority passed to `Request` with `PriorityOf` (distance), so do not call it if you queue with custom priorities. Additive; `Request` is unchanged. |
 | `TryTakeResult` | `bool TryTakeResult(out Int3 chunk, out MeshData data)` | Takes one finished mesh. Results come in the order they finished. When false is returned, `data` is null. |
@@ -266,6 +269,29 @@ Rules for your own code:
   set, `Compact`, `ClearDirty`.
 - `VoxelGrid` is not thread-safe. Use one thread at a time.
 - `VoxelPalette` is read-only after it is shared.
+
+### Chunk sources (`IChunkSource`)
+
+`IChunkSource` is the advanced seam that lets the mesher and the scheduler run on something other than a fixed
+`VoxelVolume`, for example a sparse streamed store with unbounded and negative chunk coordinates. `VoxelVolume`
+implements it over its flat arrays.
+
+| Member | Meaning |
+| --- | --- |
+| `bool ChunkInBounds(Int3 chunk)` | False for chunks the source never holds; `Request` ignores them. Unbounded sources return true. |
+| `byte[]? ChunkRaw(Int3 chunk, out byte uniform, out int solid)` | Lock-free read of a chunk: its 32768-byte id array, or null with the uniform id. A chunk the source does not hold is null, 0, 0 (empty). Read the array reference before the id. |
+| `uint ChunkVersion(Int3 chunk)` | Volatile read of the chunk's sequence-lock counter (odd = a write is in progress). Same protocol as [the per-chunk version lock](#the-per-chunk-version-lock-in-voxelvolume): it must change after every write that affects the chunk or its 1-voxel border. |
+
+Hot paths do not pay for the interface: `VoxelVolume` goes through a private struct wrapper, so the generic mesher
+(`LoadChunk<TSrc>`) is specialised and inlined for it, and the scheduler picks that path when the source is a `VoxelVolume`.
+Any other source is called through the interface, which costs a few calls per chunk next to a 30 us mesh.
+
+Scheduler bookkeeping is keyed by chunk coordinate, not by an index into a fixed grid: one pooled `Job` record per chunk
+that is queued, being meshed or holding an untaken result (state, priority, heap position, result, result version), a
+`Dictionary<Int3, Job>`, a binary min-heap of jobs that stores each job's position, and a growable ring of jobs with a
+result. A record is released when the chunk is idle with nothing waiting, so memory follows the chunks in flight, not the
+world size, and a warm request allocates nothing. The dedupe, version-check, back-pressure and ordering rules above are
+unchanged.
 
 ### Scheduler memory and buffers
 

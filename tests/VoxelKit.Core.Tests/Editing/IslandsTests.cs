@@ -263,4 +263,46 @@ public class IslandsTests
         Assert.Throws<ArgumentNullException>(() => Islands.DetachFloating(null!, Pal, Int3.Zero, Int3.Zero));
         Assert.Throws<ArgumentNullException>(() => Islands.DetachFloating(v, null!, Int3.Zero, Int3.Zero));
     }
+
+    /// <summary>A plain dictionary world over a box that includes negative coordinates.</summary>
+    private sealed class DictWorld : IIslandWorld
+    {
+        public readonly Dictionary<Int3, byte> Cells = new();
+        public Int3 Min { get; init; }
+        public Int3 MaxExclusive { get; init; }
+        public byte Get(int x, int y, int z) => Cells.GetValueOrDefault(new Int3(x, y, z));
+        public void Set(int x, int y, int z, byte id) { if (id == 0) Cells.Remove(new Int3(x, y, z)); else Cells[new Int3(x, y, z)] = id; }
+    }
+
+    [Fact]
+    public void NegativeCoordinates_FloatingBlockDetaches_AndGroundStays()
+    {
+        var w = new DictWorld { Min = new Int3(-50, -50, -50), MaxExclusive = new Int3(50, 50, 50) };
+        for (int x = -20; x < 20; x++) for (int z = -20; z < 20; z++) for (int y = -10; y <= -8; y++) w.Set(x, y, z, S);   // ground, anchor y <= -8
+        for (int y = -7; y < 0; y++) w.Set(-3, y, -4, S);                                                                // pillar
+        for (int x = -5; x < 0; x++) for (int y = 0; y < 4; y++) for (int z = -6; z < -2; z++) w.Set(x, y, z, S);        // block
+        w.Set(-3, -5, -4, 0);                                                                                           // cut
+        var islands = Islands.DetachFloatingWorld(w, Pal, new Int3(-3, -5, -4), new Int3(-3, -5, -4), 20000, -8);
+        var island = Assert.Single(islands);
+        Assert.Equal(new Int3(-5, -4, -6), island.Origin);
+        Assert.Equal(80 + 4, island.Grid.SolidCount);   // block 5*4*4 + pillar remnant y -4..-1 (4)
+        Assert.Equal(0, w.Get(-3, -2, -4));
+        Assert.Equal(S, w.Get(0, -10, 0));
+    }
+
+    [Fact]
+    public void AnchorRule_ReplacesTheHeightTest()
+    {
+        var w = new DictWorld { Min = new Int3(-10, -10, -10), MaxExclusive = new Int3(10, 10, 10) };
+        for (int x = -3; x <= 3; x++) w.Set(x, 0, 0, S);          // a bar along x, nothing under it
+        // default rule (y <= 2 anchors): the bar touches the anchor layer, so nothing detaches
+        Assert.Empty(Islands.DetachFloatingWorld(w, Pal, new Int3(0, 0, 0), new Int3(0, 0, 0)));
+        // rule: only x >= 3 anchors; cut the bar in the middle: the left part floats
+        w.Set(0, 0, 0, 0);
+        var islands = Islands.DetachFloatingWorld(w, Pal, new Int3(0, 0, 0), new Int3(0, 0, 0), 20000, 2, (x, y, z) => x >= 3);
+        var island = Assert.Single(islands);
+        Assert.Equal(new Int3(-3, 0, 0), island.Origin);
+        Assert.Equal(3, island.Grid.SolidCount);
+        Assert.Equal(S, w.Get(1, 0, 0));
+    }
 }

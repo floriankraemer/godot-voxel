@@ -3,7 +3,8 @@ using System.Numerics;
 namespace VoxelKit;
 
 /// <summary>
-/// Meshes chunks of a <see cref="VoxelVolume"/> on worker threads.
+/// Meshes chunks of a <see cref="VoxelVolume"/> (or any <see cref="IChunkSource"/>, including unbounded and negative chunk
+/// coordinates) on worker threads.
 ///
 /// Flow (all calls below are main-thread only): the owner calls <see cref="Request"/> for each dirty chunk, then polls
 /// <see cref="TryTakeResult"/> every frame, uploads the mesh, and hands the buffer back with <see cref="Return"/>.
@@ -56,23 +57,31 @@ public sealed class MeshScheduler : IDisposable
     private const int ScratchTrimVertices = 1 << 17; // a worker drops scratch arrays that grew beyond this
     private const int ScratchShareVertices = 1 << 16; // cap for the scratch size that workers share (see _scratchVertices)
 
-    private readonly VoxelVolume _volume;
+    private readonly IChunkSource _src;
+    private readonly VoxelVolume? _volume;   // non-null when _src is a VoxelVolume: workers take the specialised flat-array path
     private readonly VoxelPalette _pal;
     private readonly float _voxelSize;
     private readonly bool _shaderAo;
-    private readonly int _ncx, _ncy;
     private readonly Thread[] _threads;
 
     // ---- guarded by _gate ----
+    // Bookkeeping is keyed by chunk coordinate (any int range, negatives included). A Job lives in _jobs while the chunk is
+    // Queued or Meshing or has a result that was not taken; it is pooled afterwards, so a request allocates nothing once warm.
+    private sealed class Job
+    {
+        public Int3 Chunk;
+        public byte State;          // Idle (only while a result waits), Queued (in the heap) or Meshing (a worker has it)
+        public int Priority;        // valid while Queued or Meshing
+        public int HeapPos;         // position in _heap while Queued
+        public MeshData? Ready;     // finished result not taken yet
+        public uint ReadyVersion;   // chunk version that result was built from
+    }
     private readonly object _gate = new();
-    private readonly byte[] _state;          // per chunk: Idle, Queued (in the heap) or Meshing (a worker has it)
-    private readonly int[] _priority;        // per chunk, valid while Queued or Meshing
-    private readonly int[] _heap;            // binary min-heap of chunk indices, ordered by _priority
-    private readonly int[] _heapPos;         // per chunk: position in _heap while Queued
+    private readonly Dictionary<Int3, Job> _jobs = new();
+    private readonly Stack<Job> _jobPool = new();
+    private Job[] _heap = new Job[64];       // binary min-heap ordered by Priority
     private int _heapCount;
-    private readonly MeshData?[] _ready;     // per chunk: finished result not taken yet
-    private readonly uint[] _readyVersion;   // per chunk: volume version that result was built from
-    private readonly int[] _readyRing;       // FIFO of chunk indices that have a result
+    private Job[] _readyRing = new Job[64];  // FIFO of jobs that have a result (one entry per job)
     private int _ringHead, _ringCount;
     private int _readyMeshes;                // results in the ring that are not empty
     private long _readyBytes;                // buffer bytes held by those
@@ -122,25 +131,23 @@ public sealed class MeshScheduler : IDisposable
     /// see <see cref="GreedyMesher.Build"/>'s <c>bakeAo</c>) and every non-empty result carries
     /// <see cref="MeshData.Occupancy"/> so the renderer can compute AO per fragment. False keeps the baked AO.</param>
     public MeshScheduler(VoxelVolume volume, VoxelPalette pal, float voxelSize, int workers, bool shaderAo = false)
+        : this((IChunkSource)volume, pal, voxelSize, workers, shaderAo)
     {
-        ArgumentNullException.ThrowIfNull(volume);
+    }
+
+    /// <summary>As above for any <see cref="IChunkSource"/>, for example a sparse store with unbounded chunk coordinates. A
+    /// <see cref="VoxelVolume"/> given here takes the same fast path as with the other constructor.</summary>
+    public MeshScheduler(IChunkSource source, VoxelPalette pal, float voxelSize, int workers, bool shaderAo = false)
+    {
+        ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(pal);
-        _volume = volume;
+        _src = source;
+        _volume = source as VoxelVolume;
         _pal = pal;
         _voxelSize = voxelSize;
         _shaderAo = shaderAo;
-        _ncx = volume.SizeInChunks.X;
-        _ncy = volume.SizeInChunks.Y;
         workers = Math.Max(1, workers);
 
-        int n = (int)volume.SizeInChunks.Volume;
-        _state = new byte[n];
-        _priority = new int[n];
-        _heap = new int[n];
-        _heapPos = new int[n];
-        _ready = new MeshData?[n];
-        _readyVersion = new uint[n];
-        _readyRing = new int[n];
         for (int k = 0; k < ClassCount; k++) _pools[k] = new Stack<MeshData>(k < 8 ? 32 : 4);
 
         _threads = new Thread[workers];
@@ -156,18 +163,25 @@ public sealed class MeshScheduler : IDisposable
     /// A chunk outside the volume is ignored, and so is every call after <see cref="Dispose"/>.</summary>
     public void Request(Int3 chunk, int priority)
     {
-        if (!_volume.ChunkInBounds(chunk)) return;
-        int ci = _volume.ChunkIndex(chunk.X, chunk.Y, chunk.Z);
+        if (!_src.ChunkInBounds(chunk)) return;
         lock (_gate)
         {
             if (_stop) return;
-            byte state = _state[ci];
+            if (!_jobs.TryGetValue(chunk, out Job? job))
+            {
+                job = _jobPool.Count > 0 ? _jobPool.Pop() : new Job();
+                job.Chunk = chunk;
+                job.State = Idle;
+                job.Ready = null;
+                _jobs.Add(chunk, job);
+            }
+            byte state = job.State;
             if (state == Queued)
             {
-                if (priority < _priority[ci])
+                if (priority < job.Priority)
                 {
-                    _priority[ci] = priority;
-                    SiftUp(_heapPos[ci]);
+                    job.Priority = priority;
+                    SiftUp(job.HeapPos);
                 }
                 return;
             }
@@ -175,15 +189,15 @@ public sealed class MeshScheduler : IDisposable
             {
                 // The worker's completion check covers any edit made since it copied the chunk: an unchanged
                 // version means its mesh is current as of now, a changed one sends the chunk back to the queue.
-                if (priority < _priority[ci]) _priority[ci] = priority;
+                if (priority < job.Priority) job.Priority = priority;
                 return;
             }
             // A finished result that still matches the volume answers this request as well.
-            if (_ready[ci] != null && _readyVersion[ci] == _volume.VersionRaw(ci)) return;
+            if (job.Ready != null && job.ReadyVersion == _src.ChunkVersion(chunk)) return;
 
-            _priority[ci] = priority;
-            _state[ci] = Queued;
-            HeapPush(ci);
+            job.Priority = priority;
+            job.State = Queued;
+            HeapPush(job);
             _pending++;
             if (_waiting > 0) Monitor.Pulse(_gate);
         }
@@ -209,10 +223,8 @@ public sealed class MeshScheduler : IDisposable
             if (_stop || _heapCount == 0) return;
             for (int i = 0; i < _heapCount; i++)
             {
-                int ci = _heap[i];
-                int cx = ci % _ncx;
-                int rest = ci / _ncx;
-                _priority[ci] = PriorityOf(new Int3(cx, rest % _ncy, rest / _ncy), cameraChunk);
+                Job j = _heap[i];
+                j.Priority = PriorityOf(j.Chunk, cameraChunk);
             }
             for (int i = (_heapCount >> 1) - 1; i >= 0; i--) SiftDown(i); // Floyd heapify
         }
@@ -226,11 +238,12 @@ public sealed class MeshScheduler : IDisposable
         {
             while (_ringCount > 0)
             {
-                int ci = _readyRing[_ringHead];
+                Job job = _readyRing[_ringHead];
+                _readyRing[_ringHead] = null!;
                 if (++_ringHead == _readyRing.Length) _ringHead = 0;
                 _ringCount--;
-                MeshData d = _ready[ci]!;
-                _ready[ci] = null;
+                MeshData d = job.Ready!;
+                job.Ready = null;
                 _pending--;
                 bool empty = d.IsEmpty;
                 if (!empty)
@@ -246,7 +259,7 @@ public sealed class MeshScheduler : IDisposable
                 // - Edit after the result was queued, before it is taken, followed by Request: Request found a stale
                 //   _ready and queued the chunk (state Queued/Meshing, _pending already +1 for the new mesh). The old
                 //   result is dropped here: its _pending unit was released above, the new mesh owns the other unit, and
-                //   it will enter the ring as a fresh entry because _ready[ci] is null now. Exactly one result is taken.
+                //   it will enter the ring as a fresh entry because Ready is null now. Exactly one result is taken.
                 // - Two edits in a row: state stays Queued/Meshing, Request is a no-op for the second; any stale
                 //   result is dropped the same way, and Complete() requeues until the version matches.
                 // - Edit without a Request: state is Idle, nothing newer is coming, so the old result is delivered
@@ -254,15 +267,15 @@ public sealed class MeshScheduler : IDisposable
                 // The version test is a safety net: a result built from the current version is never dropped.
                 // - Dispose: results still in the ring are simply lost (documented), no drop path runs, and
                 //   Return() of a dropped buffer is safe under _gate (_poolGate is only ever taken inside it).
-                if (_state[ci] != Idle && _readyVersion[ci] != _volume.VersionRaw(ci))
+                if (job.State != Idle && job.ReadyVersion != _src.ChunkVersion(job.Chunk))
                 {
-                    Return(d); // back to the pool exactly once: it is no longer referenced by _ready or the ring
+                    Return(d); // back to the pool exactly once: it is no longer referenced by Ready or the ring
                     continue;
                 }
 
                 data = d;
-                int rest = ci / _ncx;
-                chunk = new Int3(ci % _ncx, rest % _ncy, rest / _ncy);
+                chunk = job.Chunk;
+                if (job.State == Idle) ReleaseJob(job); // nothing queued or running for it any more
                 return true;
             }
             chunk = default;
@@ -312,14 +325,14 @@ public sealed class MeshScheduler : IDisposable
     {
         var ctx = new MesherContext();
         var scratch = new MeshData();
-        int ci = -1;
+        Job? job = null;
         MeshData? done = null;
         uint doneVersion = 0;
         while (true)
         {
             lock (_gate)
             {
-                if (done != null) Complete(ci, done, doneVersion);
+                if (done != null) Complete(job!, done, doneVersion);
                 while (!_stop && (_heapCount == 0 || _readyMeshes >= ReadyMeshLimit || _readyBytes >= ReadyByteLimit))
                 {
                     _waiting++;
@@ -327,21 +340,19 @@ public sealed class MeshScheduler : IDisposable
                     _waiting--;
                 }
                 if (_stop) return;
-                ci = HeapPop();
-                _state[ci] = Meshing;
+                job = HeapPop();
+                job.State = Meshing;
             }
-            done = MeshOne(ctx, ref scratch, ci, out doneVersion);
+            done = _volume != null
+                ? MeshOne(new VolumeChunkSource(_volume), ctx, ref scratch, job.Chunk, out doneVersion)
+                : MeshOne(_src, ctx, ref scratch, job.Chunk, out doneVersion);
             if (done == null) return; // stopping
         }
     }
 
     /// <summary>Copies and meshes one chunk outside the lock. Returns null only when the scheduler is stopping.</summary>
-    private MeshData? MeshOne(MesherContext ctx, ref MeshData scratch, int ci, out uint version)
+    private MeshData? MeshOne<TSrc>(TSrc src, MesherContext ctx, ref MeshData scratch, Int3 chunk, out uint version) where TSrc : IChunkSource
     {
-        int cx = ci % _ncx;
-        int rest = ci / _ncx;
-        int cy = rest % _ncy, cz = rest / _ncy;
-
         var spin = new SpinWait();
         bool anySolid;
         while (true)
@@ -351,12 +362,12 @@ public sealed class MeshScheduler : IDisposable
                 version = 0;
                 return null;
             }
-            version = _volume.VersionRaw(ci);
+            version = src.ChunkVersion(chunk);
             if ((version & 1) == 0)
             {
-                anySolid = ctx.LoadChunk(_volume, cx, cy, cz);
+                anySolid = ctx.LoadChunk(src, chunk);
                 Thread.MemoryBarrier(); // every load of the copy happens before the version is read again
-                if (_volume.VersionRaw(ci) == version) break;
+                if (src.ChunkVersion(chunk) == version) break;
             }
             spin.SpinOnce(); // the writer is in the middle of an edit; edits are short
         }
@@ -375,7 +386,7 @@ public sealed class MeshScheduler : IDisposable
             // A worker must not take the process down, and the chunk must still complete or Pending never reaches 0.
             // The chunk is delivered empty (invisible) and the first failure is reported.
             if (Interlocked.Exchange(ref _faultReported, 1) == 0)
-                Console.Error.WriteLine($"VoxelKit: meshing chunk ({cx}, {cy}, {cz}) failed; it is shown empty. {e}");
+                Console.Error.WriteLine($"VoxelKit: meshing chunk ({chunk.X}, {chunk.Y}, {chunk.Z}) failed; it is shown empty. {e}");
             scratch = new MeshData();
             return RentEmpty();
         }
@@ -430,19 +441,19 @@ public sealed class MeshScheduler : IDisposable
     }
 
     /// <summary>Called under _gate when a worker has finished a chunk.</summary>
-    private void Complete(int ci, MeshData data, uint version)
+    private void Complete(Job job, MeshData data, uint version)
     {
-        if (_volume.VersionRaw(ci) != version)
+        if (_src.ChunkVersion(job.Chunk) != version)
         {
             // Stale: the chunk or its border changed after the copy was taken.
             Return(data);
-            _state[ci] = Queued;
-            HeapPush(ci);
+            job.State = Queued;
+            HeapPush(job);
             return;
         }
 
-        _state[ci] = Idle;
-        MeshData? old = _ready[ci];
+        job.State = Idle;
+        MeshData? old = job.Ready;
         if (old != null)
         {
             // An older result was never taken: replace it in place, it keeps its position in the ring.
@@ -456,18 +467,40 @@ public sealed class MeshScheduler : IDisposable
         }
         else
         {
+            if (_ringCount == _readyRing.Length) GrowRing();
             int tail = _ringHead + _ringCount;
             if (tail >= _readyRing.Length) tail -= _readyRing.Length;
-            _readyRing[tail] = ci;
+            _readyRing[tail] = job;
             _ringCount++;
         }
-        _ready[ci] = data;
-        _readyVersion[ci] = version;
+        job.Ready = data;
+        job.ReadyVersion = version;
         if (!data.IsEmpty)
         {
             _readyMeshes++;
             _readyBytes += BufferBytes(data);
         }
+    }
+
+    private void GrowRing()
+    {
+        var bigger = new Job[_readyRing.Length * 2];
+        for (int i = 0; i < _ringCount; i++)
+        {
+            int k = _ringHead + i;
+            if (k >= _readyRing.Length) k -= _readyRing.Length;
+            bigger[i] = _readyRing[k];
+        }
+        _readyRing = bigger;
+        _ringHead = 0;
+    }
+
+    /// <summary>Drops a job that has nothing queued, running or waiting, and keeps the record for reuse.</summary>
+    private void ReleaseJob(Job job)
+    {
+        _jobs.Remove(job.Chunk);
+        job.Ready = null;
+        _jobPool.Push(job);
     }
 
     // ---------------------------------------------------------------- buffers
@@ -524,22 +557,24 @@ public sealed class MeshScheduler : IDisposable
 
     // ---------------------------------------------------------------- priority queue
 
-    private void HeapPush(int ci)
+    private void HeapPush(Job job)
     {
+        if (_heapCount == _heap.Length) Array.Resize(ref _heap, _heap.Length * 2);
         int i = _heapCount++;
-        _heap[i] = ci;
-        _heapPos[ci] = i;
+        _heap[i] = job;
+        job.HeapPos = i;
         SiftUp(i);
     }
 
-    private int HeapPop()
+    private Job HeapPop()
     {
-        int top = _heap[0];
-        int last = _heap[--_heapCount];
+        Job top = _heap[0];
+        Job last = _heap[--_heapCount];
+        _heap[_heapCount] = null!;
         if (_heapCount > 0)
         {
             _heap[0] = last;
-            _heapPos[last] = 0;
+            last.HeapPos = 0;
             SiftDown(0);
         }
         return top;
@@ -547,38 +582,38 @@ public sealed class MeshScheduler : IDisposable
 
     private void SiftUp(int i)
     {
-        int ci = _heap[i];
-        int p = _priority[ci];
+        Job job = _heap[i];
+        int p = job.Priority;
         while (i > 0)
         {
             int parent = (i - 1) >> 1;
-            int pc = _heap[parent];
-            if (_priority[pc] <= p) break;
-            _heap[i] = pc;
-            _heapPos[pc] = i;
+            Job pj = _heap[parent];
+            if (pj.Priority <= p) break;
+            _heap[i] = pj;
+            pj.HeapPos = i;
             i = parent;
         }
-        _heap[i] = ci;
-        _heapPos[ci] = i;
+        _heap[i] = job;
+        job.HeapPos = i;
     }
 
     private void SiftDown(int i)
     {
-        int ci = _heap[i];
-        int p = _priority[ci];
+        Job job = _heap[i];
+        int p = job.Priority;
         int n = _heapCount;
         while (true)
         {
             int child = 2 * i + 1;
             if (child >= n) break;
-            if (child + 1 < n && _priority[_heap[child + 1]] < _priority[_heap[child]]) child++;
-            int cc = _heap[child];
-            if (_priority[cc] >= p) break;
-            _heap[i] = cc;
-            _heapPos[cc] = i;
+            if (child + 1 < n && _heap[child + 1].Priority < _heap[child].Priority) child++;
+            Job cj = _heap[child];
+            if (cj.Priority >= p) break;
+            _heap[i] = cj;
+            cj.HeapPos = i;
             i = child;
         }
-        _heap[i] = ci;
-        _heapPos[ci] = i;
+        _heap[i] = job;
+        job.HeapPos = i;
     }
 }
