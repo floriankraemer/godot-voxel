@@ -345,6 +345,75 @@ and 256 installs per update (the manager's 16 and 32 are fine for a loop that ru
 60 fps game at 960 and 1920 chunks per second), generator workers = cores / 4 (2 to 6), `UpdateBudgetMs` 1.5.
 `ResidencyOptions` gained `ShaderAo`, `PackRender`, `CollisionSplit`, `GeometryHash` and `MaxCollisionLevel`, which feed the mesh scheduler (defaults as before: no hash, collision on every level). The node sets `GeometryHash` and `MaxCollisionLevel = 0`.
 
+### Floating origin (`RebaseThreshold`, opt-in)
+
+At 10 km from the world origin a `float` has a spacing of about 1 mm (0.5 mm at 5 km): camera and body transforms, vertex positions after the
+model-view multiply and physics contacts jitter, and anything a game keeps in `Vector3` degrades. `VoxelTerrain.RebaseThreshold` (metres, default **0 = off**,
+which leaves behaviour and output exactly as before) moves the *engine's* origin instead: when the focus is farther than the threshold from the node's local
+zero, the node shifts an internal integer origin `OriginVoxels` (an `Int3` of absolute level-0 voxels) toward the focus and subtracts it everywhere a Godot
+world position is converted to or from a voxel position. The Core never sees it: the generator, the persistence keys, the residency manager, the meshers and
+the edit code all keep working in absolute voxel and chunk coordinates, so a shift changes no key, requests nothing, evicts nothing and remeshes nothing.
+
+**What moves in a shift.** Per level, `ChunkRenderer.RegionTransform` is recomputed (one `RenderingServer.InstanceSetTransform` per region instance, hot-chunk
+instances included, in the next pre-draw), and every level-0 collider body gets a new transform (`PhysicsServer3D.BodySetState`, shapes untouched). The transform
+of a chunk or region is computed as `((chunk * 32) << lod) - OriginVoxels` in `long` integers and only then converted to metres, so the position stays exact to
+float rounding of a small number at any distance. Queries (`WorldToVoxel`, `IsSolidAt`, `MaterialAt`, `TryGetHitVoxel`, `RaycastVoxels`, `Carve`, `CarveLine`),
+`VoxelToWorld`/`VoxelCornerToWorld`, the `Carved` bounds, the focus handed to the residency manager (`rel + origin` summed in `double`), the collider build order,
+the cave-culling cell and the debris spawn frame add or subtract `OriginVoxels` the same way. `VoxelRayHit.Voxel` and `EditResult` stay in absolute voxel coordinates.
+
+**Granularity: why 64 voxels.** The shift is a whole number of **2 level-0 chunks (64 voxels, 5.12 m at 8 cm)** per axis, rounded to the focus. That keeps the level-0 chunk grid,
+the level-0 render regions (2 chunks) and the clipmap's even-coordinate ring alignment on the same lattice as before, and it is divisible by the 32-voxel chunk
+that cave culling and the collider order use. It is deliberately *not* the coarsest level's region size (64 * 2^8 voxels = 1.3 km with 9 levels), although that would be
+the safe choice if the maths were float: nothing on the coarse levels depends on the origin being aligned to them. A coarse region's instance position is
+`(region origin in level-0 voxels) - OriginVoxels`, an exact integer for any origin; its vertices are region-local; the shader's AO/occupancy lookups work on the
+region-local position (`v_pos`, `shader_ao`) and the occupancy texture is per region, so no shader value depends on the absolute position and **the look is unchanged**
+(no instance or global uniform is needed, `voxel.gdshaderinc` is untouched). The clipmap ring alignment is a property of absolute chunk coordinates inside the Core
+and never changes. A 1.3 km grain would make thresholds below that meaningless and would leave the focus up to 650 m from the origin right after a shift, which is
+what rebasing is meant to avoid; 5 m costs nothing extra (the shift cost does not depend on the distance).
+
+**Choosing a threshold.** The shift happens in the frame in which the focus is more than the threshold from the origin, and moves the origin to within 2.6 m of the focus.
+A few hundred metres to 1 km is typical (float spacing at 1 km: 0.06 mm). Do not use values below about 20 m (it would shift every few frames for no gain).
+
+#### What the game has to do
+
+`event Action<Vector3> OriginShifted(delta)` is raised in `VoxelTerrain._Process` (node priority 100, after the other nodes' `_Process`), after the shift and before the
+residency update and the pre-draw upload of that frame. **`delta` is the world-space distance the origin moved: every voxel of the terrain just moved by `-delta` in the
+world.** To stay on the same spot of the terrain a game moves its own things by `-delta`: `player.GlobalPosition -= delta;` for the camera (or the `Focus` node: it is read again right
+after the event), the character, every `RigidBody3D`, particle emitters, lights, nav agents and so on. `DebrisSystem` assigned to `VoxelTerrain.Debris` is shifted
+by the node itself (`DebrisSystem.ShiftWorld`, crumbs and bodies). The event is raised synchronously from `_Process`, i.e. before the next physics step of the same frame, so handlers that
+move bodies see them move together with the terrain colliders and there is no frame in which a body and the ground disagree. Moving a `RigidBody3D` by assigning `GlobalPosition` teleports it (contacts are
+re-resolved next step; it keeps its velocity). Do not use `PhysicsServer3D` interpolation across the shift; call `ResetPhysicsInterpolation()` on shifted bodies and cameras if
+you use physics interpolation. The visible camera must be moved in the same frame (the handler does it before the draw).
+
+`OriginOffset` (`Vector3`, world metres) is the accumulated sum of all deltas and `OriginVoxels` (`Int3`) the same in voxels: *absolute position = current world position + `OriginOffset`*
+(for a node with identity transform; with a rotation, the offset is rotated by the node's basis). Use them to save positions (`absolute = double(world) + OriginOffset`, in `double`) and to
+restore them after loading (`world = absolute - OriginOffset`). `ShiftCount` counts the shifts. `Start` resets the origin to zero.
+
+**Not covered.** Anything with its own absolute positions in float: navigation meshes baked from `GetCollisionFaces` (the faces are in the current world frame and go stale on a shift: re-bake or keep nav data
+in absolute coordinates), `GpuParticles3D` that simulate in world space, `Decal`s, game data structures. Carve/edit coordinates are passed to the Core as `float` voxel coordinates with the origin added back
+(`rel/voxelSize + OriginVoxels`): exact to 1/128 voxel up to 2^20 voxels (84 km at 8 cm); a sphere edit does not need more, and the residency manager's focus uses the same conversion.
+
+#### Cost (measured, Debug assembly, other Godot processes running)
+
+One shift with a full 9-level residency (about 2400 displayed chunks in 600 regions, 341 level-0 colliders, flat heightmap world, `--rebasetest`):
+instance transforms **0.22 to 0.27 ms** (nine per-level passes in the pre-draw), collider bodies **0.82 to 0.86 ms** (2.5 us per body; scales with the number of level-0
+colliders, so a cave-heavy view with 1000 bodies would take about 2.5 ms), together about 1.1 ms once per `RebaseThreshold` of travel, in one frame. That is below the 2 ms line
+at which spreading or a parent transform per level would be worth the extra state, so a shift is done in one frame (physics bodies of one frame must not disagree anyway).
+A 30 s flight at 50 m/s with `--rebase=300` (5 shifts): node main-thread avg/p99 1.25/5.76 ms against 1.29/6.32 ms with rebasing off, 0 holes both; the frames after a shift cost 1.8 to 5.8 ms
+(normal streaming frames there are the same size). At 300 m/s over 9.6 km with `--rebase=1000` (10 shifts): 0 holes in 27 548 samples.
+
+**Verification** (`--scene=stream --rebasetest --rebase=500`, optionally `--rebasepos=8000 --screenshot=prefix`): the camera stands at absolute (8000, y, 2400), the node is loaded and carved,
+then a shift happens. Checks (all PASS): exactly one shift; **no change in `MeshesAccepted`, `ChunksMeshed`, `Requested`, `Generating`, `MeshPending`, per-level resident and displayed counts, records and collider count** across
+120 frames after the shift (a stationary camera, so any change would be caused by the shift); `RaycastVoxels` hits the same absolute voxel and material and the same point to 0.007 mm (double); a physics ray hits
+the same absolute point (0.006 mm) and agrees with the voxel ray to 0.001 mm; the earlier carve is still open at the same absolute spot; `WorldToVoxel` round-trips; a new carve after the shift agrees with `IsSolidAt` and the ray.
+`--rebase=<m>` on a normal flight does the same with the camera following `_pos - OriginOffset`.
+
+**Precision benefit** (same test, same absolute pose, 8 km from the origin): the camera node's float transform stores a 0.1 mm creep with a maximum error of **0.243 mm** unrebased (float spacing 0.49 mm), against
+**0.0001 mm** after the shift. Physics-against-voxel surface height error (64 rays) is already tiny in both, 0.000 mm mean / 0.015 mm max before the shift and 0.001 / 0.002 mm after:
+the colliders are exact at both distances, it is the *camera and game-side transforms* that degrade. Screenshots 640x360 at the same absolute pose, before and after the shift: 1205 of 230 400 pixels differ (0.5 %),
+92 % of them by at most 4 of 255 levels and 37 by more than 60 (edge pixels of the terrain contours moving by one pixel); two renders without rebasing are identical (0 pixels), so the difference is the
+rebased frame having less float error in the view and shadow matrices, not timing noise. `tools/perf/pngdiff.py before.png after.png` reproduces it.
+
 ### Harness
 
 `sh tools/perf/run-perf.sh 1 --scene=stream --speed=50 --seconds=30` (also `--ao=0`, `--occlusion=1`, `--compact=1`, `--trace`,

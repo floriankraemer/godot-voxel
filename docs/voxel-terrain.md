@@ -80,6 +80,7 @@ Read-only: `FinestLevel`, `Palette`, `Generator`, `VoxelSize`, `Residency` (the 
 | Event | Meaning |
 | --- | --- |
 | `InitialDetailLoaded` | Once per `Start`, on the frame everything the first focus asked for is meshed, shown and has its collider (`IsInitialDetailLoaded`). Not "all levels everywhere" for ever after: streaming continues as the focus moves. |
+| `OriginShifted(Vector3 delta)` | Only with `RebaseThreshold` > 0: after the floating origin shifted; move your nodes by `-delta` (see [Floating origin](#floating-origin)). |
 | `Carved(Aabb world, int removed)` | After a carve that removed voxels; island voxels included. As `VoxelWorld.Carved`. |
 
 ## Coordinates and queries
@@ -104,6 +105,36 @@ There is no `SolidLength`.
 - The edit marks the chunks edited: they are saved (with `SavePath`) when evicted or on `Save`, and their coarser ancestors are re-derived within a few frames, so far levels show the edit later than level 0.
 - Floating pieces: a voxel next to a chunk that is not resident, or on the edge of the resident area, counts as anchored. A piece that floats right at that edge stays until the neighbour loads and the next edit nearby. Bedrock and indestructible materials anchor as before. Pieces become `DebrisSystem` bodies as in `VoxelWorld`.
 - Edits in distant (coarse-only) terrain are not supported.
+
+## Floating origin
+
+Opt-in: `RebaseThreshold` (metres, default 0 = off, live). When the focus is farther than that from the node's local zero the node shifts an internal origin (`OriginVoxels`, whole steps of 64 voxels = 5.12 m at 8 cm)
+toward it, so that float positions of the camera, the player and the physics bodies stay small even 10 km from the generator's origin. The streaming, generator and saved data keep absolute voxel coordinates;
+a shift only moves render instances and collider bodies (about 1 ms with a full residency, no regeneration or remeshing) and changes the world to voxel mapping used by `WorldToVoxel`, `IsSolidAt`, `MaterialAt`, `TryGetHitVoxel`, `RaycastVoxels`,
+`Carve`, `CarveLine`, `VoxelToWorld`, `VoxelCornerToWorld` and the debris spawn frame. `VoxelRayHit.Voxel`, `EditResult` and `Residency` stay in absolute voxel coordinates.
+
+```csharp
+terrain.RebaseThreshold = 1000f;
+terrain.OriginShifted += delta =>
+{
+    // every voxel moved by -delta in the world: move yours the same way, in this frame
+    player.GlobalPosition -= delta;      // also the camera and the Focus node if they are not children of player
+    foreach (var body in myRigidBodies) body.GlobalPosition -= delta;
+};
+// absolute position for saving: double precision from world + OriginOffset
+Vector3 off = terrain.OriginOffset;
+double ax = (double)player.GlobalPosition.X + off.X;
+```
+
+| Member | Meaning |
+| --- | --- |
+| `RebaseThreshold` | Distance in metres from the local zero that triggers a shift (0 = off). |
+| `event Action<Vector3> OriginShifted(delta)` | Raised in the same `_Process`, before that frame's physics step and draw. `delta` = how far the origin moved in world space; the terrain moved by `-delta`; the game moves its nodes by `-delta`. |
+| `OriginOffset` | Accumulated shift in world metres: absolute = world + `OriginOffset`. |
+| `OriginVoxels` | The same in absolute voxels (`Int3`). `ShiftCount` counts shifts. |
+
+`DebrisSystem` set as `Debris` shifts its crumbs and bodies itself (`DebrisSystem.ShiftWorld(Vector3)`). Everything the game positions in world space has to be shifted by the game, including rigid bodies, in the event handler, so no physics
+step sees a body and the (teleported) terrain colliders apart. Collision faces from `GetCollisionFaces` are in the current frame. Details, the choice of the 64-voxel step, cost and the measured verification: [streaming.md](streaming.md#floating-origin-rebasethreshold-opt-in).
 
 ## Shared with and different from `VoxelWorld`
 

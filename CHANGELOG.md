@@ -48,6 +48,12 @@ default.
   (the demo: `-p:VoxelKitCoreAssembly=true`; streaming node time in a Debug build 5.4 to 3.9 ms). `tools/perf/run-perf.sh`: `OPT=1`, `NOBUILD=1`, `BUILD_ARGS`.
 
 ### New, opt-in (off by default)
+- `VoxelTerrain.RebaseThreshold` (metres, default 0 = off): floating origin for worlds far from the origin. The node keeps an integer origin offset and shifts it in
+  steps of 64 voxels when the focus is farther than the threshold; render instances and collider bodies are moved (about 1 ms with a full residency), nothing
+  is regenerated or remeshed, the Core and the saved data stay in absolute voxel coordinates. The game moves its own nodes by `-delta` in the new
+  `OriginShifted(Vector3 delta)` event; `OriginOffset`, `OriginVoxels` and `ShiftCount` expose the state; `DebrisSystem.ShiftWorld(Vector3)` shifts crumbs and
+  bodies (called by the terrain for its `Debris`). See docs/streaming.md "Floating origin". With the default 0 the output and behaviour are unchanged
+  (upload and collision hashes verified).
 - `ResidencyManager.DisplayBudget` / `VoxelTerrain.FrameBudgetMs` (default off): releases swaps, new chunks and replacement meshes in units under a vertex budget per update. Measured as not worth it
   (docs/streaming.md).
 - `VoxelTerrain.AdaptiveDetail` / `AdaptiveDetailSeconds` (Core: `ResidencyOptions.FinestLevelSeconds`, `FinestLevelPolicy`, `ClipmapLayout.MinLevel`): a fast focus
