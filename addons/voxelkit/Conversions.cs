@@ -170,4 +170,13 @@ public static class Conversions
         MemoryMarshal.Cast<NVector3, GVector3>(d.CollisionTris.AsSpan(0, n)).CopyTo(faces);
         return faces;
     }
+
+    /// <summary>Copies the collision triangles of a build into the first <see cref="MeshData.CollisionVertexCount"/> entries of
+    /// <paramref name="dest"/> (must be at least that long), without allocating.</summary>
+    internal static void CopyCollisionFaces(MeshData d, GVector3[] dest)
+    {
+        int n = d.CollisionVertexCount;
+        if (n == 0) return;
+        MemoryMarshal.Cast<NVector3, GVector3>(d.CollisionTris.AsSpan(0, n)).CopyTo(dest);
+    }
 }
