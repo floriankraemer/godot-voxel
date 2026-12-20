@@ -242,11 +242,11 @@ public static class Islands
     /// <summary>Copies the current component into a tight grid and clears it from the volume.</summary>
     private static VoxelIsland Extract<TWorld>(TWorld v, Scratch s) where TWorld : IIslandWorld
     {
-        int minX = int.MaxValue, minY = int.MaxValue, minZ = int.MaxValue;
-        int maxX = int.MinValue, maxY = int.MinValue, maxZ = int.MinValue;
         long[] comp = s.Comp;
-        int count = s.CompCount;
-        for (int i = 0; i < count; i++)
+        int count = s.CompCount;   // a component holds at least its seed voxel
+        int minX = s.UnX(comp[0]), minY = s.UnY(comp[0]), minZ = s.UnZ(comp[0]);
+        int maxX = minX, maxY = minY, maxZ = minZ;
+        for (int i = 1; i < count; i++)
         {
             long k = comp[i];
             int x = s.UnX(k), y = s.UnY(k), z = s.UnZ(k);

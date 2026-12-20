@@ -123,7 +123,7 @@ public static class BoxDecomposer
 
     private static (Int3 Min, Int3 Size)? SolidBounds(ReadOnlySpan<byte> data, int sx, int sy, int sz)
     {
-        int mnx = int.MaxValue, mny = int.MaxValue, mnz = int.MaxValue, mxx = -1, mxy = -1, mxz = -1;
+        int mnx = sx, mny = sy, mnz = sz, mxx = -1, mxy = -1, mxz = -1;   // any found voxel lowers the minima below the sizes
         int i = 0;
         for (int z = 0; z < sz; z++)
         for (int y = 0; y < sy; y++)

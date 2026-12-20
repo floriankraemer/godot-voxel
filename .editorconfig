@@ -1,0 +1,5 @@
+root = true
+
+[*.cs]
+# Unsafe code is deliberate in the hot paths (mesher, region encoding, chunk storage); see docs/performance.md.
+dotnet_diagnostic.S6640.severity = none
