@@ -58,6 +58,8 @@ internal static class Program
         Section(["Edit throughput"], EditThroughput);
         Section(["Island detach after pillar cut", "Island count"], IslandDetach);
 
+        Section(["Generator chunks/s, LOD 0, 1 thread", "Generator chunks/s, LOD 0, all cores", "Generator uniform fraction (16x4x16), LOD 0"], Generator);
+
         Report.PrintTable(Rows, Console.Out);
         var (pass, fail, skipped, info) = Report.Count(Rows);
         Console.WriteLine();
@@ -627,6 +629,37 @@ internal static class Program
     }
 
     // ---------------------------------------------------------------- edit throughput
+
+    private static void Generator(List<BenchRow> rows)
+    {
+        var gen = new HeightmapGenerator { Seed = 1, BaseHeight = 64, Amplitude = 48, Frequency = 1f / 256f };
+        int count = _quick ? 400 : 2000;
+        var chunks = new Int3[count];
+        var rng = new Random(3);
+        for (int i = 0; i < count; i++) chunks[i] = new Int3(rng.Next(-64, 64), rng.Next(0, 6), rng.Next(-64, 64));
+        for (int lod = 0; lod <= 4; lod++)
+        {
+            var buf = new byte[VoxelVolume.ChunkVolume];
+            for (int i = 0; i < 20; i++) gen.Generate(chunks[i], lod, buf);
+            var sw = Stopwatch.StartNew();
+            foreach (var c in chunks) gen.Generate(c, lod, buf);
+            sw.Stop();
+            double one = count / sw.Elapsed.TotalSeconds;
+            sw.Restart();
+            Parallel.ForEach(chunks, () => new byte[VoxelVolume.ChunkVolume], (c, _, b) => { gen.Generate(c, lod, b); return b; }, _ => { });
+            sw.Stop();
+            double all = count / sw.Elapsed.TotalSeconds;
+            rows.Add(BenchRow.Info($"Generator chunks/s, LOD {lod}, 1 thread", "chunks/s", one, $"{count} random chunks"));
+            rows.Add(BenchRow.Info($"Generator chunks/s, LOD {lod}, all cores", "chunks/s", all, $"{Environment.ProcessorCount} cores"));
+        }
+        for (int lod = 0; lod <= 4; lod++)
+        {
+            int hit = 0, total = 0;
+            for (int x = 0; x < 16; x++) for (int y = 0; y < 4; y++) for (int z = 0; z < 16; z++)
+            { total++; if (gen.TryGetUniform(new Int3(x, y, z), lod, out _)) hit++; }
+            rows.Add(BenchRow.Info($"Generator uniform fraction (16x4x16), LOD {lod}", "%", 100.0 * hit / total, $"{hit}/{total}"));
+        }
+    }
 
     private static void EditThroughput(List<BenchRow> rows)
     {
