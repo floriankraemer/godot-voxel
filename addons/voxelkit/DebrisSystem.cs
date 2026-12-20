@@ -53,6 +53,9 @@ public partial class DebrisSystem : Node3D
     private const float MaxDelta = 0.05f;
     private const int MaxSubsteps = 4;
     private const int FloatsPerInstance = 16; // 12 transform + 4 colour
+    private const int MinTier = 64;
+    private const float AabbMargin = 4f;   // slack added around the live crumbs
+    private const float AabbShrinkSlack = 48f; // re-fit when the box is this much larger than needed
 
     private const byte Dead = 0, Moving = 1, Resting = 2;
 
@@ -71,7 +74,11 @@ public partial class DebrisSystem : Node3D
     }
 
     private Crumb[] _crumbs = Array.Empty<Crumb>();
-    private float[] _buf = Array.Empty<float>();
+    private float[] _buf = Array.Empty<float>();    // all slots (MaxCrumbs)
+    private float[] _upload = Array.Empty<float>();  // prefix copy handed to the MultiMesh (capacity tier)
+    private int _tier;                               // MultiMesh instance count currently allocated
+    private Aabb _aabb;
+    private bool _aabbSet;
     private MultiMesh? _mm;
     private MultiMeshInstance3D? _mmi;
     private int _head;      // next ring slot to write
@@ -118,12 +125,14 @@ public partial class DebrisSystem : Node3D
         };
         box.Material = mat;
 
+        _tier = Math.Min(n, MinTier);
+        _upload = new float[_tier * FloatsPerInstance];
         _mm = new MultiMesh
         {
             TransformFormat = MultiMesh.TransformFormatEnum.Transform3D,
             UseColors = true,
             Mesh = box,
-            InstanceCount = n,
+            InstanceCount = _tier,
             VisibleInstanceCount = 0,
         };
         _mmi = new MultiMeshInstance3D
@@ -136,7 +145,7 @@ public partial class DebrisSystem : Node3D
         };
         AddChild(_mmi);
         _mmi.GlobalTransform = Transform3D.Identity;
-        _mm.Buffer = _buf;
+        _mm.Buffer = _upload;
     }
 
     // ---------------------------------------------------------------------------------------------------------
@@ -270,12 +279,13 @@ public partial class DebrisSystem : Node3D
         if (!_inited) return;
         Array.Clear(_crumbs, 0, _crumbs.Length);
         Array.Clear(_buf, 0, _buf.Length);
+        Array.Clear(_upload, 0, _upload.Length);
         _head = 0;
         _high = 0;
         _alive = 0;
         _dirty = false;
         _mm!.VisibleInstanceCount = 0;
-        _mm.Buffer = _buf;
+        _mm.Buffer = _upload;
     }
 
     // ---------------------------------------------------------------------------------------------------------
@@ -291,9 +301,63 @@ public partial class DebrisSystem : Node3D
         if (_dirty)
         {
             _dirty = false;
-            _mm!.VisibleInstanceCount = _high;
-            _mm.Buffer = _buf; // the one buffer upload of the frame
+            Upload();
         }
+    }
+
+    /// <summary>Uploads only the used prefix of the crumb buffer, in a power-of-two sized MultiMesh (the engine
+    /// takes the whole buffer at once, so the MultiMesh itself is kept just big enough), and fits the culling box.</summary>
+    private void Upload()
+    {
+        while (_high > 0 && _crumbs[_high - 1].State == Dead) _high--;
+
+        int want = MinTier;
+        while (want < _high) want <<= 1;
+        want = Math.Min(want, _crumbs.Length);
+        // Grow at once, shrink only when well below (avoids reallocating the MultiMesh back and forth).
+        if (want > _tier || want * 4 <= _tier)
+        {
+            _tier = want;
+            _upload = new float[_tier * FloatsPerInstance];
+            _mm!.InstanceCount = _tier;
+        }
+        int count = Math.Min(_high, _tier);
+        Array.Copy(_buf, _upload, _tier * FloatsPerInstance);
+        _mm!.VisibleInstanceCount = count;
+        _mm.Buffer = _upload;
+        FitAabb(count);
+    }
+
+    private void FitAabb(int count)
+    {
+        if (count == 0) return;
+        Vector3 lo = new(float.MaxValue, float.MaxValue, float.MaxValue), hi = -lo;
+        float maxSize = 0f;
+        for (int i = 0; i < count; i++)
+        {
+            ref Crumb c = ref _crumbs[i];
+            if (c.State == Dead) continue;
+            Vector3 p = c.Pos;
+            if (p.X < lo.X) lo.X = p.X;
+            if (p.Y < lo.Y) lo.Y = p.Y;
+            if (p.Z < lo.Z) lo.Z = p.Z;
+            if (p.X > hi.X) hi.X = p.X;
+            if (p.Y > hi.Y) hi.Y = p.Y;
+            if (p.Z > hi.Z) hi.Z = p.Z;
+            if (c.Size > maxSize) maxSize = c.Size;
+        }
+        if (lo.X > hi.X) return; // nothing alive
+        float m = AabbMargin + maxSize;
+        var need = new Aabb(lo - new Vector3(m, m, m), (hi - lo) + new Vector3(2f * m, 2f * m, 2f * m));
+        if (_aabbSet && _aabb.Encloses(need))
+        {
+            Vector3 slack = _aabb.Size - need.Size;
+            if (slack.X < AabbShrinkSlack && slack.Y < AabbShrinkSlack && slack.Z < AabbShrinkSlack) return;
+        }
+        // Pad the new box so small movements do not re-set it every frame.
+        _aabb = need.Grow(AabbMargin * 2f);
+        _aabbSet = true;
+        _mmi!.CustomAabb = _aabb;
     }
 
     private void UpdateBodies(float dt)
@@ -321,6 +385,8 @@ public partial class DebrisSystem : Node3D
     private void UpdateCrumbs(float dt)
     {
         VoxelWorld? world = World;
+        // One engine transform lookup per frame instead of one per probe; the node cannot move mid-loop.
+        Transform3D inv = world != null ? world.WorldToGridTransform() : Transform3D.Identity;
         float rest = CrumbRestSeconds;
         for (int i = 0; i < _high; i++)
         {
@@ -360,11 +426,11 @@ public partial class DebrisSystem : Node3D
                     continue;
                 }
                 float nx = p.X + v.X * h;
-                if (world.IsSolidAt(new Vector3(nx, p.Y, p.Z))) v.X *= -Bounce; else p.X = nx;
+                if (world.IsSolidAt(new Vector3(nx, p.Y, p.Z), inv)) v.X *= -Bounce; else p.X = nx;
 
                 float ny = p.Y + v.Y * h;
                 float probeY = ny + (v.Y < 0f ? -half : half);
-                if (world.IsSolidAt(new Vector3(p.X, probeY, p.Z)))
+                if (world.IsSolidAt(new Vector3(p.X, probeY, p.Z), inv))
                 {
                     if (v.Y < 0f) floor = true;
                     v.Y *= -Bounce;
@@ -374,7 +440,7 @@ public partial class DebrisSystem : Node3D
                 else p.Y = ny;
 
                 float nz = p.Z + v.Z * h;
-                if (world.IsSolidAt(new Vector3(p.X, p.Y, nz))) v.Z *= -Bounce; else p.Z = nz;
+                if (world.IsSolidAt(new Vector3(p.X, p.Y, nz), inv)) v.Z *= -Bounce; else p.Z = nz;
             }
             c.Pos = p;
             c.Vel = v;

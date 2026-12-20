@@ -305,6 +305,18 @@ public partial class VoxelWorld : Node3D
         return _volume.IsSolid(v.X, v.Y, v.Z);
     }
 
+    /// <summary>The world-to-grid transform (inverse of the node's current transform), for callers that test many
+    /// points in one go and want to pay for the engine transform lookup once. Valid until the node moves.</summary>
+    internal Transform3D WorldToGridTransform() => Xf.AffineInverse();
+
+    /// <summary><see cref="IsSolidAt"/> with a transform from <see cref="WorldToGridTransform"/> (same result, no engine calls).</summary>
+    internal bool IsSolidAt(Vector3 world, in Transform3D worldToGrid)
+    {
+        if (_volume == null) return false;
+        var p = (worldToGrid * world) / _voxelSize;
+        return _volume.IsSolid((int)MathF.Floor(p.X), (int)MathF.Floor(p.Y), (int)MathF.Floor(p.Z));
+    }
+
     /// <summary>Material id of the voxel at a world point; 0 when empty, outside the volume or before Load.</summary>
     public byte MaterialAt(Vector3 world)
     {
