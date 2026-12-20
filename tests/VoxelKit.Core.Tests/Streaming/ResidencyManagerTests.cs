@@ -470,7 +470,9 @@ public class ResidencyManagerTests
         int Run(float wait)
         {
             var ex = new ManualExecutor();
-            using var m = new ResidencyManager(Gen(), Pal, Opts(ex, neighbourWait: wait));
+            // no time slicing (scripted clock), and every frame waits for its meshes: the count depends on the arrival
+            // order of the generated chunks only, not on how fast the mesh workers are (slow CI runners, coverage)
+            using var m = new ResidencyManager(Gen(), Pal, Opts(ex, neighbourWait: wait, clock: () => 0));
             var rng = new System.Random(3);
             Vector3 f = At(500, 70, 500);
             // generation finishes a few chunks per frame in random order: neighbours arrive one after the other
@@ -478,7 +480,8 @@ public class ResidencyManagerTests
             {
                 ex.RunSome(6, rng);
                 m.Update(f, default, 0.016f);
-                Thread.Sleep(1);
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                while (m.GetStats().MeshPending > 0 && sw.ElapsedMilliseconds < 5000) { Thread.Sleep(1); m.Update(f, default, 0f); }
             }
             Assert.True(m.Settled, "did not settle");
             return m.GetStats().MeshesAccepted;
