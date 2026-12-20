@@ -59,6 +59,7 @@ Read by `Start` unless marked live.
 | `Radius` | 8 | Horizontal half extent per level, in chunks of that level (even, at least 4). |
 | `VerticalRadius` | 4 | Vertical half extent per level (even, at least 4). |
 | `UpdateBudgetMs` | 1.5 | Main-thread budget of one residency update. |
+| `CoarseRegionShift` | 1 | Chunks per region edge of levels 1 and up as a power of two (0 to 3); level 0 always uses 2x2x2. Smaller regions make each re-upload cheaper (measured: 4x4x4 regions cost 2x the pre-draw time at 50 m/s) for more instances. |
 | `ApplyBudgetMs` | 4 | Milliseconds per frame for non-atomic region uploads (live). |
 | `CoarseShadows`, `CoarseLevel` | true, 1 | Whether levels `>= CoarseLevel` cast shadows (live). |
 | `Layers` | 1 | Render layer mask (live). |
@@ -101,4 +102,4 @@ Shared Core code: meshing (`GreedyMesher`/`MeshScheduler`), `VoxelEdit`, island 
 
 ## Performance
 
-See the table in [streaming.md](streaming.md#harness) (frame time, main-thread split, holes at 50 and 300 m/s). The node defaults to more generator jobs and installs per update than `ResidencyOptions` does because it runs at 60 updates per second.
+See the table in [streaming.md](streaming.md#harness) (frame time, main-thread split including the pre-draw upload, GC, fill latency, holes at 50 and 300 m/s). The renderer upload runs after `_Process`: measure it too, it is most of the node's cost. The node defaults to more generator jobs and installs per update than `ResidencyOptions` does because it runs at 60 updates per second.

@@ -37,6 +37,8 @@ public partial class VoxelTerrain : Node3D
     private IVoxelGenerator? _generator;
     private VoxelPalette? _palette;
     private float _voxelSize = Constants.WorldVoxelSize;
+    /// <summary>Measurement hook (perf harness): time the phases of the residency update.</summary>
+    internal static bool DebugProfilePhases;
     private ResidencyOptions? _userOptions;
     private bool _configured, _active, _loaded;
 
@@ -119,6 +121,11 @@ public partial class VoxelTerrain : Node3D
 
     /// <summary>Main-thread milliseconds one residency update may use (default 1.5; 0 = unlimited). Read by <see cref="Start"/>; ignored with explicit options.</summary>
     public float UpdateBudgetMs { get; set; } = 1.5f;
+
+    /// <summary>Chunks per region edge of levels 1 and up as a power of two, 0 to 3 (default 1: 2x2x2 chunks like level 0; the earlier default was 2). Smaller regions
+    /// make every re-upload of a changed chunk cheaper (less to encode and to write into the occupancy texture) at the price of more draw calls.
+    /// Read by <see cref="Start"/>.</summary>
+    public int CoarseRegionShift { get; set; } = 1;
 
     /// <summary>Main-thread milliseconds per frame for region uploads while the initial fill runs (default 4). Live.</summary>
     public double ApplyBudgetMs
@@ -280,17 +287,20 @@ public partial class VoxelTerrain : Node3D
             PackedStorage = o?.PackedStorage ?? true,
             UpdateBudgetMs = o?.UpdateBudgetMs ?? UpdateBudgetMs,
             MeshNeighbourWaitSeconds = o?.MeshNeighbourWaitSeconds ?? 0.25f,
-            ProfilePhases = o?.ProfilePhases ?? false,
+            ProfilePhases = o?.ProfilePhases ?? DebugProfilePhases,
             Store = _store ?? o?.Store,
             IoExecutor = o?.IoExecutor,
             PersistCoarseLevels = o?.PersistCoarseLevels ?? true,
             Connectivity = OcclusionCulling || (o?.Connectivity ?? false),
             ShaderAo = ShaderAo,
             PackRender = true,
+            GeometryHash = true,
             CollisionSplit = CollisionSubdivision,
+            MaxCollisionLevel = 0,   // only level 0 has colliders: coarse levels skip the collision merge
         };
         _res = new ResidencyManager(_generator!, _palette!, opts);
-        _render = new ChunkLodRenderer(world.Scenario, _voxelSize, clip.Levels, ShaderAo, CompactVertices ? _palette : null)
+        int coarseShift = Math.Clamp(CoarseRegionShift, 0, 3);
+        _render = new ChunkLodRenderer(world.Scenario, _voxelSize, clip.Levels, ShaderAo, CompactVertices ? _palette : null, lod => lod == 0 ? 1 : coarseShift)
         {
             HotChunks = _hot,
             PlayBudgetMs = _applyBudgetMs,
@@ -298,7 +308,7 @@ public partial class VoxelTerrain : Node3D
         _render.SetVisible(IsVisibleInTree());
         if (_layers != 1) _render.SetLayerMask(_layers);
         ApplyShadows();
-        _colliders = new ChunkColliders(world.Space, CollisionLayer, GetInstanceId(), _voxelSize);
+        _colliders = new ChunkColliders(world.Space, CollisionLayer, GetInstanceId(), _voxelSize) { PoolCapacity = 256 };
         if (OcclusionCulling)
         {
             _window = new CaveCullerWindow(new Int3(2 * clip.RadiusH + 1, 2 * clip.RadiusV + 1, 2 * clip.RadiusH + 1), _res.Connectivity);
@@ -341,6 +351,7 @@ public partial class VoxelTerrain : Node3D
     {
         if (!_active || _res == null) return;
         long statT0 = VoxelKitStats.Now();
+        long a0 = statT0 != 0 ? GC.GetAllocatedBytesForCurrentThread() : 0, a1 = 0, a2 = 0, a3 = 0;
         var res = _res;
         var render = _render!;
         var colliders = _colliders!;
@@ -366,6 +377,7 @@ public partial class VoxelTerrain : Node3D
         res.Update(focusLocal.ToNumerics(), _velocity.ToNumerics(), dt);
         _updates++;
         long t2 = VoxelKitStats.Now();
+        if (statT0 != 0) a1 = GC.GetAllocatedBytesForCurrentThread();
 
         // 2. display events: renderer and level-0 colliders. Atomic after the initial fill so a swap is one frame.
         var events = res.Events;
@@ -375,6 +387,7 @@ public partial class VoxelTerrain : Node3D
             QueueColliders(events, colliders);
         }
         long t3 = VoxelKitStats.Now();
+        if (statT0 != 0) a2 = GC.GetAllocatedBytesForCurrentThread();
 
         // 3. colliders, nearest first.
         var camChunk = focusLocal / (VoxelVolume.ChunkSize * _voxelSize);
@@ -394,6 +407,7 @@ public partial class VoxelTerrain : Node3D
             }
         }
         long t4 = VoxelKitStats.Now();
+        if (statT0 != 0) a3 = GC.GetAllocatedBytesForCurrentThread();
 
         // 4. cave culling.
         if (_window != null) UpdateCulling(res, render, focusXf, xf);
@@ -405,6 +419,7 @@ public partial class VoxelTerrain : Node3D
             VoxelKitStats.TerrainResidencyTicks += t2 - t1;
             VoxelKitStats.TerrainEventTicks += t3 - t2;
             VoxelKitStats.TerrainColliderTicks += t4 - t3;
+            VoxelKitStats.TerrainAllocRes += a1 - a0; VoxelKitStats.TerrainAllocEv += a2 - a1; VoxelKitStats.TerrainAllocCol += a3 - a2;
         }
 
         if (!_loaded && _updates >= 3 && res.Settled && colliders.PendingCount == 0 && render.IsIdle)

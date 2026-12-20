@@ -33,7 +33,23 @@ public partial class StreamTest : Node3D
     private long _alloc0;
     private int _probes, _holes, _probeSets;
     private int _shotStep;
-    private bool _trace, _self;
+    private bool _trace, _self, _profile;
+    private int _coarseShift = 1;
+    private bool _allocTypes;
+    private readonly Dictionary<string, float> _opts = new();
+    private int _warmGc0 = -1, _warmGc2, _warmEnd0, _warmEnd2;
+    private long _warmAlloc, _warmAllocEnd;
+    private StreamAllocListener? _typeListener;
+    private readonly List<double> _nodeMs = new(), _atomMs = new(), _preMs = new();
+    private readonly List<double>[] _phaseMs = Enumerable.Range(0, (int)ResidencyPhase.Count).Select(_ => new List<double>()).ToArray();
+    private long _pPre, _pAtom;
+    private long _mainAlloc0;
+    private bool _settling;
+    private long _settleStartTs;
+    private int[] _initialDisplayed = [];
+    private double[] _fillSecs = [];
+    private readonly List<double[]> _coverage = new();
+    private int _settleFrames;
     private int _selfStep;
     private Vector3 _selfPoint;
     private string _selfPath = "";
@@ -48,13 +64,20 @@ public partial class StreamTest : Node3D
             else if (a.StartsWith("--occlusion=")) _occ = a[12..] == "1";
             else if (a == "--compact=1") _compact = true;
             else if (a == "--trace") _trace = true;
+            else if (a == "--profile") _profile = true;
+            else if (a == "--alloc-types") _allocTypes = true;
+            else if (a == "--gc-lowlat") System.Runtime.GCSettings.LatencyMode = System.Runtime.GCLatencyMode.SustainedLowLatency;
+            else if (a.StartsWith("--opt=")) { var kv = a[6..].Split('='); _opts[kv[0]] = float.Parse(kv[1], CultureInfo.InvariantCulture); }
+            else if (a.StartsWith("--coarse-shift=")) _coarseShift = int.Parse(a[15..]);
             else if (a == "--selftest") _self = true;
             else if (a.StartsWith("--screenshot=")) _shot = a[13..];
         }
         VoxelKitStats.Enabled = true;
+        if (_profile) { VoxelTerrain.DebugProfilePhases = true; StreamingAllocProbe.Enabled = true; }
+        if (_allocTypes) _typeListener = new StreamAllocListener();
         _gen = TerrainWorld.CreateGenerator();
         _selfPath = $"user://voxelkit_selftest_{Stopwatch.GetTimestamp()}";
-        _terrain = new VoxelTerrain { Name = "VoxelTerrain", ShaderAo = _ao, OcclusionCulling = _occ, CompactVertices = _compact, SavePath = _self ? _selfPath : null };
+        _terrain = new VoxelTerrain { Name = "VoxelTerrain", ShaderAo = _ao, OcclusionCulling = _occ, CompactVertices = _compact, CoarseRegionShift = _coarseShift, SavePath = _self ? _selfPath : null };
         AddChild(_terrain);
         AddChild(new DirectionalLight3D { RotationDegrees = new Vector3(-45, -35, 0), ShadowEnabled = true, DirectionalShadowMaxDistance = 150f });
         AddChild(new WorldEnvironment
@@ -74,7 +97,7 @@ public partial class StreamTest : Node3D
         _cam.LookAt(_pos + new Vector3(1, -0.1f, 0.3f));
         _terrain.InitialDetailLoaded += OnLoaded;
         _startTs = Stopwatch.GetTimestamp();
-        _terrain.Start(_gen, TerrainWorld.CreatePalette(), TerrainWorld.VoxelSize);
+        _terrain.Start(_gen, TerrainWorld.CreatePalette(), TerrainWorld.VoxelSize, _opts.Count > 0 ? MakeOptions() : null);
         GD.Print($"PERF | stream: speed {_speed} m/s, {_seconds} s, ao={_ao} occlusion={_occ} compact={_compact}");
     }
 
@@ -83,6 +106,9 @@ public partial class StreamTest : Node3D
         _loaded = true;
         _timeToDetail = Stopwatch.GetElapsedTime(_startTs).TotalMilliseconds;
         var st = _terrain.GetStreamStats()!;
+        _initialDisplayed = (int[])st.Displayed.Clone();
+        _fillSecs = new double[_initialDisplayed.Length];
+        Array.Fill(_fillSecs, -1.0);
         GD.Print($"PERF | stream: initial detail in {_timeToDetail:0} ms, resident {string.Join("/", st.Resident)} displayed {string.Join("/", st.Displayed)} colliders {_terrain.ColliderCount}");
     }
 
@@ -96,6 +122,7 @@ public partial class StreamTest : Node3D
         if (!_loaded && _frame % 60 == 0 && _trace && _terrain.GetStreamStats() is { } ls) GD.Print($"PERF | stream load f{_frame} resident {ls.Resident.Sum()} displayed {ls.Displayed.Sum()} requested {ls.Requested} generating {ls.Generating} meshing {ls.MeshPending} wts {ls.WaitingToShow} wn {ls.WaitingForNeighbours} colliders pending {_terrain.PendingChunks}");
         if (!_loaded) { if (Stopwatch.GetElapsedTime(_startTs).TotalSeconds > 120) { GD.Print("PERF | stream: initial detail not reached in 120 s"); Finish(); } return; }
         if (_self) { SelfTest(); return; }
+        if (_settling) { SettleStep(); return; }
         if (!_flying)
         {
             if (_shot != null && _shotStep < 2)
@@ -109,8 +136,11 @@ public partial class StreamTest : Node3D
             _flightStartTs = now;
             _gc0 = GC.CollectionCount(0); _gc1 = GC.CollectionCount(1); _gc2 = GC.CollectionCount(2);
             _alloc0 = GC.GetTotalAllocatedBytes();
+            _mainAlloc0 = GC.GetAllocatedBytesForCurrentThread();
+            if (_typeListener != null) lock (_typeListener.Bytes) { _typeListener.Bytes.Clear(); _typeListener.GcLog.Clear(); }
+            StreamingAllocProbe.Reset();
             VoxelKitStats.Reset();
-            (_pRes, _pEv, _pCol, _pTot) = (0, 0, 0, 0);
+            (_pRes, _pEv, _pCol, _pTot, _pPre, _pAtom) = (0, 0, 0, 0, 0, 0);
             return;
         }
 
@@ -121,15 +151,32 @@ public partial class StreamTest : Node3D
         _cam.Position = _pos;
         _flown += dt;
 
+        if (_warmGc0 < 0 && _flown >= 10.0) { _warmGc0 = GC.CollectionCount(0); _warmGc2 = GC.CollectionCount(2); _warmAlloc = GC.GetTotalAllocatedBytes(); }
         _frameMs.Add(frameMs);
         _resMs.Add(VoxelKitStats.Ms(VoxelKitStats.TerrainResidencyTicks - _pRes));
         _evMs.Add(VoxelKitStats.Ms(VoxelKitStats.TerrainEventTicks - _pEv));
         _colMs.Add(VoxelKitStats.Ms(VoxelKitStats.TerrainColliderTicks - _pCol));
         _totMs.Add(VoxelKitStats.Ms(VoxelKitStats.TerrainTicks - _pTot));
         _pRes = VoxelKitStats.TerrainResidencyTicks; _pEv = VoxelKitStats.TerrainEventTicks; _pCol = VoxelKitStats.TerrainColliderTicks; _pTot = VoxelKitStats.TerrainTicks;
+        _preMs.Add(VoxelKitStats.Ms(VoxelKitStats.TerrainPreDrawTicks - _pPre));
+        _atomMs.Add(VoxelKitStats.Ms(VoxelKitStats.TerrainAtomicTicks - _pAtom));
+        _nodeMs.Add(_totMs[^1] + _preMs[^1]);
+        _gcFrame.Add(GC.CollectionCount(2) * 1000 + GC.CollectionCount(0));
+        _pPre = VoxelKitStats.TerrainPreDrawTicks; _pAtom = VoxelKitStats.TerrainAtomicTicks;
+        if (_profile && _terrain.Residency is { } rm)
+        {
+            var pt = rm.PhaseTicks;
+            for (int i = 0; i < pt.Length; i++) _phaseMs[i].Add(VoxelKitStats.Ms(pt[i]));
+        }
+        if (_frame % 30 == 0 && _flown > _seconds * 0.5 && _terrain.GetStreamStats() is { } cs && _initialDisplayed.Length > 0)
+        {
+            var cov = new double[_initialDisplayed.Length];
+            for (int i = 0; i < cov.Length; i++) cov[i] = Math.Min(1.0, cs.Displayed[i] / (double)Math.Max(1, _initialDisplayed[i]));
+            _coverage.Add(cov);
+        }
         if (_frame % 15 == 0) ProbeHoles();
         if (_shot != null && _shotStep == 2 && _flown > _seconds * 0.5) { Shot("flight"); _shotStep = 3; }
-        if (_flown >= _seconds) Finish();
+        if (_flown >= _seconds) BeginSettle();
     }
 
     /// <summary>--selftest: raycast, carve, collision, then stop/start with a save path and check the edit came back.</summary>
@@ -160,7 +207,7 @@ public partial class StreamTest : Node3D
                 var res = space.IntersectRay(q);
                 GD.Print($"PERF | selftest physics ray: {(res.Count > 0 ? "hit at " + res["position"] + " collider is terrain " + ((res["collider"].AsGodotObject()) == _terrain) : "no hit")}");
                 _terrain.Stop();
-                _terrain.Start(_gen, TerrainWorld.CreatePalette(), TerrainWorld.VoxelSize);
+                _terrain.Start(_gen, TerrainWorld.CreatePalette(), TerrainWorld.VoxelSize, _opts.Count > 0 ? MakeOptions() : null);
                 _selfStep = 2; _frame = 0;
                 break;
             case 2:
@@ -171,6 +218,45 @@ public partial class StreamTest : Node3D
                 _done = true;
                 break;
         }
+    }
+
+    private int _gcE0, _gcE1, _gcE2;
+    private long _allocE, _mainAllocE;
+    private bool _flightEnded;
+    private ResidencyStats? _stEnd;
+    private string? _detailLine;
+    private string? _levelLine;
+    private readonly List<int> _gcFrame = new();
+
+    /// <summary>Ends the measured flight (freezes GC and allocation counts), then stops the camera and times how long each level takes to fill.</summary>
+    private void BeginSettle()
+    {
+        _gcE0 = GC.CollectionCount(0) - _gc0; _gcE1 = GC.CollectionCount(1) - _gc1; _gcE2 = GC.CollectionCount(2) - _gc2;
+        _allocE = GC.GetTotalAllocatedBytes() - _alloc0;
+        _mainAllocE = GC.GetAllocatedBytesForCurrentThread() - _mainAlloc0;
+        _flightEnded = true;
+        _warmEnd0 = GC.CollectionCount(0) - _warmGc0; _warmEnd2 = GC.CollectionCount(2) - _warmGc2; _warmAllocEnd = GC.GetTotalAllocatedBytes() - _warmAlloc;
+        if (_typeListener != null) lock (_typeListener.Bytes) GD.Print("PERF | stream GCs (since flight start): " + string.Join(", ", _typeListener.GcLog));
+        if (_typeListener != null) lock (_typeListener.Bytes) foreach (var kv in _typeListener.Bytes.OrderByDescending(k => k.Value).Take(14)) GD.Print($"PERF | stream alloc type {kv.Key,-60} {kv.Value / 1048576.0,8:0.0} MB (sampled, all threads)");
+        _stEnd = _terrain.GetStreamStats();
+        _detailLine = DetailLine();
+        _levelLine = $"PERF | stream region rebuilds per level (count / k vertices): {string.Join(" ", Enumerable.Range(0, _initialDisplayed.Length).Select(i => $"L{i} {VoxelKitStats.TerrainRebuildsByLod[i]}/{VoxelKitStats.TerrainVertsByLod[i] / 1000}"))}; AO texture upload {VoxelKitStats.Ms(VoxelKitStats.TerrainAoTicks):0} ms";
+        _settling = true;
+        _settleStartTs = Stopwatch.GetTimestamp();
+    }
+
+    private void SettleStep()
+    {
+        if (++_settleFrames % 4 != 0) return;
+        double t = Stopwatch.GetElapsedTime(_settleStartTs).TotalSeconds;
+        var st = _terrain.GetStreamStats()!;
+        bool all = true;
+        for (int i = 0; i < _fillSecs.Length; i++)
+        {
+            if (_fillSecs[i] < 0 && st.Displayed[i] >= 0.97 * _initialDisplayed[i]) _fillSecs[i] = t;
+            if (_fillSecs[i] < 0) all = false;
+        }
+        if (all || t > 40) Finish();
     }
 
     private void ProbeHoles()
@@ -218,15 +304,53 @@ public partial class StreamTest : Node3D
         var (ea, e99, em) = Stat(_evMs);
         var (ca, c99, cm) = Stat(_colMs);
         var (ta, t99, tm) = Stat(_totMs);
-        var st = _terrain.GetStreamStats();
+        var st = _stEnd ?? _terrain.GetStreamStats();
+        var (na, n99, nm) = Stat(_nodeMs);
+        var (pa, p99, pm) = Stat(_preMs);
+        var (aa, a99, am) = Stat(_atomMs);
         int spikes = _frameMs.Count(m => m > 33.4);
         GD.Print($"PERF | stream {_speed} m/s over {_flown:0.0} s, {_frameMs.Count} frames");
         GD.Print($"PERF | stream frame ms avg {fa:0.00} p99 {f99:0.00} max {fm:0.00}; frames over 33 ms: {spikes}");
-        GD.Print($"PERF | stream main-thread ms (avg/p99/max): terrain total {ta:0.00}/{t99:0.00}/{tm:0.00}; residency update {ra:0.00}/{r99:0.00}/{rm:0.00}; events+render copy {ea:0.00}/{e99:0.00}/{em:0.00}; colliders {ca:0.00}/{c99:0.00}/{cm:0.00}");
+        GD.Print($"PERF | stream NODE main-thread ms (avg/p99/max) incl. pre-draw upload: {na:0.00}/{n99:0.00}/{nm:0.00}");
+        GD.Print(_detailLine ?? DetailLine());
+        if (_levelLine != null) GD.Print(_levelLine);
+        GD.Print($"PERF | stream main-thread parts (avg/p99/max): _Process {ta:0.00}/{t99:0.00}/{tm:0.00}; residency update {ra:0.00}/{r99:0.00}/{rm:0.00}; events+render copy {ea:0.00}/{e99:0.00}/{em:0.00}; colliders {ca:0.00}/{c99:0.00}/{cm:0.00}; pre-draw upload {pa:0.00}/{p99:0.00}/{pm:0.00} of which atomic swaps {aa:0.00}/{a99:0.00}/{am:0.00}");
+        if (_profile && _nodeMs.Count > 0)
+        {
+            var idx = Enumerable.Range(0, _nodeMs.Count).OrderByDescending(i => _nodeMs[i]).Take(8);
+            GD.Print("PERF | stream worst frames (node ms: residency/events/colliders/predraw(atomic); gen0 GCs in frame): " + string.Join("; ", idx.Select(i => $"{_nodeMs[i]:0.0}: {_resMs[i]:0.0}/{_evMs[i]:0.0}/{_colMs[i]:0.0}/{_preMs[i]:0.0}({_atomMs[i]:0.0}) gc{(i > 0 ? _gcFrame[i] - _gcFrame[i - 1] : 0)}")));
+        }
+        if (_profile)
+        {
+            var sb = new System.Text.StringBuilder();
+            for (int i = 0; i < _phaseMs.Length; i++)
+            {
+                var (xa, x99, xm) = Stat(_phaseMs[i]);
+                sb.Append($" {(ResidencyPhase)i} {xa:0.00}/{x99:0.00}/{xm:0.00};");
+            }
+            GD.Print($"PERF | stream residency phases ms (avg/p99/max):{sb}");
+            double secs = Math.Max(0.001, _flown);
+            foreach (AllocKind k in Enum.GetValues<AllocKind>())
+            {
+                if (k == AllocKind.Count) continue;
+                var (b, n) = StreamingAllocProbe.Get(k);
+                GD.Print($"PERF | stream worker {k,-12} jobs {n} ({n / secs:0.0}/s) alloc {b / 1048576.0:0.0} MB ({(n > 0 ? b / (double)n : 0):0} B/job)");
+            }
+        }
         if (st != null)
-            GD.Print($"PERF | stream resident {st.Resident.Sum()} ({string.Join("/", st.Resident)}), displayed {string.Join("/", st.Displayed)}, payload {st.PayloadBytes / 1048576.0:0.0} MB, colliders {_terrain.ColliderCount}, regions {_terrain.RenderCounts.Regions}, pending: requested {st.Requested} generating {st.Generating} meshing {st.MeshPending} evict backlog {st.EvictBacklog}");
+            GD.Print($"PERF | stream resident {st.Resident.Sum()} ({string.Join("/", st.Resident)}), displayed {string.Join("/", st.Displayed)}, payload {st.PayloadBytes / 1048576.0:0.0} MB, colliders {_terrain.ColliderCount}, regions {_terrain.RenderCounts.Regions}, pending: requested {st.Requested} generating {st.Generating} meshing {st.MeshPending} evict backlog {st.EvictBacklog}; meshes accepted {st.MeshesAccepted} chunks meshed {st.ChunksMeshed} (same-geometry skips {VoxelKitStats.TerrainSameGeometry} of which occupancy-only {VoxelKitStats.TerrainAoOnly}; first {_terrain.Residency!.AcceptedFirst}, replaced pending {_terrain.Residency.AcceptedReplacedPending}, replaced displayed {_terrain.Residency.AcceptedReplacedDisplayed}, unwanted {_terrain.Residency.AcceptedUnwanted}, stale {st.StaleMeshes})");
         GD.Print($"PERF | stream holes {_holes} of {_probes} wanted ground samples ({_probeSets} probe sets)");
-        GD.Print($"PERF | stream GC during flight gen0 {GC.CollectionCount(0) - _gc0} gen1 {GC.CollectionCount(1) - _gc1} gen2 {GC.CollectionCount(2) - _gc2}, allocated {(GC.GetTotalAllocatedBytes() - _alloc0) / 1048576.0:0.0} MB");
+        if (_coverage.Count > 0)
+        {
+            var avg = new double[_coverage[0].Length];
+            foreach (var c in _coverage) for (int i = 0; i < avg.Length; i++) avg[i] += c[i] / _coverage.Count;
+            GD.Print($"PERF | stream in-flight coverage (displayed / stationary count, 2nd half of flight) per level: {string.Join(" ", avg.Select(x => x.ToString("0.00")))}");
+        }
+        GD.Print($"PERF | stream fill latency after stopping (s to 97% of stationary count) per level: {string.Join(" ", _fillSecs.Select(x => x < 0 ? "never" : x.ToString("0.0")))}");
+        if (_flightEnded)
+            GD.Print($"PERF | stream GC after 10 s warm-up (last {_flown - 10:0} s): gen0 {_warmEnd0} gen2 {_warmEnd2}, allocated {_warmAllocEnd / 1048576.0:0.0} MB");
+            GD.Print($"PERF | stream memory at end of flight: managed heap {GC.GetTotalMemory(false) / 1048576.0:0} MB, working set {System.Diagnostics.Process.GetCurrentProcess().WorkingSet64 / 1048576.0:0} MB");
+            GD.Print($"PERF | stream GC during flight gen0 {_gcE0} gen1 {_gcE1} gen2 {_gcE2}, allocated {_allocE / 1048576.0:0.0} MB (main thread {_mainAllocE / 1048576.0:0.0} MB)");
         _terrain.Stop();
         GetTree().Quit();
     }
@@ -236,5 +360,67 @@ public partial class StreamTest : Node3D
         var img = GetViewport().GetTexture().GetImage();
         img.SavePng($"{_shot}.{tag}.png");
         GD.Print($"PERF | stream screenshot {tag} {img.GetWidth()}x{img.GetHeight()}");
+    }
+
+    /// <summary>--opt=name=value (repeatable): residency options on top of the node's own defaults. Names: workers, genworkers, genjobs,
+    /// installs, meshreq, lead, maxlead, budget, wait.</summary>
+    private ResidencyOptions MakeOptions()
+    {
+        float G(string k, float d) => _opts.TryGetValue(k, out var v) ? v : d;
+        return new ResidencyOptions
+        {
+            Clipmap = new ClipmapOptions { Levels = _terrain.Levels, RadiusH = _terrain.Radius, RadiusV = _terrain.VerticalRadius },
+            MeshWorkers = (int)G("workers", Math.Max(1, System.Environment.ProcessorCount - 2)),
+            GenerationWorkers = (int)G("genworkers", Math.Clamp(System.Environment.ProcessorCount / 4, 2, 6)),
+            MaxGeneratorJobs = (int)G("genjobs", 128),
+            MaxInstallsPerUpdate = (int)G("installs", 256),
+            MaxUniformPerUpdate = 4096,
+            MaxMeshRequestsPerUpdate = (int)G("meshreq", 256),
+            MaxRederivePerUpdate = 2,
+            LeadSeconds = G("lead", 0.5f),
+            MaxLeadMetres = G("maxlead", 20f),
+            AgingPerSecond = 16f,
+            MissingSolidId = 1,
+            PackedStorage = true,
+            UpdateBudgetMs = G("budget", 1.5f),
+            MeshNeighbourWaitSeconds = G("wait", 0.25f),
+            PersistCoarseLevels = true,
+        };
+    }
+
+    private static string DetailLine() => $"PERF | stream pre-draw detail: encode {VoxelKitStats.Ms(VoxelKitStats.TerrainEncodeTicks):0} ms total over {VoxelKitStats.TerrainRebuilds} region rebuilds ({VoxelKitStats.TerrainRebuiltVerts / 1000} k vertices, {VoxelKitStats.Ms(VoxelKitStats.TerrainEncodeTicks) / Math.Max(1, VoxelKitStats.TerrainRebuiltVerts) * 1e6:0} ns/vertex); main-thread alloc MB: residency {VoxelKitStats.TerrainAllocRes / 1048576.0:0.0}, events {VoxelKitStats.TerrainAllocEv / 1048576.0:0.0}, colliders {VoxelKitStats.TerrainAllocCol / 1048576.0:0.0}, pre-draw {VoxelKitStats.TerrainAllocPre / 1048576.0:0.0}";
+}
+
+/// <summary>--profile: sampled managed allocations by type (GC AllocationTick events, one per ~100 KB), all threads.</summary>
+internal sealed class StreamAllocListener : System.Diagnostics.Tracing.EventListener
+{
+    public readonly Dictionary<string, long> Bytes = new();
+    /// <summary>GC starts: generation and reason (0 small alloc, 1 induced, 2 low memory, 3 empty, 4 large (LOH) alloc, 5 out of space SOH, 6 out of space LOH).</summary>
+    public readonly List<string> GcLog = new();
+    protected override void OnEventSourceCreated(System.Diagnostics.Tracing.EventSource source)
+    {
+        if (source.Name == "Microsoft-Windows-DotNETRuntime") EnableEvents(source, System.Diagnostics.Tracing.EventLevel.Verbose, (System.Diagnostics.Tracing.EventKeywords)0x1);
+    }
+    protected override void OnEventWritten(System.Diagnostics.Tracing.EventWrittenEventArgs e)
+    {
+        if (e.EventName != null && e.EventName.StartsWith("GCStart") && e.Payload != null)
+        {
+            int depth = -1, reason = -1;
+            for (int i = 0; i < e.PayloadNames!.Count; i++)
+            {
+                if (e.PayloadNames[i] == "Depth") depth = Convert.ToInt32(e.Payload[i]);
+                else if (e.PayloadNames[i] == "Reason") reason = Convert.ToInt32(e.Payload[i]);
+            }
+            lock (Bytes) GcLog.Add($"gen{depth}/reason{reason}");
+            return;
+        }
+        if (e.EventName == null || !e.EventName.StartsWith("GCAllocationTick") || e.Payload == null) return;
+        string? type = null; long amount = 100_000;
+        for (int i = 0; i < e.PayloadNames!.Count; i++)
+        {
+            if (e.PayloadNames[i] == "TypeName") type = e.Payload[i] as string;
+            else if (e.PayloadNames[i] == "AllocationAmount64" && e.Payload[i] is long a) amount = a;
+        }
+        lock (Bytes) Bytes[type ?? "?"] = Bytes.GetValueOrDefault(type ?? "?") + amount;
     }
 }

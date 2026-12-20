@@ -37,8 +37,10 @@ internal sealed class ChunkColliders
     private readonly Dictionary<Int3, Pend> _pending = new();
     // Face buffers are pooled: a buffer is rented for a mesh result, lives in _pending, then in _chunks, and returns to the pool
     // when replaced or removed. Buffers may be longer than their Count.
-    private const int MaxPooled = 32;
-    private readonly Stack<Vector3[]> _pool = new();
+    private int _maxPooled = 32;
+    /// <summary>Face buffers kept for reuse (default 32). A streaming world turns over hundreds of colliders per second, so it raises this.</summary>
+    public int PoolCapacity { get => _maxPooled; set => _maxPooled = Math.Max(0, value); }
+    private readonly List<Vector3[]> _pool = new();
     // One reused dictionary for PhysicsServer3D.ShapeSetData; only the "faces" entry is replaced per build.
     private readonly Godot.Collections.Dictionary _shapeData = new() { { "faces", new Variant() }, { "backface_collision", true } };
     private (int X, int Y, int Z) _orderCell;
@@ -72,17 +74,21 @@ internal sealed class ChunkColliders
     public Vector3[] Rent(int count)
     {
         if (count == 0) return Array.Empty<Vector3>();
-        if (_pool.Count > 0)
+        // the newest buffers first, a few of them: the first one that is long enough (swap-remove)
+        for (int i = _pool.Count - 1, tries = 0; i >= 0 && tries < 16; i--, tries++)
         {
-            var b = _pool.Pop();
-            if (b.Length >= count) return b;
+            var b = _pool[i];
+            if (b.Length < count) continue;
+            _pool[i] = _pool[^1];
+            _pool.RemoveAt(_pool.Count - 1);
+            return b;
         }
-        return new Vector3[Math.Max(count, 256)];
+        return new Vector3[Math.Max(count + count / 4, 256)];
     }
 
     private void Return(Vector3[] b)
     {
-        if (b.Length != 0 && _pool.Count < MaxPooled) _pool.Push(b);
+        if (b.Length != 0 && _pool.Count < _maxPooled) _pool.Add(b);
     }
 
     /// <summary>Queues new collision for a chunk (chunk-local triangles in the first <paramref name="count"/> entries of a buffer

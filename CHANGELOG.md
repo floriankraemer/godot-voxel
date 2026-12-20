@@ -29,6 +29,7 @@ default.
 - `DebrisSystem.Terrain` (crumbs collide with a `VoxelTerrain`); `ResidencyOptions.ShaderAo/PackRender/CollisionSplit`;
   `VoxelKitStats.Terrain*` counters; `SparseVolume` edit bounds are cached instead of scanning the chunk table per edit call.
 - Perf harness: `--scene=stream` flies a camera over streamed terrain (docs/streaming.md, "Harness").
+- Streaming terrain main-thread and GC work (phase 2): the node's main-thread time at 50 m/s fell from 8.1 to 4.2 ms on average (p99 21.6 to 10.4 ms; at 300 m/s 8.3 to 3.7 ms, p99 28.9 to 12.8 ms), allocation from 1.1 GB to 126 MB per 30 s, gen0 collections from 20 to 4. New opt-in Core settings: `ResidencyOptions.MaxCollisionLevel` / `MeshScheduler.CollisionFilter` (collision triangles only for chosen levels), `ResidencyOptions.GeometryHash` / `MeshScheduler.GeometryHash` (hash of the drawn geometry so a renderer can skip an unchanged re-mesh), `ChunkColliders.PoolCapacity`, `VoxelTerrain.CoarseRegionShift` (default 1). Details and rejected ideas in docs/streaming.md, "Harness".
 
 ### New, opt-in (off by default)
 - `VoxelWorld.CompactVertices`: 16-byte world vertices (was 36) with material values from a palette texture; same

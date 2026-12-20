@@ -81,6 +81,11 @@ prints one line (`REGIONS | load done: ...`) when the initial load phase ends. T
 | `WorldFrames` | `long` | Calls of the world `_Process` while enabled. |
 | `BudgetHits` | `long` | Frames in which the apply budget ran out before the queue was empty. |
 | `StarvedFrames` | `long` | Frames during the initial pass in which no finished mesh was available although work was pending. |
+| `TerrainFrames`, `TerrainTicks`, `TerrainResidencyTicks`, `TerrainEventTicks`, `TerrainColliderTicks` | `long` | Streaming terrain: `VoxelTerrain._Process` calls and ticks, split into the residency update, event application and collider building. |
+| `TerrainPreDrawTicks`, `TerrainAtomicTicks` | `long` | Streaming terrain: ticks in the renderers' pre-draw upload (after `_Process`, all levels) and the part spent in atomic swap batches. Add to `TerrainTicks` for the node's true main-thread cost. |
+| `TerrainEncodeTicks`, `TerrainAoTicks`, `TerrainRebuilds`, `TerrainRebuiltVerts`, `TerrainRebuildsByLod`, `TerrainVertsByLod` | `long` | Streaming terrain: region encode time, occupancy-texture write time, region rebuilds and vertices encoded (per level too). |
+| `TerrainSameGeometry`, `TerrainAoOnly` | `long` | Streaming terrain: re-meshes that drew the same geometry (no re-encode) and those that only needed an occupancy write. |
+| `TerrainAllocRes`, `TerrainAllocEv`, `TerrainAllocCol`, `TerrainAllocPre` | `long` | Streaming terrain: managed bytes the main thread allocated in the residency update, event application, colliders and pre-draw upload. |
 
 Helpers:
 
@@ -394,6 +399,15 @@ burst can lengthen the physics step; with the setting on, `PhysicsDirectSpaceSta
 `_PhysicsProcess` (elsewhere it fails with "Space state is inaccessible right now", so do not use the harness `--rays`
 option with it), and all physics callbacks and queries must follow Godot's threading rules. Subdivision adds nothing on
 top when threaded; use one or the other. New colliders reach the simulation one physics step later.
+
+### Streaming terrain
+
+`--scene=stream` of the same harness flies a `VoxelTerrain`; the measured table, the profile of where the main thread went, what each
+optimization bought and what was rejected are in [streaming.md](streaming.md#harness). The short version for a game: the cost of the node is
+dominated by the region upload that runs after `_Process` (count it, `VoxelKitStats.TerrainPreDrawTicks`), by garbage (chunk copies and mesh buffers
+are pooled now, about 3 MB/s remain at 50 m/s) and by one blocking gen2 collection of 30 to 35 ms every minute or so; a game with a streaming world
+should set `DOTNET_GCgen0size=0x10000000` (or the runtime-config equivalent) to turn most collections into none during a flight. Hot encode
+and copy loops carry `[MethodImpl(AggressiveOptimization)]` because Godot builds the game assembly in Debug, where the JIT would not optimize them.
 
 ### Tried and rejected: row-wise carving
 

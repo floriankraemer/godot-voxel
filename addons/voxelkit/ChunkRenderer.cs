@@ -212,7 +212,7 @@ internal sealed class ChunkRenderer
                 _regions[key] = region;
             }
             int cs = VoxelVolume.ChunkSize;
-            copy = new ChunkMeshCopy((chunk.X - key.X * RegionSize) * cs, (chunk.Y - key.Y * RegionSize) * cs, (chunk.Z - key.Z * RegionSize) * cs);
+            copy = RentCopy((chunk.X - key.X * RegionSize) * cs, (chunk.Y - key.Y * RegionSize) * cs, (chunk.Z - key.Z * RegionSize) * cs);
             _chunks[chunk] = copy;
             region.Chunks.Add(copy);
             region.ColdDirty = true;
@@ -221,6 +221,19 @@ internal sealed class ChunkRenderer
         else
         {
             var region = _regions[RegionOf(chunk)];
+            if (copy.SameGeometry(data))
+            {
+                // A re-mesh (a neighbour arrived) that changed nothing drawn: no re-encode. Only the occupancy (shader AO) may have
+                // changed, which costs a texture write instead of a region rebuild.
+                if (VoxelKitStats.Enabled) VoxelKitStats.TerrainSameGeometry++;
+                if (copy.UpdateOccupancy(data) && _shaderAo)
+                {
+                    region.AoDirty = true;
+                    MarkDirty(region);
+                    if (VoxelKitStats.Enabled) VoxelKitStats.TerrainAoOnly++;
+                }
+                return;
+            }
             if (region.Hot != null && region.Hot.TryGetValue(copy, out var hot))
             {
                 hot.Dirty = true;
@@ -271,7 +284,23 @@ internal sealed class ChunkRenderer
             region.Chunks.Remove(copy);
             region.ColdDirty = true;
         }
+        ReturnCopy(copy);
         MarkDirty(region);
+    }
+
+    // Streaming churns chunk copies (every show allocates one with its arrays, about 30 KB with shader AO): finished ones are reused.
+    private readonly Stack<ChunkMeshCopy> _copyPool = new();
+    private const int CopyPoolMax = 1024;
+
+    private ChunkMeshCopy RentCopy(int ox, int oy, int oz)
+    {
+        if (_copyPool.TryPop(out var c)) { c.Reset(ox, oy, oz); return c; }
+        return new ChunkMeshCopy(ox, oy, oz);
+    }
+
+    private void ReturnCopy(ChunkMeshCopy c)
+    {
+        if (_copyPool.Count < CopyPoolMax) _copyPool.Push(c);
     }
 
     private static void FreeHot(HotChunk h)
@@ -463,6 +492,15 @@ internal sealed class ChunkRenderer
     /// node's _Process and before the frame is drawn. Does nothing (and allocates nothing) when no region is dirty.</summary>
     private void OnFramePreDraw()
     {
+        long statT0 = VoxelKitStats.Now();
+        long aa = statT0 != 0 ? GC.GetAllocatedBytesForCurrentThread() : 0;
+        PreDraw();
+        if (statT0 != 0) VoxelKitStats.TerrainAllocPre += GC.GetAllocatedBytesForCurrentThread() - aa;
+        if (statT0 != 0) VoxelKitStats.TerrainPreDrawTicks += VoxelKitStats.Since(statT0);
+    }
+
+    private void PreDraw()
+    {
         if (_disposed) return;
         if (_pages.Count > 0 || _compactMaterial.IsValid) SyncSharedParams();
         if (_xfChanged)
@@ -525,7 +563,9 @@ internal sealed class ChunkRenderer
         }
         _atomic.Clear();
         _quietFrames = 0;
-        _applyTicksThisFrame += Stopwatch.GetTimestamp() - t0;
+        long dt = Stopwatch.GetTimestamp() - t0;
+        _applyTicksThisFrame += dt;
+        if (VoxelKitStats.Enabled) VoxelKitStats.TerrainAtomicTicks += dt;
     }
 
     /// <summary>Merges the hot chunks that were left alone long enough back into their region (one region per frame,
@@ -577,7 +617,13 @@ internal sealed class ChunkRenderer
             aoDone = RebuildCold(r);
             if (!_regions.ContainsKey(r.Key)) return; // region emptied
         }
-        if (r.Hot == null) { r.AoDirty = false; return; }
+        if (r.Hot == null)
+        {
+            // occupancy-only change (a re-mesh with the same geometry): write the texture layer, keep the surface
+            if (_shaderAo && r.AoDirty && !aoDone && r.AoLayer >= 0) UpdateAo(r, false);
+            r.AoDirty = false;
+            return;
+        }
         if (_shaderAo && !aoDone && (r.AoDirty || r.Hot.Values.Any(h => h.Dirty))) UpdateAo(r, false);
         r.AoDirty = false;
         foreach (var kv in r.Hot)
@@ -615,7 +661,7 @@ internal sealed class ChunkRenderer
             {
                 long te = Stopwatch.GetTimestamp();
                 var surface = RegionSurfaceCompact.Encode(chunks, vc, ic, _voxelSize);
-                RegionStats.EncodeTicks += Stopwatch.GetTimestamp() - te;
+                { long de = Stopwatch.GetTimestamp() - te; RegionStats.EncodeTicks += de; VoxelKitStats.TerrainEncodeTicks += de; }
                 RegionSurfaceCompact.VerifyIfDue(chunks, vc, ic, _voxelSize, surface);
                 if (hash && DebugHashes != null && RegionSurfaceCompact.FastPath) DebugHashes[hashKey] = HashSurface(surface);
                 if (RegionSurfaceCompact.FastPath) { RenderingServer.MeshAddSurface(mesh, surface); RegionSurfaceCompact.ReleaseSurface(); return; }
@@ -628,7 +674,7 @@ internal sealed class ChunkRenderer
         {
             long te = Stopwatch.GetTimestamp();
             var surface = RegionSurface.Encode(chunks, vc, ic, _voxelSize);
-            RegionStats.EncodeTicks += Stopwatch.GetTimestamp() - te;
+            { long de = Stopwatch.GetTimestamp() - te; RegionStats.EncodeTicks += de; VoxelKitStats.TerrainEncodeTicks += de; }
             RegionSurface.VerifyIfDue(chunks, vc, ic, _voxelSize, surface);
             if (hash && DebugHashes != null && RegionSurface.FastPath) DebugHashes[hashKey] = HashSurface(surface);
             if (RegionSurface.FastPath) { RenderingServer.MeshAddSurface(mesh, surface); RegionSurface.ReleaseSurface(); }
@@ -675,7 +721,9 @@ internal sealed class ChunkRenderer
         AddSurface(r.Mesh, r.Chunks, vc, ic, r.Key, true);
         if (_shaderAo)
         {
+            long aoT0 = VoxelKitStats.Now();
             UpdateAo(r, true);
+            if (aoT0 != 0) VoxelKitStats.TerrainAoTicks += VoxelKitStats.Since(aoT0);
             RenderingServer.MeshSurfaceSetMaterial(r.Mesh, 0, _pages[r.AoPage].Material);
         }
         else RenderingServer.MeshSurfaceSetMaterial(r.Mesh, 0, _material);
@@ -690,6 +738,7 @@ internal sealed class ChunkRenderer
             InstanceDelta(1);
         }
         RegionStats.Rebuilt(vc);
+        if (VoxelKitStats.Enabled) { VoxelKitStats.TerrainRebuildsByLod[Lod]++; VoxelKitStats.TerrainVertsByLod[Lod] += vc; }
         return _shaderAo;
     }
 
@@ -744,36 +793,57 @@ internal sealed class ChunkRenderer
         const int pad = MeshData.OccupancyPad, rb = MeshData.OccupancyRowBytes;
         int n = RegionSize;
         int width = rb * n * pad * n, height = pad * n;
-        if (_aoScratch == null || _aoScratch.Length != width * height) _aoScratch = new byte[width * height];
+        // grow-only: renderers of different region sizes (streaming levels) share it, and a size change must not reallocate (large object heap)
+        if (_aoScratch == null || _aoScratch.Length < width * height) _aoScratch = new byte[width * height];
         var buf = _aoScratch;
-        Array.Clear(buf);
+        buf.AsSpan(0, width * height).Clear();
         AoCopy(r.Chunks, buf, width);
         if (r.Hot != null) AoCopy(r.Hot.Keys, buf, width);
 
         if (hash && DebugHashes != null)
         {
             ulong h = 14695981039346656037UL;
-            foreach (byte b in buf) h = (h ^ b) * 1099511628211UL;
+            for (int i = 0; i < width * height; i++) h = (h ^ buf[i]) * 1099511628211UL;
             DebugHashes.TryGetValue(r.Key, out ulong prev);
             DebugHashes[r.Key] = prev ^ h;
         }
         UploadAoImage(r, buf, width, height);
     }
 
-    private void AoCopy(IEnumerable<ChunkMeshCopy> chunks, byte[] buf, int width)
+    private void AoCopy(List<ChunkMeshCopy> chunks, byte[] buf, int width)
+    {
+        for (int i = 0; i < chunks.Count; i++) AoCopyOne(chunks[i], buf, width);
+    }
+
+    private void AoCopy(Dictionary<ChunkMeshCopy, HotChunk>.KeyCollection chunks, byte[] buf, int width)
+    {
+        foreach (var c in chunks) AoCopyOne(c, buf, width);
+    }
+
+    /// <summary>Writes one chunk's occupancy rows into the region texture buffer (5 bytes per row, 34 x 34 rows).</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveOptimization)]
+    private void AoCopyOne(ChunkMeshCopy c, byte[] buf, int width)
     {
         const int pad = MeshData.OccupancyPad, rb = MeshData.OccupancyRowBytes, cs = VoxelVolume.ChunkSize;
+        byte[]? occ = c.Occupancy;
+        if (occ == null) return;
         int n = RegionSize;
-        foreach (var c in chunks)
+        int sx = c.Ox / cs, sy = c.Oy / cs, sz = c.Oz / cs;
+        // bounds once: the last row written ends at ((sy * pad + pad - 1) * width + (sz * pad + pad - 1) * rb * n + sx * rb + rb)
+        if (occ.Length < MeshData.OccupancyBytes || buf.Length < (sy * pad + pad - 1) * width + (sz * pad + pad - 1) * rb * n + sx * rb + rb)
+            throw new InvalidOperationException("occupancy layout mismatch");
+        ref byte src0 = ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(occ);
+        ref byte dst0 = ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(buf);
+        for (int pz = 0; pz < pad; pz++)
         {
-            byte[]? occ = c.Occupancy;
-            if (occ == null) continue;
-            int sx = c.Ox / cs, sy = c.Oy / cs, sz = c.Oz / cs;
-            for (int pz = 0; pz < pad; pz++)
+            int col = (sz * pad + pz) * rb * n + sx * rb;
+            int s = pz * pad * rb;
+            for (int py = 0; py < pad; py++, s += rb)
             {
-                int col = (sz * pad + pz) * rb * n + sx * rb;
-                for (int py = 0; py < pad; py++)
-                    occ.AsSpan((pz * pad + py) * rb, rb).CopyTo(buf.AsSpan((sy * pad + py) * width + col, rb));
+                ref byte d = ref System.Runtime.CompilerServices.Unsafe.Add(ref dst0, (sy * pad + py) * width + col);
+                ref byte sr = ref System.Runtime.CompilerServices.Unsafe.Add(ref src0, s);
+                System.Runtime.CompilerServices.Unsafe.WriteUnaligned(ref d, System.Runtime.CompilerServices.Unsafe.ReadUnaligned<uint>(ref sr));
+                System.Runtime.CompilerServices.Unsafe.Add(ref d, 4) = System.Runtime.CompilerServices.Unsafe.Add(ref sr, 4);
             }
         }
     }
@@ -844,7 +914,7 @@ internal sealed class ChunkRenderer
         {
             var owner = owners != null && l < owners.Length ? owners[l] : null;
             if (owner == null) { layers.Add(blank); continue; }
-            Array.Clear(buf);
+            buf.AsSpan(0, width * height).Clear();
             AoCopy(owner.Chunks, buf, width);
             if (owner.Hot != null) AoCopy(owner.Hot.Keys, buf, width);
             layers.Add(Image.CreateFromData(width, height, false, Image.Format.R8, buf));
@@ -920,7 +990,7 @@ internal sealed class ChunkRenderer
         private static long _rebuilds, _verts, _ticks, _frames, _maxTicks;
         public static long EncodeTicks;
 
-        public static void Rebuilt(int vc) { _rebuilds++; _verts += vc; }
+        public static void Rebuilt(int vc) { _rebuilds++; _verts += vc; VoxelKitStats.TerrainRebuilds++; VoxelKitStats.TerrainRebuiltVerts += vc; }
 
         public static void Frame(int rebuilt, long ticks, bool loading)
         {
