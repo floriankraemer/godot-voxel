@@ -13,19 +13,32 @@ internal sealed class ChunkColliders
     {
         public Rid Body;
         public Rid Shape;
-        /// <summary>Triangles in chunk-local metres.</summary>
+        /// <summary>Triangles in chunk-local metres; only the first <see cref="Count"/> entries are valid (pooled buffer).</summary>
         public Vector3[] Faces;
+        public int Count;
+    }
+
+    private struct Pend
+    {
+        public Vector3[] Faces;
+        public int Count;
     }
 
     private readonly Dictionary<Int3, Entry> _chunks = new();
-    private readonly Dictionary<Int3, Vector3[]> _pending = new();
+    private readonly Dictionary<Int3, Pend> _pending = new();
+    // Face buffers are pooled: a buffer is rented for a mesh result, lives in _pending, then in _chunks, and returns to the pool
+    // when replaced or removed. Buffers may be longer than their Count.
+    private const int MaxPooled = 32;
+    private readonly Stack<Vector3[]> _pool = new();
+    // One reused dictionary for PhysicsServer3D.ShapeSetData; only the "faces" entry is replaced per build.
+    private readonly Godot.Collections.Dictionary _shapeData = new() { { "faces", new Variant() }, { "backface_collision", true } };
+    private (int X, int Y, int Z) _orderCell;
     private const int SortThreshold = 64;
     private Int3[] _orderKeys = new Int3[256];
     private float[] _orderDist = new float[256];
     private int _orderCount;
     private int _orderCursor;
     private bool _orderDirty = true;
-    private Vector3 _orderCamera;
     private readonly Rid _space;
     private readonly uint _layer;
     private readonly ulong _objectId;
@@ -45,19 +58,38 @@ internal sealed class ChunkColliders
     /// <summary>Chunks that currently have a body.</summary>
     public int Count => _chunks.Count;
 
-    /// <summary>Queues new collision for a chunk (chunk-local triangles; an empty array removes the collider).
-    /// Replaces any earlier queued data for the chunk. Takes ownership of the array.</summary>
-    /// <returns>True when the chunk needed no build (empty collision, removed at once).</returns>
-    public bool Queue(Int3 chunk, Vector3[] faces)
+    /// <summary>Rents a face buffer with room for at least <paramref name="count"/> vertices (empty array for 0).
+    /// Hand it to <see cref="Queue"/>, which takes ownership.</summary>
+    public Vector3[] Rent(int count)
     {
-        if (faces.Length == 0)
+        if (count == 0) return Array.Empty<Vector3>();
+        if (_pool.Count > 0)
         {
-            _pending.Remove(chunk);
+            var b = _pool.Pop();
+            if (b.Length >= count) return b;
+        }
+        return new Vector3[Math.Max(count, 256)];
+    }
+
+    private void Return(Vector3[] b)
+    {
+        if (b.Length != 0 && _pool.Count < MaxPooled) _pool.Push(b);
+    }
+
+    /// <summary>Queues new collision for a chunk (chunk-local triangles in the first <paramref name="count"/> entries of a buffer
+    /// from <see cref="Rent"/>; count 0 removes the collider). Replaces any earlier queued data for the chunk.</summary>
+    /// <returns>True when the chunk needed no build (empty collision, removed at once).</returns>
+    public bool Queue(Int3 chunk, Vector3[] faces, int count)
+    {
+        if (count == 0)
+        {
+            if (_pending.Remove(chunk, out var old)) Return(old.Faces);
             Remove(chunk);
             return true;
         }
-        if (!_pending.ContainsKey(chunk)) _orderDirty = true; // a new key is not in the sorted order yet
-        _pending[chunk] = faces;
+        if (_pending.TryGetValue(chunk, out var prev)) Return(prev.Faces);
+        else _orderDirty = true; // a new key is not in the sorted order yet
+        _pending[chunk] = new Pend { Faces = faces, Count = count };
         return false;
     }
 
@@ -79,7 +111,9 @@ internal sealed class ChunkColliders
         bool sorted = _pending.Count > SortThreshold;
         if (sorted)
         {
-            if (_orderDirty || _orderCursor >= _orderCount || _orderCamera != cameraChunk) BuildOrder(cameraChunk);
+            var cell = ((int)MathF.Floor(cameraChunk.X), (int)MathF.Floor(cameraChunk.Y), (int)MathF.Floor(cameraChunk.Z));
+            // Re-sort only when the camera moved to another chunk (or the order ran out / gained keys).
+            if (_orderDirty || _orderCursor >= _orderCount || cell != _orderCell) { BuildOrder(cameraChunk); _orderCell = cell; }
         }
 
         for (int n = 0; n < max && _pending.Count > 0; n++)
@@ -109,7 +143,7 @@ internal sealed class ChunkColliders
             var faces = _pending[best];
             _pending.Remove(best);
             long statT1 = VoxelKitStats.Now();
-            Build(best, faces, worldXf);
+            Build(best, faces.Faces, faces.Count, worldXf);
             if (statT0 != 0)
             {
                 VoxelKitStats.ColliderPickTicks += statT1 - statT0;
@@ -141,17 +175,16 @@ internal sealed class ChunkColliders
         Array.Sort(_orderDist, _orderKeys, 0, i);
         _orderCount = i;
         _orderCursor = 0;
-        _orderCamera = cam;
         _orderDirty = false;
     }
 
-    private void Build(Int3 chunk, Vector3[] faces, Transform3D worldXf)
+    private void Build(Int3 chunk, Vector3[] faces, int count, Transform3D worldXf)
     {
-        var data = new Godot.Collections.Dictionary
-        {
-            { "faces", Variant.From(faces) },
-            { "backface_collision", true },
-        };
+        // CreateFrom(Span) copies exactly [0,count) into a PackedVector3Array, so the pooled buffer may be oversized.
+        // That packed array is the one unavoidable per-collider allocation (native, not GC).
+        using (var packed = Variant.CreateFrom(faces.AsSpan(0, count)))
+            _shapeData["faces"] = packed;
+        var data = _shapeData;
 
         if (!_chunks.TryGetValue(chunk, out var e))
         {
@@ -173,7 +206,9 @@ internal sealed class ChunkColliders
             Variant.From(ChunkRenderer.ChunkTransform(chunk, worldXf, _voxelSize)));
         _xf = worldXf;
 
+        if (e.Faces != null) Return(e.Faces);
         e.Faces = faces;
+        e.Count = count;
         _chunks[chunk] = e;
     }
 
@@ -182,6 +217,7 @@ internal sealed class ChunkColliders
         if (!_chunks.Remove(chunk, out var e)) return;
         PhysicsServer3D.FreeRid(e.Body);
         PhysicsServer3D.FreeRid(e.Shape);
+        if (e.Faces != null) Return(e.Faces);
     }
 
     /// <summary>
@@ -209,7 +245,7 @@ internal sealed class ChunkColliders
             var bounds = worldXf * new Aabb(local.Origin, new Vector3(edge, edge, edge));
             if (!bounds.Intersects(worldBounds)) continue;
             var f = e.Faces;
-            for (int i = 0; i < f.Length; i++) output.Add(xf * f[i]);
+            for (int i = 0, n = e.Count; i < n; i++) output.Add(xf * f[i]);
         }
     }
 
@@ -223,6 +259,7 @@ internal sealed class ChunkColliders
         }
         _chunks.Clear();
         _pending.Clear();
+        _pool.Clear();
         _orderCount = 0;
         _orderCursor = 0;
         _orderDirty = true;

@@ -223,15 +223,17 @@ public partial class VoxelWorld : Node3D
         {
             renderer.Apply(chunk, data, xf);
             long statF = VoxelKitStats.Now();
-            var faces = Conversions.CopyCollisionFaces(data);
+            int faceCount = data.CollisionVertexCount;
+            var faces = colliders.Rent(faceCount);
+            Conversions.CopyCollisionFaces(data, faces);
             if (statF != 0)
             {
                 VoxelKitStats.FacesTicks += VoxelKitStats.Since(statF);
-                VoxelKitStats.CollisionVertices += faces.Length;
+                VoxelKitStats.CollisionVertices += faceCount;
                 statApplied++;
             }
             sched.Return(data);
-            if (colliders.Queue(chunk, faces)) _initial.Remove(chunk);
+            if (colliders.Queue(chunk, faces, faceCount)) _initial.Remove(chunk);
             if (System.Diagnostics.Stopwatch.GetElapsedTime(start).TotalMilliseconds >= budget) { statBudget = true; break; }
         }
 
