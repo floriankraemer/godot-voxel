@@ -18,7 +18,7 @@ internal sealed class PackedChunk
     /// <summary>Packed indices, least significant bits first, voxel order x | y &lt;&lt; 5 | z &lt;&lt; 10.</summary>
     public readonly byte[] Data;
 
-    private PackedChunk(int bits, byte[] palette, byte[] data)
+    internal PackedChunk(int bits, byte[] palette, byte[] data)
     {
         Bits = bits;
         Palette = palette;
@@ -29,11 +29,15 @@ internal sealed class PackedChunk
     public int ByteSize => Palette.Length + Data.Length;
 
     /// <summary>Packs 32768 ids. Returns null when the chunk has fewer than 2 or more than 16 distinct ids.</summary>
-    public static PackedChunk? TryEncode(ReadOnlySpan<byte> src)
+    public static PackedChunk? TryEncode(ReadOnlySpan<byte> src) => TryEncode(src, null);
+
+    /// <summary>As above; the result's arrays come from <paramref name="pool"/> when it has some (a null pool allocates).</summary>
+    public static PackedChunk? TryEncode(ReadOnlySpan<byte> src, ChunkBufferPool? pool)
     {
         Span<byte> map = stackalloc byte[256];
         map.Fill(255);
-        byte[] palette = new byte[16];
+        Span<byte> pal = stackalloc byte[16];
+        pal.Clear();
         int n = 0;
         for (int i = 0; i < Volume; i++)
         {
@@ -41,12 +45,14 @@ internal sealed class PackedChunk
             if (map[v] != 255) continue;
             if (n == 16) return null;
             map[v] = (byte)n;
-            palette[n++] = v;
+            pal[n++] = v;
         }
         if (n < 2) return null;
 
         int bits = n <= 2 ? 1 : n <= 4 ? 2 : 4;
-        byte[] data = GC.AllocateUninitializedArray<byte>(Volume * bits / 8);
+        PackedChunk result = pool?.RentPacked(bits) ?? new PackedChunk(bits, new byte[16], GC.AllocateUninitializedArray<byte>(Volume * bits / 8));
+        pal.CopyTo(result.Palette);
+        byte[] data = result.Data;
         if (bits == 4)
         {
             for (int i = 0; i < data.Length; i++)
@@ -69,7 +75,7 @@ internal sealed class PackedChunk
                                | (map[src[j + 4]] << 4) | (map[src[j + 5]] << 5) | (map[src[j + 6]] << 6) | (map[src[j + 7]] << 7));
             }
         }
-        return new PackedChunk(bits, palette, data);
+        return result;
     }
 
     /// <summary>Unpacks all 32768 ids.</summary>

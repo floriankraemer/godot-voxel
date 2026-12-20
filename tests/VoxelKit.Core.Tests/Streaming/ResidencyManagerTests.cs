@@ -75,7 +75,7 @@ public class ResidencyManagerTests
         var rng = new System.Random(1);
         while (!done())
         {
-            Assert.True(sw.Elapsed.TotalSeconds < seconds, "did not settle");
+            Assert.True(sw.Elapsed.TotalSeconds < seconds, "did not settle " + System.Text.Json.JsonSerializer.Serialize(m.GetStats(), new System.Text.Json.JsonSerializerOptions { IncludeFields = true }));
             ex?.RunSome(8, rng);
             m.Update(focus, vel, 0.016f);
             Thread.Sleep(1);
