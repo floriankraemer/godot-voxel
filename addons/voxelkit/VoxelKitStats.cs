@@ -27,6 +27,8 @@ public static class VoxelKitStats
     public static long CollisionVertices;
     /// <summary>Colliders built (ChunkColliders.Build) and the ticks spent there.</summary>
     public static long Colliders, ColliderTicks;
+    /// <summary>Collider build split: packed array creation, ShapeSetData, body create/transform calls; and builds skipped because the faces were unchanged.</summary>
+    public static long ColliderVariantTicks, ColliderShapeTicks, ColliderBodyTicks, ColliderSkipped;
     /// <summary>Ticks in ChunkColliders.Apply's nearest-first search (the scan of the pending dictionary).</summary>
     public static long ColliderPickTicks;
     /// <summary>Ticks in the whole VoxelWorld._Process.</summary>
@@ -42,6 +44,7 @@ public static class VoxelKitStats
         Applies = ApplyTicks = ArraysTicks = MeshServerTicks = FacesTicks = 0;
         Vertices = Indices = CollisionVertices = 0;
         Colliders = ColliderTicks = ColliderPickTicks = 0;
+        ColliderVariantTicks = ColliderShapeTicks = ColliderBodyTicks = ColliderSkipped = 0;
         WorldProcessTicks = WorldFrames = BudgetHits = StarvedFrames = 0;
     }
 

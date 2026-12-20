@@ -218,6 +218,24 @@ Two hooks prove that a change does not alter what is uploaded (both internal, of
 - `--verify` compares every region upload and every worker-packed mesh with the engine's own array path and with the
   per-vertex computation, and warns on a difference.
 
+### Collider cost (profiled)
+
+Per edit the chunk collider is rebuilt with `PhysicsServer3D.ShapeSetData` (Jolt builds a mesh BVH synchronously).
+Harness, 200 carves, 3 runs: colliders ~173 ms total (~0.86 ms/carve, ~270 builds, ~0.63 ms each at ~70 KiB of faces).
+Split: `ShapeSetData` 98 % (~170 ms), PackedVector3Array creation ~1 %, body/transform calls ~0.5 %. The harness prints
+the split (`VoxelKitStats.ColliderVariantTicks/ColliderShapeTicks/ColliderBodyTicks`).
+
+- Done: `ChunkColliders.Queue` drops a rebuild whose triangle bytes equal the chunk's current collider (and any older
+  queued rebuild). In the harness only ~3 % of results are identical (8 of ~280), so the gain is within noise; it is
+  kept because it is free and exact. `--hash` now also prints a collision-vertex hash; it is the same before and after.
+  The shape RID is already reused (no `BodySetShape`), and `_pending` already keeps one build per chunk per frame.
+- Rejected, off-main-thread `ShapeSetData`: PhysicsServer3D is only safe from other threads when the physics thread
+  model is multi-threaded (project setting, off by default); a library must not force it, and otherwise the call is
+  unsafe from workers.
+- Rejected, box-compound collider: a surface chunk has ~2000 triangles; its box decomposition is in the same order
+  or more, so a compound of that many Jolt shapes is not expected to be cheaper (not implemented, so not measured).
+  It would also change contact normals and edges.
+
 ## Memory figures
 
 From the source comments and from the field types:

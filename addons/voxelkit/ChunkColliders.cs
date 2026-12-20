@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Godot;
 
 namespace VoxelKit.Engine;
@@ -85,6 +86,16 @@ internal sealed class ChunkColliders
         {
             if (_pending.Remove(chunk, out var old)) Return(old.Faces);
             Remove(chunk);
+            return true;
+        }
+        // Collision identical to what the body already has (a neighbour was re-meshed only for border AO/occupancy):
+        // drop it, and any older queued rebuild it supersedes. Triangle bytes are compared exactly, so the shape is the same.
+        if (_chunks.TryGetValue(chunk, out var cur) && cur.Count == count
+            && MemoryMarshal.AsBytes(cur.Faces.AsSpan(0, count)).SequenceEqual(MemoryMarshal.AsBytes(faces.AsSpan(0, count))))
+        {
+            if (_pending.Remove(chunk, out var stale)) Return(stale.Faces);
+            Return(faces);
+            if (VoxelKitStats.Enabled) VoxelKitStats.ColliderSkipped++;
             return true;
         }
         if (_pending.TryGetValue(chunk, out var prev)) Return(prev.Faces);
@@ -182,9 +193,12 @@ internal sealed class ChunkColliders
     {
         // CreateFrom(Span) copies exactly [0,count) into a PackedVector3Array, so the pooled buffer may be oversized.
         // That packed array is the one unavoidable per-collider allocation (native, not GC).
+        long t0 = VoxelKitStats.Now();
         using (var packed = Variant.CreateFrom(faces.AsSpan(0, count)))
             _shapeData["faces"] = packed;
         var data = _shapeData;
+        long t1 = VoxelKitStats.Now();
+        long shapeTicks = 0;
 
         if (!_chunks.TryGetValue(chunk, out var e))
         {
@@ -195,16 +209,28 @@ internal sealed class ChunkColliders
             PhysicsServer3D.BodySetCollisionLayer(e.Body, _layer);
             PhysicsServer3D.BodySetCollisionMask(e.Body, 0);
             PhysicsServer3D.BodyAttachObjectInstanceId(e.Body, _objectId);
+            long a = VoxelKitStats.Now();
             PhysicsServer3D.ShapeSetData(e.Shape, data);
+            shapeTicks += VoxelKitStats.Since(a);
             PhysicsServer3D.BodyAddShape(e.Body, e.Shape);
         }
         else
         {
+            long a = VoxelKitStats.Now();
             PhysicsServer3D.ShapeSetData(e.Shape, data);
+            shapeTicks += VoxelKitStats.Since(a);
         }
+        long t2 = VoxelKitStats.Now();
         PhysicsServer3D.BodySetState(e.Body, PhysicsServer3D.BodyState.Transform,
             Variant.From(ChunkRenderer.ChunkTransform(chunk, worldXf, _voxelSize)));
         _xf = worldXf;
+        if (t0 != 0)
+        {
+            long t3 = VoxelKitStats.Now();
+            VoxelKitStats.ColliderVariantTicks += t1 - t0;
+            VoxelKitStats.ColliderShapeTicks += shapeTicks;
+            VoxelKitStats.ColliderBodyTicks += (t2 - t1 - shapeTicks) + (t3 - t2);
+        }
 
         if (e.Faces != null) Return(e.Faces);
         e.Faces = faces;

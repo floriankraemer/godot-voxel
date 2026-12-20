@@ -164,9 +164,18 @@ public partial class PerfHarness : Node3D
         GD.Print("PERF | ---- summary ----");
         GD.Print($"PERF | carves {_points.Count} (r={_radius} m), frames {_frameMs.Count}, wall {wall:0} ms, chunks applied {VoxelKitStats.Applies}, vertices {VoxelKitStats.Vertices}");
         GD.Print($"PERF | main apply total {apply:0.00} ms ({apply / n:0.000} ms/carve)  [copy {arrays:0.00} ms/{arrays / n:0.000}, region encode+server {server:0.00} ms/{server / n:0.000}]");
-        GD.Print($"PERF | collision faces {faces:0.00} ms ({VoxelKitStats.CollisionVertices * 12 / 1024} KiB of Vector3[]), colliders {coll:0.00} ms, world _Process total {world:0.00} ms");
+        GD.Print($"PERF | collision faces {faces:0.00} ms ({VoxelKitStats.CollisionVertices * 12 / 1024} KiB of Vector3[]), colliders {coll:0.00} ms ({VoxelKitStats.Colliders} builds, {VoxelKitStats.ColliderSkipped} skipped; {coll / n:0.000} ms/carve) [variant {VoxelKitStats.Ms(VoxelKitStats.ColliderVariantTicks):0.00}, ShapeSetData {VoxelKitStats.Ms(VoxelKitStats.ColliderShapeTicks):0.00}, body/xf {VoxelKitStats.Ms(VoxelKitStats.ColliderBodyTicks):0.00}], world _Process total {world:0.00} ms");
         GD.Print($"PERF | main-thread managed alloc {alloc / 1024.0:0} KiB ({alloc / 1024.0 / n:0.0} KiB/carve), gen0 GCs {gc0}");
         GD.Print($"PERF | frame time avg {_frameMs.Average():0.00} ms, p99 {Percentile(_frameMs, 0.99):0.00} ms, max {_frameMs.Max():0.00} ms; apply-per-frame p99 {Percentile(_applyMs, 0.99):0.000} ms");
+        if (_hash != 0)
+        {
+            // Order-independent hash of every collision vertex in the world (proves collision geometry is unchanged).
+            var cf = _world.GetCollisionFaces(_world.GetWorldBounds().Grow(1f));
+            ulong h = 0;
+            foreach (var v in cf)
+                h += (((ulong)BitConverter.SingleToUInt32Bits(v.X) * 0x9E3779B97F4A7C15UL) ^ ((ulong)BitConverter.SingleToUInt32Bits(v.Y) * 0xC2B2AE3D27D4EB4FUL) ^ ((ulong)BitConverter.SingleToUInt32Bits(v.Z) * 0x165667B19E3779F9UL)) * 0xFF51AFD7ED558CCDUL;
+            GD.Print($"PERF | collision hash {h:x16} over {cf.Length} vertices");
+        }
         if (_hash != 0) GD.Print($"PERF | final upload hash {ChunkRenderer.DebugFinalHash():x16} over {ChunkRenderer.DebugHashes!.Count} regions");
         GetTree().Quit();
     }
