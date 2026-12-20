@@ -404,6 +404,14 @@ fell from about 11.5 to 9.7 million voxels/s on an idle machine (two runs each),
 `Set` is not the bottleneck of a carve; the extra passes (removed-id buffer, inside mask) cost more than they saved.
 The 8.4 KB allocated per carve comes from building the `EditResult`, not from writing voxels.
 
+### Deferred: back-face bucket culling
+
+Splitting each region into six per-direction surfaces and skipping the ones that face away from the camera saves vertex
+work (about half the geometry when a region lies wholly on one side of a face plane), but costs up to six draw calls
+per region. On the test machine the whole voxel world takes 0.4 to 0.6 ms of GPU time per frame (see the cave-culling
+numbers), so there was no vertex cost to save and the extra draw calls would only add CPU work. Revisit with a far
+larger view distance (phase 2) or a weak GPU, measured with the harness GPU timing.
+
 ## Memory figures
 
 From the source comments and from the field types:
