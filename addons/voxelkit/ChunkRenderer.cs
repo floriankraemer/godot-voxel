@@ -380,6 +380,9 @@ internal sealed class ChunkRenderer
     /// Set by the world right after construction.</summary>
     internal CaveCuller? Culler { get; set; }
 
+    /// <summary>Streaming terrain: visibility test by absolute chunk coordinate (a <c>CaveCullerWindow</c>), used when <see cref="Culler"/> is null.</summary>
+    internal Func<Int3, bool>? CullTest { get; set; }
+
     /// <summary>Measurement hook: hide culled instances outright (<c>InstanceSetVisible</c>) instead of switching them to
     /// shadows-only. Culled chunks then stop casting shadows, so the picture can differ; only for measuring the cost of
     /// the shadow passes.</summary>
@@ -402,14 +405,17 @@ internal sealed class ChunkRenderer
     /// <summary>Applies the culler's current visible set to every instance. Only instances whose state changes cost a server call.</summary>
     internal void ApplyCulling()
     {
-        if (Culler == null) return;
+        if (Culler == null && CullTest == null) return;
         foreach (var r in _regions.Values) SyncCull(r);
     }
 
-    private bool ChunkVisible(Region r, ChunkMeshCopy c) =>
-        Culler!.IsVisible(new Int3((r.Key.X << RegionShift) + c.Ox / VoxelVolume.ChunkSize,
-                                   (r.Key.Y << RegionShift) + c.Oy / VoxelVolume.ChunkSize,
-                                   (r.Key.Z << RegionShift) + c.Oz / VoxelVolume.ChunkSize));
+    private bool ChunkVisible(Region r, ChunkMeshCopy c)
+    {
+        var chunk = new Int3((r.Key.X << RegionShift) + c.Ox / VoxelVolume.ChunkSize,
+                             (r.Key.Y << RegionShift) + c.Oy / VoxelVolume.ChunkSize,
+                             (r.Key.Z << RegionShift) + c.Oz / VoxelVolume.ChunkSize);
+        return Culler != null ? Culler.IsVisible(chunk) : CullTest!(chunk);
+    }
 
     /// <summary>A region is drawn when any of its surface's chunks is visible; a hot chunk by its own flag.</summary>
     private void SyncCull(Region r)
@@ -559,7 +565,7 @@ internal sealed class ChunkRenderer
     private void Process(Region r)
     {
         ProcessCore(r);
-        if (Culler != null && _regions.ContainsKey(r.Key)) SyncCull(r);
+        if ((Culler != null || CullTest != null) && _regions.ContainsKey(r.Key)) SyncCull(r);
     }
 
     private void ProcessCore(Region r)

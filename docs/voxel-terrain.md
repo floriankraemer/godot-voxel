@@ -1,0 +1,104 @@
+# The `VoxelTerrain` node
+
+`VoxelTerrain` (namespace `VoxelKit.Engine`) is the streaming counterpart of [`VoxelWorld`](voxel-world.md). `VoxelWorld` shows one
+fixed-size volume that is fully resident. `VoxelTerrain` shows an unbounded world that your `IVoxelGenerator` produces on demand, around a
+moving focus, with nine (by default) rings of level of detail: with 8 cm voxels the last ring ends near 10 km. It is opt-in and
+additive: `VoxelWorld` and every existing API behave exactly as before. The mechanics are in [streaming.md](streaming.md).
+
+`VoxelTerrain` is a `partial` `Node3D`. Terms: **level 0** is full resolution, level `n` has cells of `2^n` voxels. "Resident" means
+loaded into memory.
+
+## Scene contract
+
+- **Placement.** Like `VoxelWorld`: simplest at the origin, identity rotation and scale 1. Voxel `(x, y, z)` has its low corner at world `(x, y, z) * VoxelSize`. The conversion methods and the picture follow the node's transform. Coordinates are signed; keep level-0 chunk `y` within +-2^23 (see [streaming.md](streaming.md#limits-of-the-packed-keys)).
+- **No child nodes.** Rendering and level-0 collision use the servers directly. Colliders are on `CollisionLayer` with the `VoxelTerrain` attached as object, so a physics ray reports it as `collider`.
+- **`Visible` and `Layers`.** Chunks are drawn through the `RenderingServer`, so the node's own `Visible` would not reach them; the node forwards it (`IsVisibleInTree()`, on `NotificationVisibilityChanged`) and applies `Layers` as the render layer mask. Colliders stay active when the node is hidden. Cave culling is separate from `Visible`.
+- **Per frame** (`_Process`, priority 100): measure the focus velocity, `ResidencyManager.Update`, apply display events to the renderer (non-atomic during the first fill, atomic afterwards so a coarse-to-fine swap is one frame), queue level-0 collision of shown level-0 meshes (removed when the chunk hides), build colliders nearest first, re-run cave culling when needed.
+- **Tree requirement.** The node must be in the tree to run. `Start` can be called earlier; streaming begins on `_EnterTree`. Leaving the tree stops streaming (edits are saved); entering again restarts it.
+- **Threading.** Every member is main-thread only. The generator is called from worker threads.
+
+## Minimal use
+
+```csharp
+var terrain = new VoxelTerrain { SavePath = "user://my_world" };
+terrain.InitialDetailLoaded += () => GD.Print("detail loaded");
+AddChild(terrain);
+terrain.Start(new HeightmapGenerator(), palette, VoxelKit.Constants.WorldVoxelSize);
+// the viewport's current Camera3D drives streaming
+```
+
+Full example: `demo/terrain/TerrainDemo.cs` (run `res://demo/terrain/terrain.tscn`: fly with WASD/QE, Shift = 10x, wheel = base speed, left click carves, F1 stats).
+
+## Setup
+
+| Member | Meaning |
+| --- | --- |
+| `Start(generator, palette, voxelSize, options = null)` | Starts (or restarts, saving first). Returns at once. `options` is a full `ResidencyOptions`; the node replaces its `VoxelSize`, `Store` (when `SavePath` is set), `ShaderAo`, `PackRender`, `CollisionSplit`, and `Connectivity` (when `OcclusionCulling`) with its own settings, and with options given `Levels`, `Radius`, `VerticalRadius`, `UpdateBudgetMs`, `MeshWorkers` are ignored. |
+| `Stop()` | Stops, saves edits, frees every server object and worker. `Start` again to reuse the node. |
+| `Save()` | Writes edited chunks and flushes the store (blocks until the IO thread is done). Runs automatically on `Stop`, leaving the tree and the window's close request. |
+| `SavePath` | Directory of the edit store. `user://` and `res://` are globalized. Null or empty (default): edits are not saved. Only edited chunks are written; unedited chunks are regenerated. Read by `Start`. |
+| `Focus` | `Node3D` whose position and velocity drive residency. Default null: the viewport's active `Camera3D`, else the node's origin. Velocity is measured between frames (smoothed; a step above 2000 m/s counts as a teleport and resets it). Live. |
+
+## Settings
+
+Read by `Start` unless marked live.
+
+| Property | Default | Meaning |
+| --- | --- | --- |
+| `ShaderAo` | true | As `VoxelWorld.ShaderAo`. |
+| `CompactVertices` | false | As `VoxelWorld.CompactVertices` (all levels). |
+| `OcclusionCulling` | false | Cave culling of level 0 over a `CaveCullerWindow` of (2R+1) x (2RV+1) x (2R+1) chunks around the camera. As `VoxelWorld`: culled chunks still cast shadows; assumes one camera. Coarse levels are never culled. |
+| `HotChunks` | **false** | As `VoxelWorld.HotChunks` for level 0 (live). Default differs: the streamer remeshes chunks when neighbours arrive, which would look like edits and cost draw calls. |
+| `CollisionLayer` | 1 | Physics layer bits of level-0 chunk bodies. |
+| `MaxCollidersPerFrame` | 2 | Colliders built per frame, nearest first (live). While more than 8 times this are waiting, up to 1.5 ms per frame is spent on more. |
+| `CollisionSubdivision` | 1 | 1, 2 or 4 sub-cells per chunk edge, as `VoxelWorld`. |
+| `IslandMaxVoxels` | 20000 | Flood-fill cap for cut-loose pieces (live). |
+| `MeshWorkers` | 0 | Mesh threads; 0 = cores - 2. |
+| `Debris` | null | Where carves send debris. Also set `DebrisSystem.Terrain` so crumbs collide with the terrain (resident level 0 only). |
+| `Levels` | 9 | Number of LOD levels, 1 to 24. |
+| `Radius` | 8 | Horizontal half extent per level, in chunks of that level (even, at least 4). |
+| `VerticalRadius` | 4 | Vertical half extent per level (even, at least 4). |
+| `UpdateBudgetMs` | 1.5 | Main-thread budget of one residency update. |
+| `ApplyBudgetMs` | 4 | Milliseconds per frame for non-atomic region uploads (live). |
+| `CoarseShadows`, `CoarseLevel` | true, 1 | Whether levels `>= CoarseLevel` cast shadows (live). |
+| `Layers` | 1 | Render layer mask (live). |
+
+Read-only: `Palette`, `Generator`, `VoxelSize`, `Residency` (the `ResidencyManager`, for statistics), `IsRunning`, `IsInitialDetailLoaded`, `PendingChunks`, `ColliderCount`, `RenderCounts`, `CullCounts`, `GetStreamStats()`.
+
+## Events
+
+| Event | Meaning |
+| --- | --- |
+| `InitialDetailLoaded` | Once per `Start`, on the frame everything the first focus asked for is meshed, shown and has its collider (`IsInitialDetailLoaded`). Not "all levels everywhere" for ever after: streaming continues as the focus moves. |
+| `Carved(Aabb world, int removed)` | After a carve that removed voxels; island voxels included. As `VoxelWorld.Carved`. |
+
+## Coordinates and queries
+
+`WorldToVoxel`, `VoxelToWorld` (voxel centre) and `VoxelCornerToWorld` work like `VoxelWorld`'s, for any point. The queries below see **resident level-0 chunks only**; elsewhere they report empty.
+
+| Method | Notes |
+| --- | --- |
+| `IsSolidAt(Vector3 world)` | False outside resident level 0. |
+| `MaterialAt(Vector3 world)` | 0 outside resident level 0. |
+| `TryGetHitVoxel(point, normal, out voxel, out material)` | As `VoxelWorld`. |
+| `RaycastVoxels(from, to, out VoxelRayHit hit)` | DDA as `VoxelWorld`, after clipping the segment to the box of resident level-0 chunks: terrain only drawn at coarser levels, or not loaded yet, is never hit (the ray passes through it). Exact and current with edits. |
+| `GetCollisionFaces(Aabb)` | Level-0 collision triangles in world space; allocates; for baking. |
+
+There is no `SolidLength`.
+
+## Carving
+
+`Carve(world, radius, power, spawnDebris = true)`, `Carve(world, radius, power, debrisVelocity)` and `CarveLine(from, to, radius, power, spawnDebris = true)` behave like `VoxelWorld`'s and return the sphere's `EditResult` in voxel coordinates, with these differences:
+
+- Only resident level-0 chunks change. A carve entirely outside them is a no-op with an empty result; one at the edge changes only the resident part.
+- The edit marks the chunks edited: they are saved (with `SavePath`) when evicted or on `Save`, and their coarser ancestors are re-derived within a few frames, so far levels show the edit later than level 0.
+- Floating pieces: a voxel next to a chunk that is not resident, or on the edge of the resident area, counts as anchored. A piece that floats right at that edge stays until the neighbour loads and the next edit nearby. Bedrock and indestructible materials anchor as before. Pieces become `DebrisSystem` bodies as in `VoxelWorld`.
+- Edits in distant (coarse-only) terrain are not supported.
+
+## Shared with and different from `VoxelWorld`
+
+Shared Core code: meshing (`GreedyMesher`/`MeshScheduler`), `VoxelEdit`, island detection (sparse variant), `ChunkRegionStore`, `CaveCuller` search, `ChunkRenderer` (per level). The node itself duplicates `VoxelWorld`'s small pieces (DDA, `FinishCarve`) instead of sharing them, so `VoxelWorld` stays byte-identical. Not supported: `Load(VoxelVolume)`, `Volume`, `SolidLength`, `GetWorldBounds` (the world is unbounded), `RenderRegionShift`.
+
+## Performance
+
+See the table in [streaming.md](streaming.md#harness) (frame time, main-thread split, holes at 50 and 300 m/s). The node defaults to more generator jobs and installs per update than `ResidencyOptions` does because it runs at 60 updates per second.

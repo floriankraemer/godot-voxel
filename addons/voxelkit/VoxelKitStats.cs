@@ -41,6 +41,9 @@ public static class VoxelKitStats
     /// <summary>Cave culling searches run (see VoxelWorld.OcclusionCulling) and the ticks they took, the visibility update of the render instances included.</summary>
     public static long CullRuns, CullTicks;
 
+    /// <summary>VoxelTerrain._Process: calls and total ticks, and the parts: ResidencyManager.Update, applying display events to the renderer (and the collision queue), building colliders.</summary>
+    public static long TerrainFrames, TerrainTicks, TerrainResidencyTicks, TerrainEventTicks, TerrainColliderTicks;
+
     /// <summary>Clears every counter (leaves <see cref="Enabled"/> alone).</summary>
     public static void Reset()
     {
@@ -50,6 +53,7 @@ public static class VoxelKitStats
         ColliderVariantTicks = ColliderShapeTicks = ColliderBodyTicks = ColliderSkipped = 0;
         WorldProcessTicks = WorldFrames = BudgetHits = StarvedFrames = 0;
         CullRuns = CullTicks = 0;
+        TerrainFrames = TerrainTicks = TerrainResidencyTicks = TerrainEventTicks = TerrainColliderTicks = 0;
     }
 
     /// <summary>Stopwatch ticks to milliseconds.</summary>

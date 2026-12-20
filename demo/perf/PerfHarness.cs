@@ -51,6 +51,13 @@ public partial class PerfHarness : Node3D
             AddChild(new LodTest());
             return;
         }
+        if (OS.GetCmdlineUserArgs().Contains("--scene=stream"))
+        {
+            // Streaming terrain flight instead of the VoxelWorld run (see StreamTest).
+            SetProcess(false);
+            AddChild(new StreamTest());
+            return;
+        }
         foreach (var a in OS.GetCmdlineUserArgs())
         {
             if (a.StartsWith("--carves=")) _carves = int.Parse(a[9..]);

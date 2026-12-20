@@ -22,6 +22,14 @@ default.
 - Debris crumbs read the world transform once per frame, upload only the used part of the MultiMesh, and get a fitted
   culling box instead of a fixed 4 km one.
 
+### Streaming terrain (new node, opt-in)
+- `VoxelTerrain`: streaming, level-of-detail terrain from your `IVoxelGenerator` out to about 10 km, level-0 collision, carving
+  with debris and islands, optional cave culling, edits persisted to a save directory. See docs/voxel-terrain.md. `VoxelWorld` is
+  unchanged (same output hashes).
+- `DebrisSystem.Terrain` (crumbs collide with a `VoxelTerrain`); `ResidencyOptions.ShaderAo/PackRender/CollisionSplit`;
+  `VoxelKitStats.Terrain*` counters; `SparseVolume` edit bounds are cached instead of scanning the chunk table per edit call.
+- Perf harness: `--scene=stream` flies a camera over streamed terrain (docs/streaming.md, "Harness").
+
 ### New, opt-in (off by default)
 - `VoxelWorld.CompactVertices`: 16-byte world vertices (was 36) with material values from a palette texture; same
   pixels. Projects with custom world shaders keep it off or use the new `VOXEL_COMPACT` define.

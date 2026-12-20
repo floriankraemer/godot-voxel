@@ -129,6 +129,8 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource, IReadEpochSource,
     private readonly ChunkBufferPool? _pool;          // recycled decoded arrays and packed payloads (a ResidencyManager's volumes); null: plain allocation
     private Table _table = new(64);
     private int _count, _tombs;                       // writer only
+    private Int3 _bMin, _bMax;                        // writer only: cached inclusive chunk box of the resident chunks, valid when _bValid
+    private bool _bValid;
     private int _tick;                                // read by readers (Touch), written by the writer
     private readonly Slot?[] _hood = new Slot?[27];   // writer scratch
     private int _hoodN;
@@ -242,6 +244,8 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource, IReadEpochSource,
         if (firstTomb >= 0) { i = firstTomb; _tombs--; }
         Volatile.Write(ref b[i], s);
         _count++;
+        if (_count == 1) { _bMin = _bMax = new Int3(s.X, s.Y, s.Z); _bValid = true; }
+        else if (_bValid) { _bMin = Int3.Min(_bMin, new Int3(s.X, s.Y, s.Z)); _bMax = Int3.Max(_bMax, new Int3(s.X, s.Y, s.Z)); }
     }
 
     private void Remove(Slot s)
@@ -259,6 +263,8 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource, IReadEpochSource,
         if (b[(i + 1) & t.Mask] == null) Volatile.Write(ref b[i], null);
         else { Volatile.Write(ref b[i], Tomb); _tombs++; }
         _count--;
+        // An evicted chunk on a face of the cached box may have been the last one there: recompute lazily, on the next query.
+        if (_bValid && (s.X == _bMin.X || s.X == _bMax.X || s.Y == _bMin.Y || s.Y == _bMax.Y || s.Z == _bMin.Z || s.Z == _bMax.Z)) _bValid = false;
     }
 
     private Table Rebuild(int capacity)
@@ -724,18 +730,22 @@ public sealed class SparseVolume : IVoxelAccess, IChunkSource, IReadEpochSource,
     /// <summary>Inclusive chunk-coordinate box of the resident chunks; false when there are none.</summary>
     public bool ResidentBounds(out Int3 min, out Int3 max)
     {
-        min = new Int3(int.MaxValue, int.MaxValue, int.MaxValue);
-        max = new Int3(int.MinValue, int.MinValue, int.MinValue);
-        bool any = false;
-        foreach (Slot? s in _table.B)
+        if (_count == 0) { min = new Int3(int.MaxValue, int.MaxValue, int.MaxValue); max = new Int3(int.MinValue, int.MinValue, int.MinValue); return false; }
+        if (!_bValid)
         {
-            if (s == null || ReferenceEquals(s, Tomb)) continue;
-            var c = new Int3(s.X, s.Y, s.Z);
-            min = Int3.Min(min, c);
-            max = Int3.Max(max, c);
-            any = true;
+            // One pass over the table, only after an eviction took a chunk off a face of the box (installs only grow it).
+            Int3 lo = new Int3(int.MaxValue, int.MaxValue, int.MaxValue), hi = new Int3(int.MinValue, int.MinValue, int.MinValue);
+            foreach (Slot? s in _table.B)
+            {
+                if (s == null || ReferenceEquals(s, Tomb)) continue;
+                var c = new Int3(s.X, s.Y, s.Z);
+                lo = Int3.Min(lo, c);
+                hi = Int3.Max(hi, c);
+            }
+            _bMin = lo; _bMax = hi; _bValid = true;
         }
-        return any;
+        min = _bMin; max = _bMax;
+        return true;
     }
 
     /// <summary>True when the resident chunk holds one id throughout; <paramref name="id"/> is that id. False for a
