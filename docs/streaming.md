@@ -98,3 +98,25 @@ array stays with the chunk until `TrimDecoded` drops it (call it once per frame 
 seconds' worth of ticks). Edited chunks keep their array and are packed again on trim. Mesh throughput on LOD 0 terrain
 (2304 chunks): `VoxelVolume` 448k chunks/s, `SparseVolume` warm 317k, cold (every array decoded in the pass) 205k. `Get`:
 14.5 ns (2.7 ns for `VoxelVolume`); `Set` on a decoded chunk: 96 ns. `new SparseVolume(packed: false)` selects (a).
+
+## Persistence: `ChunkRegionStore`
+
+Streaming worlds regenerate unedited chunks, so only **edited** chunks are saved. `ChunkRegionStore` (Core, `Core/IO/`, no Godot types) keeps them in region files. It is opt-in and does not touch `VolumeCache` or `SparseVolume`.
+
+```csharp
+using var store = new ChunkRegionStore("/absolute/dir");   // Godot: ProjectSettings.GlobalizePath("user://world")
+store.Save(chunk, data32768);
+if (store.TryLoad(chunk, dst32768)) { /* use saved chunk */ } else { /* generate */ }
+store.Delete(chunk);      // edit restored the generated state
+store.Flush();            // fsync
+```
+
+**Files.** One file per region of 16 x 16 x 16 LOD-0 chunks (`RegionSize`, 1..32), named `r.{x}.{y}.{z}.vkr` with signed region coordinates (floor division of the chunk coordinate), in the directory you pass. Pass an absolute, globalized path, not `user://`. Save games: copy the directory. `.tmp` files are leftovers of an interrupted compaction and are deleted at open; `.corrupt` files are region files with an unusable header, moved aside.
+
+**Format (version 1, little endian).** 16 byte header: magic `VKR1`, format version, region size. Then an append-only log of records: 16 byte record header (magic, local chunk index, tag, payload length, CRC-32 of header and payload) and the payload. A later record for a chunk supersedes earlier ones; tag `0xFF` is a delete. The index is rebuilt at open by walking record headers. Payload encodings: uniform (1 byte), run-length, palette (2..16 ids, 1/2/4 bits per voxel, like `PackedChunk`), raw; the smallest wins, then Deflate (fastest) is kept when 10% smaller or better.
+
+**Size and speed** (bench, heightmap terrain chunks edited by 1 m carves, 67 chunks, this machine): Deflate on: 1170 bytes/chunk, save 94 us, load 26 us. Deflate off: 3671 bytes/chunk, save 94 us, load 14 us. Raw is 32768. Deflate is the default (`Deflate = false` trades 3x disk for 2x faster loads). Byte figures include superseded records, so they are an upper bound.
+
+**Thread contract.** All members may be called from any thread. One lock serialises file access; encoding, decoding and CRC checks run outside it. A concurrent Save and TryLoad of one chunk return the old or the new data, never a mix. Intended use: one IO worker, with the main thread only handing it work. `Save` can throw `IOException` (disk full); load never throws for bad data.
+
+**Durability.** A record is one positional write, so a crash tears at most the last record of a file; at open it fails its length/CRC check and is cut off, everything before it stays readable. A corrupt record in the middle is skipped by resyncing on the next CRC-valid record; a record whose CRC fails at load counts as missing (`TryLoad` returns false) and is reported through `Log`. Compaction runs when more than half of a file is superseded data (and at least 64 KiB): live records are written to `.tmp`, flushed, then atomically moved over the region file. Without `Flush()` data survives a process crash but not necessarily power loss. Up to `MaxOpenRegions` (16) region files are kept open, least recently used closed first.
