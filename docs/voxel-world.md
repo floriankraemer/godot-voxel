@@ -92,6 +92,7 @@ All properties are read and written on the main thread.
 | `RenderRegionShift` | `int` | `1` | at the start of a pass | Chunks per render region edge as a power of two, clamped to 0 to 3. `1` gives regions of 2 x 2 x 2 chunks. `0` draws every chunk on its own. See [rendering.md](rendering.md#render-regions). |
 | `ApplyBudgetMs` | `double` | `4.0` | every frame, after the initial pass | Main-thread milliseconds per frame for applying finished meshes and re-uploading render regions. At least one mesh is applied per frame whatever the budget. |
 | `MaxCollidersPerFrame` | `int` | `2` | every frame, after the initial pass | Chunk colliders rebuilt per frame at most, nearest to the camera first. |
+| `CollisionSubdivision` | `int` | `1` | at the start of a pass | Opt-in. `1`: one concave shape per chunk (as before). `2` or `4`: up to 8 or 64 shapes per chunk body, one per 16- or 8-voxel cell; an edit rebuilds only the cells whose triangles changed. Collision quads are then merged within a cell, so the triangle list differs from `1`; the surface is identical. `GetCollisionFaces` still returns every triangle. See [performance.md](performance.md#collider-cost-profiled). |
 | `IslandMaxVoxels` | `int` | `20000` | at each carve | A connected piece larger than this many voxels is treated as supported and stays in place. See [destruction-and-debris.md](destruction-and-debris.md#islands). |
 | `MeshWorkers` | `int` | `0` | at the start of a pass | Mesh worker threads. `0` means processor count minus 2, at least 1. |
 | `CollisionLayer` | `uint` | `1` | at the start of a pass | Physics layer bits of the chunk bodies. Set before `Load`. The collision mask of chunk bodies is 0: they detect nothing. |
@@ -102,6 +103,8 @@ Two rules:
 - Set `ShaderAo` and `RenderRegionShift` before `Load`. They are read when a pass starts. Changing them later has no
   effect until the next `Load` or the next time the node enters the tree. The demo does this when you press Tab.
 - `ApplyBudgetMs`, `MaxCollidersPerFrame` and `IslandMaxVoxels` take effect at once.
+
+Edit-heavy games: turn on the project setting `physics/3d/run_on_separate_thread` (not changed by VoxelKit). Collider rebuilds then cost the main thread about 50 times less (3 ms instead of 180 ms for 200 carves in the harness); see [performance.md](performance.md#threaded-physics-physics3drun_on_separate_thread) for the caveats (direct space queries only in `_PhysicsProcess`).
 
 ### What changes during the initial pass
 

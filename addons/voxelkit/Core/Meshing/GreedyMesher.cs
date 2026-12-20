@@ -54,8 +54,9 @@ public static class GreedyMesher
     /// <param name="bakeAo">True (default): bake ambient occlusion into the vertex colours and merge only faces with
     /// equal AO. False: every vertex gets AO 255 (open) and faces merge by material alone, which gives fewer quads; the
     /// renderer then has to compute AO itself (the shader-AO mode, see <see cref="MeshScheduler"/>).</param>
+    /// <param name="collisionSplit">1 (default) = one collision triangle list. 2 or 4: collision quads are merged within cells of 32/n voxels of a 32-voxel box (use size 32 per axis) and each quad records its cell in <see cref="MeshData.CollisionQuadCells"/>; see <see cref="MeshData.CopyCollisionGrouped"/>.</param>
     public static void Build(IVoxelAccess src, Int3 min, Int3 size, VoxelPalette pal, float voxelSize, MeshData output, bool withCollision,
-        bool bakeAo = true)
+        bool bakeAo = true, int collisionSplit = 1)
     {
         ArgumentNullException.ThrowIfNull(src);
         ArgumentNullException.ThrowIfNull(pal);
@@ -94,7 +95,7 @@ public static class GreedyMesher
                         anySolid = ctx.LoadGeneric(src, tx, ty, tz, sx, sy, sz);
 
                     if (anySolid && ctx.BuildFaces())
-                        ctx.Emit(pal, voxelSize, output, withCollision, tx - min.X, ty - min.Y, tz - min.Z, bakeAo);
+                        ctx.Emit(pal, voxelSize, output, withCollision, tx - min.X, ty - min.Y, tz - min.Z, bakeAo, collisionSplit);
                 }
             }
         }
@@ -465,7 +466,7 @@ internal sealed unsafe class MesherContext
     /// <summary>Merges the planes built by <see cref="BuildFaces"/> and appends the quads to <paramref name="o"/>.
     /// (ox, oy, oz) is the tile's position in voxels relative to the mesh origin. Leaves the planes empty.
     /// With <paramref name="bakeAo"/> false the merge key is the material alone and every corner is open (AO 255).</summary>
-    internal void Emit(VoxelPalette pal, float voxelSize, MeshData o, bool withCollision, int ox, int oy, int oz, bool bakeAo = true)
+    internal void Emit(VoxelPalette pal, float voxelSize, MeshData o, bool withCollision, int ox, int oy, int oz, bool bakeAo = true, int collisionSplit = 1)
     {
         uint* copy = stackalloc uint[Tile];
         o.VoxelSize = voxelSize;
@@ -493,7 +494,7 @@ internal sealed unsafe class MesherContext
                     if (withCollision)
                     {
                         for (int v = 0; v < nv; v++) copy[v] = rows[v];
-                        EmitCollisionLayer(o, d, copy, nv, plane, uo, vo, voxelSize);
+                        EmitCollisionLayer(o, d, copy, nv, plane, uo, vo, voxelSize, collisionSplit, s + no);
                     }
 
                     if (!bakeAo) KeysFlat(axis, s, rows, nv);
@@ -772,8 +773,10 @@ internal sealed unsafe class MesherContext
 
     /// <summary>Greedy merge of one layer by solidity alone, into <see cref="MeshData.CollisionTris"/>. Consumes
     /// <paramref name="rows"/> (a copy of the layer). Same winding as the render mesh.</summary>
-    private static void EmitCollisionLayer(MeshData o, int d, uint* rows, int nv, float plane, int uo, int vo, float vs)
+    private static void EmitCollisionLayer(MeshData o, int d, uint* rows, int nv, float plane, int uo, int vo, float vs, int split, int nvox)
     {
+        int cs = Tile / split;
+        int cn = Math.Min(nvox / cs, split - 1);
         int axis = d >> 1;
         bool clockwise = d == 1 || d == 2 || d == 5;
         int n = o.CollisionVertexCount;
@@ -782,6 +785,7 @@ internal sealed unsafe class MesherContext
         while (row < nv)
         {
             o.EnsureCollisionCapacity(n + MaxRowQuads * 6);
+            if (split > 1) o.EnsureCollisionCellCapacity(o.CollisionTris.Length / 6 + 1);
             int limit = o.CollisionTris.Length - MaxRowQuads * 6;
 
             fixed (Vector3* tri = o.CollisionTris)
@@ -794,10 +798,11 @@ internal sealed unsafe class MesherContext
                     {
                         int u0 = BitOperations.TrailingZeroCount(m);
                         int w = BitOperations.TrailingZeroCount(~(m >> u0)); // length of the run of ones
+                        if (split > 1) w = Math.Min(w, cs - (u0 + uo) % cs);
                         uint run = (uint)(((1UL << w) - 1) << u0);
                         m &= ~run;
                         int v1 = v0 + 1;
-                        while (v1 < nv && (rows[v1] & run) == run)
+                        while (v1 < nv && (rows[v1] & run) == run && (split == 1 || (v1 + vo) % cs != 0))
                         {
                             rows[v1] &= ~run;
                             v1++;
@@ -808,6 +813,12 @@ internal sealed unsafe class MesherContext
                         Vector3* t = tri + n;
                         if (clockwise) { t[0] = c0; t[1] = c1; t[2] = c2; t[3] = c0; t[4] = c2; t[5] = c3; }
                         else { t[0] = c0; t[1] = c2; t[2] = c1; t[3] = c0; t[4] = c3; t[5] = c2; }
+                        if (split > 1)
+                        {
+                            int cu = Math.Min((u0 + uo) / cs, split - 1), cv = Math.Min((v0 + vo) / cs, split - 1);
+                            int x = axis == 0 ? cn : cu, y = axis == 1 ? cn : axis == 0 ? cu : cv, z = axis == 2 ? cn : cv;
+                            o.CollisionQuadCells[n / 6] = (byte)(x + split * (y + split * z));
+                        }
                         n += 6;
                     }
                 }

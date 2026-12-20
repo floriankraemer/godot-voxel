@@ -13,6 +13,7 @@ All times are wall-clock times of the main thread unless a section says otherwis
 | --- | --- | --- |
 | `ApplyBudgetMs` | 4 ms | Main-thread time per frame for applying finished meshes and re-uploading render regions, after the initial pass. At least one mesh is applied per frame whatever the budget. Lower it for a smoother frame and a slower picture. |
 | `MaxCollidersPerFrame` | 2 | Chunk colliders rebuilt per frame after the initial pass, nearest the camera first. Each collider is a concave shape, which can be costly. |
+| `CollisionSubdivision` | 1 | Opt-in: `2` or `4` splits each chunk collider into 8 or 64 cells so an edit rebuilds only the changed ones. See "Collider cost". |
 | `RenderRegionShift` | 1 | Chunks per region edge as a power of two. Larger regions give fewer draw calls and bigger re-uploads after an edit. |
 | `ShaderAo` | true | Shader AO costs fragment time and video memory. It gives fewer quads, so less mesh work. See [rendering.md](rendering.md#ambient-occlusion). |
 | `MeshWorkers` | 0 (cores - 2, at least 1) | Mesh threads. More threads mesh faster and take more memory for scratch arrays. Leave some cores for the main thread and the game. |
@@ -215,6 +216,8 @@ Two hooks prove that a change does not alter what is uploaded (both internal, of
 - `--hash` prints a hash of the last surface bytes (vertex, attribute and index data, bounds, and the occupancy texture
   source) of every region after the run. Chunks are put in a canonical order in this mode, so the hash is the same on
   every run and can be compared between two builds of the library.
+- `--sub=N` sets `CollisionSubdivision`; `--rays=<path>` casts 10,000 deterministic physics rays before and after the carves and writes the hit lists to `<path>.before` / `<path>.after` for diffing.
+- `--sub=N` sets `CollisionSubdivision`; `--rays=<path>` casts 10,000 deterministic physics rays before and after the carves and writes the hit lists to `<path>.before` / `<path>.after` for diffing.
 - `--verify` compares every region upload and every worker-packed mesh with the engine's own array path and with the
   per-vertex computation, and warns on a difference.
 
@@ -229,12 +232,55 @@ the split (`VoxelKitStats.ColliderVariantTicks/ColliderShapeTicks/ColliderBodyTi
   queued rebuild). In the harness only ~3 % of results are identical (8 of ~280), so the gain is within noise; it is
   kept because it is free and exact. `--hash` now also prints a collision-vertex hash; it is the same before and after.
   The shape RID is already reused (no `BodySetShape`), and `_pending` already keeps one build per chunk per frame.
-- Rejected, off-main-thread `ShapeSetData`: PhysicsServer3D is only safe from other threads when the physics thread
+- Rejected, own worker-thread `ShapeSetData`: PhysicsServer3D is only safe from other threads when the physics thread
   model is multi-threaded (project setting, off by default); a library must not force it, and otherwise the call is
   unsafe from workers.
 - Rejected, box-compound collider: a surface chunk has ~2000 triangles; its box decomposition is in the same order
   or more, so a compound of that many Jolt shapes is not expected to be cheaper (not implemented, so not measured).
   It would also change contact normals and edges.
+
+#### Sub-chunk collision shapes (`CollisionSubdivision`, opt-in)
+
+`CollisionSubdivision = 2` (or 4) keeps one static body per chunk but gives it one concave shape per non-empty cell of
+16 (or 8) voxels. The mesher merges collision quads inside a cell only (no quad crosses a cell boundary; Core option
+`collisionSplit`, `MeshData.CollisionCellEnds`), so a carve changes only the cells it touches, and
+`ChunkColliders` compares each cell's triangle bytes with its current shape and skips unchanged cells. Shapes stay in
+chunk-local space (identity shape transform). Emptied cells are disabled on the body, not removed.
+
+Harness, 200 carves, mean of 3 runs, main-thread colliders total (of which `ShapeSetData`):
+
+| Config | r = 1 m | r = 0.3 m |
+| --- | --- | --- |
+| subdivision 1 (default) | 179.9 ms (176.4) | 87.6 ms (85.4) |
+| subdivision 2 | 158.7 ms (152.8) | 57.5 ms (54.5) |
+| subdivision 4 | 185.0 ms (171.5) | 54.2 ms (50.3) |
+
+A 1 m carve spans most 1.28 m cells of a 2.56 m chunk, so the gain is small there (-12 %); small edits gain about a third.
+Subdivision 4 does not help the large carve (more, smaller shapes cost more per triangle). Total collision triangles
+rise by ~5.7 % (686,856 vs 649,974 vertices; the extra quads come from the cell boundaries). Verified geometry:
+10,000 deterministic rays through `PhysicsDirectSpaceState3D` (`--rays=<path>`) before and after the carves hit identical
+points for subdivision 1, 2 and 4 (max difference 2e-5 m). The collision hash differs from the baseline by design
+(`c14eafae3db6972a` vs `c30e40f2b0572d69`); with subdivision 1 it is unchanged. Cell seams are coplanar and share exact
+vertices on the boundary, but a body with several concave shapes can in principle report a contact on an internal edge
+(a "ghost" normal) for a character sliding across a cell border; keep the default if you see that.
+
+#### Threaded physics (`physics/3d/run_on_separate_thread`)
+
+With the project setting on (off by default), `PhysicsServer3D` runs behind a command queue: `ShapeSetData` from the main
+thread is queued and the Jolt BVH build happens on the physics thread. Measured with an `override.cfg` containing
+`[physics]` / `3d/run_on_separate_thread=true` (not committed; VoxelKit does not change the setting):
+
+| Config | r = 1 m | r = 0.3 m |
+| --- | --- | --- |
+| subdivision 1, threaded | 3.5 ms (ShapeSetData 0.6) | 2.4 ms (0.5) |
+| subdivision 2, threaded | 6.1 ms (1.1) | 3.5 ms (0.6) |
+
+That is about 50x less main-thread collider time than the default 180 ms, so **recommended for edit-heavy games**; no
+internal worker-thread path is needed (nor added). Caveats: the physics thread now owns the cost, so a very heavy edit
+burst can lengthen the physics step; with the setting on, `PhysicsDirectSpaceState3D` is only accessible in
+`_PhysicsProcess` (elsewhere it fails with "Space state is inaccessible right now", so do not use the harness `--rays`
+option with it), and all physics callbacks and queries must follow Godot's threading rules. Subdivision adds nothing on
+top when threaded; use one or the other. New colliders reach the simulation one physics step later.
 
 ## Memory figures
 

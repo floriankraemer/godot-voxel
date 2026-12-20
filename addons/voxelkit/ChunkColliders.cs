@@ -17,12 +17,20 @@ internal sealed class ChunkColliders
         /// <summary>Triangles in chunk-local metres; only the first <see cref="Count"/> entries are valid (pooled buffer).</summary>
         public Vector3[] Faces;
         public int Count;
+        /// <summary>Opt-in sub-cell split: per-cell shapes (invalid Rid = none yet), exclusive end offset of each cell's run in Faces,
+        /// bit c of Active = shape c is enabled on the body. Null when the chunk uses one shape.</summary>
+        public Rid[]? Cells;
+        public int[]? Ends;
+        public ulong Active;
+        public int[]? Idx;
+        public int NextIdx;
     }
 
     private struct Pend
     {
         public Vector3[] Faces;
         public int Count;
+        public int[]? Ends;
     }
 
     private readonly Dictionary<Int3, Entry> _chunks = new();
@@ -80,7 +88,7 @@ internal sealed class ChunkColliders
     /// <summary>Queues new collision for a chunk (chunk-local triangles in the first <paramref name="count"/> entries of a buffer
     /// from <see cref="Rent"/>; count 0 removes the collider). Replaces any earlier queued data for the chunk.</summary>
     /// <returns>True when the chunk needed no build (empty collision, removed at once).</returns>
-    public bool Queue(Int3 chunk, Vector3[] faces, int count)
+    public bool Queue(Int3 chunk, Vector3[] faces, int count, int[]? cellEnds = null)
     {
         if (count == 0)
         {
@@ -91,6 +99,7 @@ internal sealed class ChunkColliders
         // Collision identical to what the body already has (a neighbour was re-meshed only for border AO/occupancy):
         // drop it, and any older queued rebuild it supersedes. Triangle bytes are compared exactly, so the shape is the same.
         if (_chunks.TryGetValue(chunk, out var cur) && cur.Count == count
+            && (cellEnds == null ? cur.Ends == null : cur.Ends != null && cur.Ends.AsSpan().SequenceEqual(cellEnds))
             && MemoryMarshal.AsBytes(cur.Faces.AsSpan(0, count)).SequenceEqual(MemoryMarshal.AsBytes(faces.AsSpan(0, count))))
         {
             if (_pending.Remove(chunk, out var stale)) Return(stale.Faces);
@@ -100,7 +109,7 @@ internal sealed class ChunkColliders
         }
         if (_pending.TryGetValue(chunk, out var prev)) Return(prev.Faces);
         else _orderDirty = true; // a new key is not in the sorted order yet
-        _pending[chunk] = new Pend { Faces = faces, Count = count };
+        _pending[chunk] = new Pend { Faces = faces, Count = count, Ends = cellEnds };
         return false;
     }
 
@@ -154,7 +163,7 @@ internal sealed class ChunkColliders
             var faces = _pending[best];
             _pending.Remove(best);
             long statT1 = VoxelKitStats.Now();
-            Build(best, faces.Faces, faces.Count, worldXf);
+            Build(best, faces.Faces, faces.Count, faces.Ends, worldXf);
             if (statT0 != 0)
             {
                 VoxelKitStats.ColliderPickTicks += statT1 - statT0;
@@ -189,8 +198,9 @@ internal sealed class ChunkColliders
         _orderDirty = false;
     }
 
-    private void Build(Int3 chunk, Vector3[] faces, int count, Transform3D worldXf)
+    private void Build(Int3 chunk, Vector3[] faces, int count, int[]? cellEnds, Transform3D worldXf)
     {
+        if (cellEnds != null) { BuildSplit(chunk, faces, count, cellEnds, worldXf); return; }
         // CreateFrom(Span) copies exactly [0,count) into a PackedVector3Array, so the pooled buffer may be oversized.
         // That packed array is the one unavoidable per-collider allocation (native, not GC).
         long t0 = VoxelKitStats.Now();
@@ -238,11 +248,93 @@ internal sealed class ChunkColliders
         _chunks[chunk] = e;
     }
 
+    /// <summary>Opt-in split path: one body, one shape per non-empty sub-cell (all at the body's identity shape transform,
+    /// because the faces stay in chunk-local space). A cell whose triangle bytes did not change keeps its shape untouched.</summary>
+    private void BuildSplit(Int3 chunk, Vector3[] faces, int count, int[] ends, Transform3D worldXf)
+    {
+        long t0 = VoxelKitStats.Now();
+        long shapeTicks = 0, variantTicks = 0;
+        bool exists = _chunks.TryGetValue(chunk, out var e);
+        if (!exists || e.Cells == null || e.Cells.Length != ends.Length)
+        {
+            if (exists) Remove(chunk);
+            e = default;
+            e.Cells = new Rid[ends.Length];
+            e.Idx = new int[ends.Length];
+            e.Body = PhysicsServer3D.BodyCreate();
+            PhysicsServer3D.BodySetMode(e.Body, PhysicsServer3D.BodyMode.Static);
+            PhysicsServer3D.BodySetSpace(e.Body, _space);
+            PhysicsServer3D.BodySetCollisionLayer(e.Body, _layer);
+            PhysicsServer3D.BodySetCollisionMask(e.Body, 0);
+            PhysicsServer3D.BodyAttachObjectInstanceId(e.Body, _objectId);
+        }
+        for (int c = 0; c < ends.Length; c++)
+        {
+            int s = c == 0 ? 0 : ends[c - 1], len = ends[c] - s;
+            ulong bit = 1UL << c;
+            bool active = (e.Active & bit) != 0;
+            if (len == 0)
+            {
+                if (active) { PhysicsServer3D.BodySetShapeDisabled(e.Body, e.Idx![c], true); e.Active &= ~bit; }
+                continue;
+            }
+            if (active && e.Ends != null)
+            {
+                int os = c == 0 ? 0 : e.Ends[c - 1];
+                if (e.Ends[c] - os == len
+                    && MemoryMarshal.AsBytes(e.Faces.AsSpan(os, len)).SequenceEqual(MemoryMarshal.AsBytes(faces.AsSpan(s, len))))
+                {
+                    if (VoxelKitStats.Enabled) VoxelKitStats.ColliderSkipped++;
+                    continue;
+                }
+            }
+            long a = VoxelKitStats.Now();
+            using (var packed = Variant.CreateFrom(faces.AsSpan(s, len)))
+                _shapeData["faces"] = packed;
+            long b = VoxelKitStats.Now();
+            if (!e.Cells[c].IsValid)
+            {
+                e.Cells[c] = PhysicsServer3D.ConcavePolygonShapeCreate();
+                PhysicsServer3D.ShapeSetData(e.Cells[c], _shapeData);
+                PhysicsServer3D.BodyAddShape(e.Body, e.Cells[c]);
+                e.Idx[c] = e.NextIdx++;
+            }
+            else
+            {
+                PhysicsServer3D.ShapeSetData(e.Cells[c], _shapeData);
+                if (!active) PhysicsServer3D.BodySetShapeDisabled(e.Body, e.Idx![c], false);
+            }
+            e.Active |= bit;
+            if (a != 0) { variantTicks += b - a; shapeTicks += VoxelKitStats.Since(b); }
+        }
+        long t1 = VoxelKitStats.Now();
+        PhysicsServer3D.BodySetState(e.Body, PhysicsServer3D.BodyState.Transform,
+            Variant.From(ChunkRenderer.ChunkTransform(chunk, worldXf, _voxelSize)));
+        _xf = worldXf;
+        if (t0 != 0)
+        {
+            VoxelKitStats.ColliderVariantTicks += variantTicks;
+            VoxelKitStats.ColliderShapeTicks += shapeTicks;
+            VoxelKitStats.ColliderBodyTicks += (t1 - t0 - variantTicks - shapeTicks) + VoxelKitStats.Since(t1);
+        }
+        if (e.Faces != null) Return(e.Faces);
+        e.Faces = faces;
+        e.Count = count;
+        e.Ends = ends;
+        _chunks[chunk] = e;
+    }
+
+    private static void FreeShapes(in Entry e)
+    {
+        if (e.Cells == null) { PhysicsServer3D.FreeRid(e.Shape); return; }
+        foreach (var r in e.Cells) if (r.IsValid) PhysicsServer3D.FreeRid(r);
+    }
+
     private void Remove(Int3 chunk)
     {
         if (!_chunks.Remove(chunk, out var e)) return;
         PhysicsServer3D.FreeRid(e.Body);
-        PhysicsServer3D.FreeRid(e.Shape);
+        FreeShapes(e);
         if (e.Faces != null) Return(e.Faces);
     }
 
@@ -281,7 +373,7 @@ internal sealed class ChunkColliders
         foreach (var e in _chunks.Values)
         {
             PhysicsServer3D.FreeRid(e.Body);
-            PhysicsServer3D.FreeRid(e.Shape);
+            FreeShapes(e);
         }
         _chunks.Clear();
         _pending.Clear();
