@@ -44,6 +44,13 @@ public partial class PerfHarness : Node3D
 
     public override void _Ready()
     {
+        if (OS.GetCmdlineUserArgs().Contains("--lodtest"))
+        {
+            // LOD rendering check instead of the perf run (see LodTest).
+            SetProcess(false);
+            AddChild(new LodTest());
+            return;
+        }
         foreach (var a in OS.GetCmdlineUserArgs())
         {
             if (a.StartsWith("--carves=")) _carves = int.Parse(a[9..]);

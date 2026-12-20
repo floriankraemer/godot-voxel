@@ -30,6 +30,12 @@ internal sealed class ChunkRenderer
     /// See <see cref="VoxelWorld.RenderRegionShift"/>.</summary>
     public readonly int RegionShift;
 
+    /// <summary>LOD level of the chunks this renderer shows (0 = full detail). A level-n chunk covers 2^n times the edge of a
+    /// level-0 chunk: its meshes are built at the base voxel size (as <c>ResidencyManager</c> does) and the region instances
+    /// are scaled by 2^n and placed at <c>chunk * 32 * voxelSize * 2^n</c>. Shaders work in model space, so shader AO,
+    /// per-voxel variation (one coarse cell = one model voxel) and compact vertices need no change. See docs/rendering.md.</summary>
+    public readonly int Lod;
+
     /// <summary>Chunks per region edge.</summary>
     public int RegionSize => 1 << RegionShift;
 
@@ -50,6 +56,8 @@ internal sealed class ChunkRenderer
         /// <summary>Shader-AO mode only: the page (texture array + material) and layer holding the region's occupancy; -1 until the first upload.</summary>
         public int AoPage = -1, AoLayer = -1;
         public bool Queued;
+        /// <summary>Touched inside a <see cref="BeginBatch"/> group: uploaded in the next pre-draw whatever the budget.</summary>
+        public bool Atomic;
         /// <summary>Cave culling: the region instance is switched to shadows-only (<see cref="ChunkRenderer.Culler"/> says no member chunk is visible).</summary>
         public bool Culled;
         /// <summary>The region surface (cold chunks) must be re-encoded.</summary>
@@ -86,6 +94,10 @@ internal sealed class ChunkRenderer
     private static void InstanceDelta(int d) { DebugInstances += d; if (DebugInstances > DebugMaxInstances) DebugMaxInstances = DebugInstances; }
 
     private readonly HashSet<Region> _hotRegions = new();
+    private readonly List<Region> _atomic = new();
+    private int _batchDepth;
+    private bool _visible = true, _castShadows = true;
+    private uint _layerMask = 1;
     private readonly List<ChunkMeshCopy> _one = new(1);
 
     private readonly Dictionary<Int3, ChunkMeshCopy> _chunks = new();
@@ -142,10 +154,13 @@ internal sealed class ChunkRenderer
 
     /// <param name="shaderAo">The meshes come without baked AO and with occupancy (a scheduler in shader-AO mode).</param>
     /// <param name="regionShift">Chunks per region edge as a power of two, clamped to 0..3.</param>
+    /// <param name="lod">LOD level shown (see <see cref="Lod"/>); the meshes given are always at <paramref name="voxelSize"/>.</param>
     /// <param name="compactPalette">Not null: compact vertex mode (<see cref="VoxelWorld.CompactVertices"/>), with this palette as the material table.</param>
-    public ChunkRenderer(Rid scenario, float voxelSize, bool shaderAo = false, int regionShift = 1, VoxelPalette? compactPalette = null)
+    public ChunkRenderer(Rid scenario, float voxelSize, bool shaderAo = false, int regionShift = 1, VoxelPalette? compactPalette = null, int lod = 0)
     {
         _scenario = scenario;
+        Lod = Math.Clamp(lod, 0, 24);
+        if (Lod > 0) HotChunks = false; // coarse chunks are not edited in play; re-meshes re-upload their region
         _voxelSize = voxelSize;
         _shaderAo = shaderAo;
         RegionShift = Math.Clamp(regionShift, 0, 3);
@@ -291,11 +306,73 @@ internal sealed class ChunkRenderer
     }
 
     /// <summary>Transform of a chunk's local space (origin at its low corner) given the world node's transform.</summary>
-    public static Transform3D ChunkTransform(Int3 chunk, Transform3D worldXf, float voxelSize)
+    public static Transform3D ChunkTransform(Int3 chunk, Transform3D worldXf, float voxelSize, int lod = 0)
     {
-        float edge = VoxelVolume.ChunkSize * voxelSize;
-        return worldXf * new Transform3D(Basis.Identity, new Vector3(chunk.X * edge, chunk.Y * edge, chunk.Z * edge));
+        float scale = 1 << lod;
+        float edge = VoxelVolume.ChunkSize * voxelSize * scale;
+        var basis = lod == 0 ? Basis.Identity : Basis.Identity.Scaled(new Vector3(scale, scale, scale));
+        return worldXf * new Transform3D(basis, new Vector3(chunk.X * edge, chunk.Y * edge, chunk.Z * edge));
     }
+
+    // ------------------------------------------------------------------ node-level visibility, layers, shadows
+
+    /// <summary>Whether this renderer's instances are drawn at all (every pass). Independent of cave culling, which only
+    /// switches instances to shadows-only. Applies to instances that exist now and to those created later. Default true.
+    /// Not wired into <see cref="VoxelWorld"/> (the node's own <c>Visible</c> does not reach it today).</summary>
+    internal void SetVisible(bool visible)
+    {
+        if (_visible == visible) return;
+        _visible = visible;
+        ForEachInstance((inst, culled) => RenderingServer.InstanceSetVisible(inst, visible && !(DebugCullHide && culled)));
+    }
+
+    /// <summary>Render layers (<c>VisualInstance3D.Layers</c>, one bit per layer; default 1) of every instance, present and future.</summary>
+    internal void SetLayerMask(uint mask)
+    {
+        if (_layerMask == mask) return;
+        _layerMask = mask;
+        ForEachInstance((inst, _) => RenderingServer.InstanceSetLayerMask(inst, mask));
+    }
+
+    /// <summary>Whether the instances cast shadows (default true). Cave culling still switches culled instances to
+    /// shadows-only when this is on and to off when it is not.</summary>
+    internal void SetCastShadows(bool cast)
+    {
+        if (_castShadows == cast) return;
+        _castShadows = cast;
+        ForEachInstance((inst, culled) => RenderingServer.InstanceGeometrySetCastShadowsSetting(inst, ShadowSetting(culled)));
+    }
+
+    private RenderingServer.ShadowCastingSetting ShadowSetting(bool culled) =>
+        !_castShadows ? RenderingServer.ShadowCastingSetting.Off
+        : culled && !DebugCullHide ? RenderingServer.ShadowCastingSetting.ShadowsOnly : RenderingServer.ShadowCastingSetting.On;
+
+    private void ForEachInstance(Action<Rid, bool> f)
+    {
+        foreach (var r in _regions.Values)
+        {
+            if (r.Instance.IsValid) f(r.Instance, r.Culled);
+            if (r.Hot != null)
+                foreach (var h in r.Hot.Values)
+                    if (h.Instance.IsValid) f(h.Instance, h.Culled);
+        }
+    }
+
+    /// <summary>Applies the non-default node-level settings to a new instance (default settings cost no server call).</summary>
+    private void ConfigureInstance(Rid inst)
+    {
+        if (!_visible) RenderingServer.InstanceSetVisible(inst, false);
+        if (_layerMask != 1) RenderingServer.InstanceSetLayerMask(inst, _layerMask);
+        if (!_castShadows) RenderingServer.InstanceGeometrySetCastShadowsSetting(inst, RenderingServer.ShadowCastingSetting.Off);
+    }
+
+    /// <summary>Starts a group of changes (<see cref="Apply"/>, <see cref="Remove"/>) that must reach the server in the
+    /// same frame, for example hiding a parent chunk while its children appear. Regions touched until the matching
+    /// <see cref="EndBatch"/> are uploaded in the next pre-draw whatever the frame budget. Nestable.</summary>
+    internal void BeginBatch() => _batchDepth++;
+
+    /// <summary>Ends a group started by <see cref="BeginBatch"/>.</summary>
+    internal void EndBatch() { if (_batchDepth > 0) _batchDepth--; }
 
     // ------------------------------------------------------------------ cave culling
 
@@ -349,12 +426,12 @@ internal sealed class ChunkRenderer
                 if (kv.Value.Instance.IsValid) SetCulled(kv.Value.Instance, ref kv.Value.Culled, !ChunkVisible(r, kv.Key));
     }
 
-    private static void SetCulled(Rid instance, ref bool flag, bool culled)
+    private void SetCulled(Rid instance, ref bool flag, bool culled)
     {
         if (flag == culled) return;
         flag = culled;
-        if (DebugCullHide) RenderingServer.InstanceSetVisible(instance, !culled);
-        else RenderingServer.InstanceGeometrySetCastShadowsSetting(instance, culled ? RenderingServer.ShadowCastingSetting.ShadowsOnly : RenderingServer.ShadowCastingSetting.On);
+        if (DebugCullHide) RenderingServer.InstanceSetVisible(instance, _visible && !culled);
+        else RenderingServer.InstanceGeometrySetCastShadowsSetting(instance, ShadowSetting(culled));
     }
 
     // ------------------------------------------------------------------ regions
@@ -363,6 +440,7 @@ internal sealed class ChunkRenderer
 
     private void MarkDirty(Region r)
     {
+        if (_batchDepth > 0 && !r.Atomic) { r.Atomic = true; _atomic.Add(r); }
         if (r.Queued) return;
         r.Queued = true;
         _dirty.Enqueue(r);
@@ -392,6 +470,7 @@ internal sealed class ChunkRenderer
                         if (h.Instance.IsValid) RenderingServer.InstanceSetTransform(h.Instance, RegionTransform(r));
             }
         }
+        if (_atomic.Count > 0 && _batchDepth == 0) ProcessAtomic();
         if (_dirty.Count == 0)
         {
             if (_hotRegions.Count > 0) MergeIdleHot();
@@ -423,6 +502,24 @@ internal sealed class ChunkRenderer
             VoxelKitStats.MeshServerTicks += ticks;
             VoxelKitStats.ApplyTicks += ticks;
         }
+    }
+
+    /// <summary>Uploads every region touched by a finished batch, outside the budget, so that all changes of the batch (on
+    /// this renderer) reach the server in the same frame. Entries left in the dirty queue find nothing to do later.</summary>
+    private void ProcessAtomic()
+    {
+        if (_compact != null) { if (!RegionSurfaceCompact.Calibrated) RegionSurfaceCompact.Calibrate(_voxelSize); }
+        else if (!RegionSurface.Calibrated) RegionSurface.Calibrate(_voxelSize);
+        long t0 = Stopwatch.GetTimestamp();
+        for (int i = 0; i < _atomic.Count; i++)
+        {
+            var r = _atomic[i];
+            r.Atomic = false;
+            Process(r);
+        }
+        _atomic.Clear();
+        _quietFrames = 0;
+        _applyTicksThisFrame += Stopwatch.GetTimestamp() - t0;
     }
 
     /// <summary>Merges the hot chunks that were left alone long enough back into their region (one region per frame,
@@ -495,6 +592,7 @@ internal sealed class ChunkRenderer
             {
                 h.Instance = RenderingServer.InstanceCreate2(h.Mesh, _scenario);
                 h.Culled = false;
+                ConfigureInstance(h.Instance);
                 if (_shaderAo) RenderingServer.InstanceGeometrySetShaderParameter(h.Instance, LayerParam, r.AoLayer);
                 RenderingServer.InstanceSetTransform(h.Instance, RegionTransform(r));
                 InstanceDelta(1);
@@ -580,6 +678,7 @@ internal sealed class ChunkRenderer
         {
             r.Instance = RenderingServer.InstanceCreate2(r.Mesh, _scenario);
             r.Culled = false;
+            ConfigureInstance(r.Instance);
             if (_shaderAo) RenderingServer.InstanceGeometrySetShaderParameter(r.Instance, LayerParam, r.AoLayer);
             RenderingServer.InstanceSetTransform(r.Instance, RegionTransform(r));
             InstanceDelta(1);
@@ -589,7 +688,7 @@ internal sealed class ChunkRenderer
     }
 
     private Transform3D RegionTransform(Region r)
-        => ChunkTransform(new Int3(r.Key.X * RegionSize, r.Key.Y * RegionSize, r.Key.Z * RegionSize), _xf, _voxelSize);
+        => ChunkTransform(new Int3(r.Key.X * RegionSize, r.Key.Y * RegionSize, r.Key.Z * RegionSize), _xf, _voxelSize, Lod);
 
     /// <summary>Test hook (perf harness): when not null, the hash of the last surface uploaded for every region through
     /// the direct encoding. Used to prove that two builds of the library upload the same bytes. Null in normal use.</summary>

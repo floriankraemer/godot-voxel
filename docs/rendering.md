@@ -322,6 +322,18 @@ alpha = AO), `TexUV` (emission, roughness), `TexUV2` (metallic, voxel edge), and
 Ownership: an instance taken from `MeshScheduler.TryTakeResult` belongs to the caller until it is given back with
 `MeshScheduler.Return`. A `MeshData` you create yourself is yours.
 
+## LOD rendering internals
+
+Internal (not used by `VoxelWorld`; for the streaming terrain node). `ChunkLodRenderer` keeps one `ChunkRenderer` per LOD level, created on first use, so a region only ever batches chunks of one level and each level has its own regions, materials and AO pages. A level-n chunk covers 2^n times the edge of a level-0 chunk. The meshes are the ones the residency manager produces: chunk-local at the *base* voxel size. The level's renderer scales its region instances by 2^n (`ChunkRenderer.ChunkTransform(chunk, xf, voxelSize, lod)`) and places region R at `R * regionChunks * 32 * voxelSize * 2^n`. Chunk coordinates are in units of the chunk's own level.
+
+Why a transform scale rather than a coarser voxel size: the shaders work in model space. Shader AO (`shader_ao`), the per-voxel hash variation (`hash13` on the cell), compact vertices and the `voxel_size` uniform all see one coarse cell as one model-space voxel, so they run unchanged at every level (variation is per coarse cell, AO is computed from the level's own occupancy). Scale is a power of two, so positions stay exact. Normals stay unit length (uniform scale). Level 0 builds the same transform as before; `--hash` output of `VoxelWorld` is byte-identical.
+
+Events: `Show(chunk, lod, mesh)` (replaces a shown chunk), `Hide(chunk, lod)` / `Remove` (the mesh is dropped; show it again with a new mesh), `ApplyEvents(residency.Events)`. Changes inside `BeginBatch`/`EndBatch` (which `ApplyEvents` does unless `atomic: false`) mark their regions *atomic*: the next `FramePreDraw` of every level uploads them outside the per-frame budget, so a parent chunk disappears in the same frame as its 8 children appear. The cost is that a large burst (initial load) is not spread over frames; pass `atomic: false` for those. Regions default to 2^3 chunks on level 0 and 4^3 above (tunable per level in the constructor). Hot chunks are off above level 0.
+
+Node-level hooks on `ChunkRenderer` / `ChunkLodRenderer`: `SetVisible(bool)` (`InstanceSetVisible`, all instances, present and created later; independent of cave culling, which only toggles shadows-only), `SetLayerMask(uint)` (`InstanceSetLayerMask`), `SetCastShadows(lod, bool)` / `SetCastShadowsFrom(lod, bool)` (default on for every level). Defaults make no extra server calls. `VoxelWorld` does not call them yet; wiring is `_renderer.SetVisible(Visible)` and `_renderer.SetLayerMask(Layers)`.
+
+Check: `run-perf.sh 1 --lodtest [--ao=0] [--compact=1] [--cam=x,y,z,lx,ly,lz] --screenshot=out/lod` renders one 256 x 256 voxel `HeightmapGenerator` patch at levels 0 to 3 side by side (24 m apart) and also tests visibility and layer hooks (`.hidden`, `.layer` and `.shown` shots; `.shown` equals `.lod`).
+
 ## Notes
 
 - Shader-AO region materials follow `SharedMaterial`'s `variation` and `ao_albedo` live (see above).
