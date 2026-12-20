@@ -60,6 +60,10 @@ internal static class Program
 
         Section(["Generator LOD 0, 1 thread", "Generator LOD 0, all cores", "Generator uniform fraction (16x4x16), LOD 0"], Generator);
 
+        Section(["Sparse install, packed", "Sparse install, plain arrays", "Sparse decode (packed -> array)", "Sparse Get", "Sparse Set (edit, decoded chunk)",
+                 "Sparse memory per chunk, plain", "Sparse memory per chunk, packed", "Sparse memory, 4600 chunks, plain", "Sparse memory, 4600 chunks, packed at rest",
+                 "Sparse memory, 4600 chunks, packed + decoded", "Mesh throughput, VoxelVolume (same data)", "Mesh throughput, SparseVolume cold", "Mesh throughput, SparseVolume warm"], SparseStore);
+
         Report.PrintTable(Rows, Console.Out);
         var (pass, fail, skipped, info) = Report.Count(Rows);
         Console.WriteLine();
@@ -356,10 +360,11 @@ internal static class Program
     }
 
     /// <summary>Meshes every given chunk through a fresh <see cref="MeshScheduler"/> and returns the wall time in seconds.</summary>
-    private static double MeshPass(VoxelVolume vol, Int3[] chunks, int workers, out long vertices, out long triangles, bool connectivity = false)
+    private static double MeshPass(IChunkSource vol, Int3[] chunks, int workers, out long vertices, out long triangles, bool connectivity = false)
     {
         long verts = 0, tris = 0;
-        using var sched = new MeshScheduler(vol, _pal, BenchScene.VoxelSize, workers) { Connectivity = connectivity };
+        using var sched = vol is VoxelVolume vv ? new MeshScheduler(vv, _pal, BenchScene.VoxelSize, workers) : new MeshScheduler(vol, _pal, BenchScene.VoxelSize, workers);
+        sched.Connectivity = connectivity;
         var guard = Stopwatch.StartNew();
         var sw = Stopwatch.StartNew();
         foreach (var c in chunks) sched.Request(c, 0);
@@ -676,6 +681,174 @@ internal static class Program
             { total++; if (gen.TryGetUniform(new Int3(x, y, z), lod, out _)) hit++; }
             rows.Add(BenchRow.Info($"Generator uniform fraction (16x4x16), LOD {lod}", "%", 100.0 * hit / total, $"{hit}/{total} chunks"));
         }
+    }
+
+    // ---------------------------------------------------------------- sparse store
+
+    private static void SparseStore(List<BenchRow> rows)
+    {
+        var gen = new HeightmapGenerator { Seed = 1, BaseHeight = 64, Amplitude = 48, Frequency = 1f / 256f };
+        // ~4600 chunks over four levels of detail: the surface slab of a 24 x 24 column patch per level.
+        var data = new List<(int lod, Int3 c, byte[]? d, byte uni)>();
+        for (int lod = 0; lod <= 3; lod++)
+        {
+            int ny = Math.Max(1, 4 >> lod);
+            for (int z = -12; z < 12; z++) for (int y = 0; y < ny; y++) for (int x = -12; x < 12; x++)
+            {
+                var c = new Int3(x, y, z);
+                if (gen.TryGetUniform(c, lod, out byte u)) { data.Add((lod, c, null, u)); continue; }
+                var b = new byte[VoxelVolume.ChunkVolume];
+                gen.Generate(c, lod, b);
+                data.Add((lod, c, b, 0));
+            }
+        }
+        var heavy = data.Where(e => e.d != null).ToList();
+
+        SparseVolume Fill(bool packed)
+        {
+            var sv = new SparseVolume(MissingNeighbor.Air, packed);
+            foreach (var e in data)
+            {
+                var c = e.c + new Int3(e.lod * 1000, 0, 0); // one store holds all levels here, only to measure
+                if (e.d != null) sv.InstallChunk(c, e.d); else sv.InstallUniform(c, e.uni);
+            }
+            return sv;
+        }
+
+        foreach (bool packed in new[] { true, false })
+        {
+            double best = double.MaxValue;
+            for (int rep = 0; rep < 5; rep++)
+            {
+                var sv = new SparseVolume(MissingNeighbor.Air, packed);
+                var sw = Stopwatch.StartNew();
+                foreach (var e in heavy) sv.InstallChunk(e.c + new Int3(e.lod * 1000, 0, 0), e.d!);
+                best = Math.Min(best, sw.Elapsed.TotalMilliseconds * 1000 / heavy.Count);
+            }
+            rows.Add(BenchRow.Info(packed ? "Sparse install, packed" : "Sparse install, plain arrays", "us/chunk", best, $"{heavy.Count} generated chunks, about a quarter collapse to uniform (min of 5)"));
+        }
+
+        // memory, measured by the GC (includes slots, payload objects, table)
+        long Mem(Func<SparseVolume> make, out SparseVolume keep)
+        {
+            GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+            long before = GC.GetTotalMemory(true);
+            keep = make();
+            GC.Collect();
+            return GC.GetTotalMemory(true) - before;
+        }
+        long plain = Mem(() => Fill(false), out var svPlain);
+        long packedAtRest = Mem(() => Fill(true), out var svPacked);
+        var st = svPacked.GetStats();
+        rows.Add(BenchRow.Info("Sparse memory, 4600 chunks, plain", "MB", plain / 1048576.0, $"{svPlain.GetStats().Resident} resident, {svPlain.GetStats().Uniform} uniform"));
+        rows.Add(BenchRow.Info("Sparse memory, 4600 chunks, packed at rest", "MB", packedAtRest / 1048576.0, $"{st.PackedOnly} packed, {st.Uniform} uniform, payload {st.PayloadBytes / 1048576.0:0.0} MB"));
+        double nonUniform = st.PackedOnly; // chunks that stayed non-uniform after install
+        rows.Add(BenchRow.Info("Sparse memory per chunk, plain", "KB", plain / nonUniform / 1024, "KB per non-uniform chunk (uniform chunks cost about 0.1 KB each)"));
+        rows.Add(BenchRow.Info("Sparse memory per chunk, packed", "KB", packedAtRest / nonUniform / 1024, $"mean bytes by width: {Widths(heavy.Select(e => e.d!).Where(d => d.AsSpan().IndexOfAnyExcept(d[0]) >= 0))}"));
+
+        // decode cost: drop every decoded array, then read each chunk once (the first read decodes)
+        var decodeUs = new List<double>();
+        for (int rep = 0; rep < 7; rep++)
+        {
+            svPacked.TrimDecoded(-1);
+            var sw = Stopwatch.StartNew();
+            foreach (var e in heavy) svPacked.ChunkRaw(e.c + new Int3(e.lod * 1000, 0, 0), out _, out _);
+            decodeUs.Add(sw.Elapsed.TotalMilliseconds * 1000 / heavy.Count);
+        }
+        rows.Add(BenchRow.Info("Sparse decode (packed -> array)", "us/chunk", Median(decodeUs), "includes the 32 KB allocation"));
+        var all = svPacked.GetStats();
+        rows.Add(BenchRow.Info("Sparse memory, 4600 chunks, packed + decoded", "MB", (packedAtRest + (long)all.Decoded * VoxelVolume.ChunkVolume) / 1048576.0, $"{all.Decoded} decoded arrays on top (every chunk meshed once)"));
+
+        // Get / Set
+        var rng = new Random(9);
+        var pts = new (int x, int y, int z)[4096];
+        for (int i = 0; i < pts.Length; i++)
+        {
+            var e = heavy[rng.Next(heavy.Count)];
+            var c = e.c + new Int3(e.lod * 1000, 0, 0);
+            pts[i] = (c.X * 32 + rng.Next(32), c.Y * 32 + rng.Next(32), c.Z * 32 + rng.Next(32));
+        }
+        double GetNs(SparseVolume sv)
+        {
+            long acc = 0;
+            for (int w = 0; w < 200; w++) foreach (var p in pts) acc += sv.Get(p.x, p.y, p.z);
+            var sw = Stopwatch.StartNew();
+            for (int w = 0; w < 1000; w++) foreach (var p in pts) acc += sv.Get(p.x, p.y, p.z);
+            double ns = sw.Elapsed.TotalMilliseconds * 1e6 / (1000.0 * pts.Length);
+            GC.KeepAlive(acc);
+            return ns;
+        }
+        rows.Add(BenchRow.Info("Sparse Get", "ns", GetNs(svPlain), $"decoded/plain arrays; packed chunks without array: {GetNs(PackedOnly(svPacked, data)):0.0} ns; VoxelVolume reference {VolumeGetNs(pts):0.0} ns"));
+        double setNs;
+        {
+            byte v = 20;
+            foreach (var p in pts) svPlain.Set(p.x, p.y, p.z, v); // warm
+            var sw = Stopwatch.StartNew();
+            for (int w = 0; w < 200; w++) { v = (byte)(21 + (w & 1)); foreach (var p in pts) svPlain.Set(p.x, p.y, p.z, v); }
+            setNs = sw.Elapsed.TotalMilliseconds * 1e6 / (200.0 * pts.Length);
+        }
+        rows.Add(BenchRow.Info("Sparse Set (edit, decoded chunk)", "ns", setNs, "interior and border voxels mixed"));
+
+        // mesh throughput over the same data: LOD 0 patch as VoxelVolume (shifted to 0..23) and as SparseVolume
+        var lod0 = data.Where(e => e.lod == 0).ToList();
+        var vol = new VoxelVolume(new Int3(24, 4, 24));
+        var sparse = new SparseVolume();
+        var shift = new Int3(12, 0, 12);
+        foreach (var e in lod0)
+        {
+            var vc = e.c + shift;
+            if (e.d != null) { vol.WriteChunk(vc, e.d); sparse.InstallChunk(vc, e.d); }
+            else { vol.FillChunk(vc, e.uni); sparse.InstallUniform(vc, e.uni); }
+        }
+        vol.ClearDirty();
+        var mesh = lod0.Where(e => e.d != null || e.uni != 0).Select(e => e.c + shift).ToArray();
+        int workers = Environment.ProcessorCount;
+        double Best(IChunkSource src, bool cold)
+        {
+            double best = double.MaxValue;
+            for (int rep = 0; rep < 5; rep++)
+            {
+                if (cold && src is SparseVolume sv) sv.TrimDecoded(-1);
+                best = Math.Min(best, MeshPass(src, mesh, workers, out _, out _));
+            }
+            return mesh.Length / best;
+        }
+        rows.Add(BenchRow.Info("Mesh throughput, VoxelVolume (same data)", "chunks/s", Best(vol, false), $"{mesh.Length} chunks, {workers} workers"));
+        rows.Add(BenchRow.Info("Mesh throughput, SparseVolume cold", "chunks/s", Best(sparse, true), "decoded arrays dropped before every pass"));
+        rows.Add(BenchRow.Info("Mesh throughput, SparseVolume warm", "chunks/s", Best(sparse, false), "arrays already decoded"));
+    }
+
+    private static SparseVolume PackedOnly(SparseVolume sv, List<(int lod, Int3 c, byte[]? d, byte uni)> data)
+    {
+        sv.TrimDecoded(-1);
+        return sv;
+    }
+
+    private static double VolumeGetNs((int x, int y, int z)[] pts)
+    {
+        var v = new VoxelVolume(new Int3(2, 2, 2));
+        for (int i = 0; i < 3000; i++) v.Set(i % 64, (i * 7) % 64, (i * 13) % 64, (byte)(1 + i % 3));
+        long acc = 0;
+        var sw = Stopwatch.StartNew();
+        for (int w = 0; w < 1000; w++) foreach (var p in pts) acc += v.Get(p.x & 63, p.y & 63, p.z & 63);
+        GC.KeepAlive(acc);
+        return sw.Elapsed.TotalMilliseconds * 1e6 / (1000.0 * pts.Length);
+    }
+
+    private static string Widths(IEnumerable<byte[]> chunks)
+    {
+        var counts = new int[5];
+        long[] bytes = new long[5];
+        foreach (var d in chunks)
+        {
+            var seen = new HashSet<byte>();
+            foreach (var b in d) { seen.Add(b); if (seen.Count > 16) break; }
+            int k = seen.Count <= 2 ? 1 : seen.Count <= 4 ? 2 : seen.Count <= 16 ? 3 : 4;
+            counts[k]++;
+            bytes[k] += k == 4 ? 32768 : 16 + 32768 * (k == 1 ? 1 : k == 2 ? 2 : 4) / 8;
+        }
+        string[] names = ["", "1-bit", "2-bit", "4-bit", "8-bit"];
+        return string.Join(", ", Enumerable.Range(1, 4).Where(k => counts[k] > 0).Select(k => $"{names[k]} x{counts[k]}"));
     }
 
     private static void EditThroughput(List<BenchRow> rows)
