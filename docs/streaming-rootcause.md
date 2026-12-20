@@ -212,6 +212,11 @@ residency update, most of which is not attributed, at 2.17 and 0.65 ms.
 
 Residency phases, optimized, 50 m/s: Layout 0.20 / 0.66, Display 0.16 / 0.68, Evict 0.10 / 0.48, Install 0.10 / 0.21,
 MeshRequest 0.10 / 0.22. The two last rows meet the p99 target and are at the max target, with no other change.
+Conditions: the optimized-build runs (this table and the optimized rows of section 5) were taken while another Godot game
+was running on the machine; the Debug baseline was not. Two Debug control runs under the same load gave 5.45 / 11.84 /
+27.03 and 5.68 / 12.71 / 37.03 against the quiet 5.38 / 12.02 / 30.69, so the load adds 1 to 6 % and the optimized figures
+are, if anything, slightly high. They were not repeated on a quiet machine.
+
 (One optimized seams-off run was discarded: the window was not throttled for part of it, it rendered 3 106 frames
 instead of 1 800 and its per-frame figures are diluted. Every other run here has 1 798 to 1 802 frames; check the frame
 count before comparing runs.)
@@ -400,6 +405,7 @@ All Debug unless stated; node avg / p99 / max.
 | `minlevel1` | 50 m/s | 2.83 / 7.48 / 14.11 |
 | `minlevel4` | 300 m/s, 2 runs | 2.15 / 7.11 / 11.80, 2.15 / 6.92 / 9.49 |
 | `minlevel2,openmissing` | 50 m/s | 1.30 / 5.41 / 10.87 |
+| (none), other game running | seams on 50 m/s, 2 control runs | 5.45 / 11.84 / 27.03, 5.68 / 12.71 / 37.03 |
 | optimized build | seams on 50 m/s, 2 runs | 3.73 / 7.78 / 31.14, 3.67 / 7.19 / 28.93 |
 | optimized build | seams off 50 m/s; seams on 300 m/s; seams off 300 m/s | 2.50 / 5.09 / 40.54; 3.37 / 7.97 / 14.50; 2.65 / 6.01 / 11.10 |
 | optimized, `minlevel2` | 50 m/s | 0.61 / 3.20 / 8.18 |
