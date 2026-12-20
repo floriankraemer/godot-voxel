@@ -232,11 +232,18 @@ public sealed class ChunkRegionStore : IDisposable
 
     private string PathFor(Int3 k) => System.IO.Path.Combine(_dir, $"r.{k.X}.{k.Y}.{k.Z}.vkr");
 
+    private readonly HashSet<Int3> _absent = [];      // regions known to have no file (under _gate); only this store writes the directory
+
     private Region? GetRegion(Int3 key, bool create)
     {
         if (_open.TryGetValue(key, out var r)) { r.Tick = ++_tick; return r; }
         string path = PathFor(key);
-        if (!create && !File.Exists(path)) return null;
+        if (!create)
+        {
+            if (_absent.Contains(key)) return null;      // lookups of unsaved chunks must not hit the file system every time
+            if (!File.Exists(path)) { _absent.Add(key); return null; }
+        }
+        else _absent.Remove(key);
         r = OpenRegion(key, path, create);
         if (r == null) return null;
         r.Tick = ++_tick;

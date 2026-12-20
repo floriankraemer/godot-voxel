@@ -144,6 +144,20 @@ public sealed class ResidencyOptions
     /// <summary>Time each phase of <see cref="ResidencyManager.Update"/> (see <see cref="ResidencyManager.PhaseTicks"/>). Default false; costs a few timer reads per Update.</summary>
     public bool ProfilePhases { get; init; }
 
+    /// <summary>Optional persistence (the manager does not dispose it). Null (default): edits are not saved. With a store, an edited
+    /// LOD-0 chunk is written when it is evicted and read back instead of generated when it is requested again (saved data wins over
+    /// the generator); see "Editing and persistence" in docs/streaming.md. All store access runs on one IO thread.</summary>
+    public ChunkRegionStore? Store { get; init; }
+    /// <summary>Executor for store jobs (saves and existence checks). Must run jobs one at a time in order (the default is one thread).
+    /// Null: a private single-thread <see cref="GenerationWorkers"/>. Not disposed by the manager when given.</summary>
+    public IGenerationExecutor? IoExecutor { get; init; }
+    /// <summary>With a <see cref="Store"/>: also save re-derived (coarse) chunks, keyed by level, so edits stay visible in far levels
+    /// after their children are evicted (default true). Costs one existence check per requested coarse chunk.</summary>
+    public bool PersistCoarseLevels { get; init; } = true;
+    /// <summary>Compute each LOD-0 chunk's face connectivity while meshing (see <see cref="ResidencyManager.Connectivity"/>, for
+    /// <see cref="CaveCullerWindow"/>). Costs one flood fill per mesh. Default false.</summary>
+    public bool Connectivity { get; init; }
+
     /// <summary>Test hook: return false to hold a finished mesh back (it is offered again next Update).</summary>
     internal Func<int, Int3, bool>? AcceptMeshHook { get; init; }
 }
@@ -217,7 +231,7 @@ public sealed class ResidencyStats
 /// <see cref="NotifyEdited"/>: resident ancestors are re-derived lazily with <see cref="LodDownsample"/> (a parent cell is
 /// solid when at least 2 of its 8 child cells are, material = most common solid child material), octants without a
 /// resident child keep their generator data. An ancestor that is not resident is generated fresh later and does not
-/// see the edit until the persistence layer supplies saved children (not part of this class yet).</para>
+/// see the edit unless a <see cref="ResidencyOptions.Store"/> supplies the saved (coarse cache) chunk, see docs/streaming.md "Editing and persistence".</para>
 /// </summary>
 public sealed class ResidencyManager : IDisposable
 {
@@ -238,6 +252,10 @@ public sealed class ResidencyManager : IDisposable
         public bool Waiting;        // Installed, queued behind neighbours that are still arriving
         public float InstalledAt;
         public bool Pooled;         // sitting in the record pool (no longer in any table; stale queue entries may still name it)
+        public bool Edited;         // changed since it was generated or loaded: saved when evicted (with a store)
+        public byte Saved;          // store lookup: 0 not asked, 1 asked, 2 not in the store, 3 in the store (load it instead of generating)
+        public ushort Conn = ChunkConnectivity.AllConnected;   // LOD 0: from the last mesh (ResidencyOptions.Connectivity)
+        public bool HasConn;
     }
 
     private struct Entry { public Rec R; public int Gen; public double Key; }
@@ -291,6 +309,17 @@ public sealed class ResidencyManager : IDisposable
     private readonly MeshScheduler _sched;
     private readonly IGenerationExecutor _exec;
     private readonly bool _ownsExec;
+    private readonly VoxelPalette _pal;
+    private readonly ChunkRegionStore? _store;
+    private readonly IGenerationExecutor? _io;
+    private readonly bool _ownsIo;
+    private readonly Stack<byte[]> _ioBufs = new();        // 32 KB copies handed to save jobs (lock)
+    private readonly Stack<SaveJob> _saveJobs = new();     // (lock)
+    private readonly Stack<CheckJob> _checkJobs = new();   // main thread only
+    private readonly MultiProducerQueue<CheckJob> _checkDone = new();
+    private readonly List<Entry> _checkQ = [];
+    private int _saveInFlight, _checksInFlight, _ioFaultReported;
+    private int _connRevision;
     private readonly Dictionary<Int3, Rec>[] _recs;
     private readonly MultiProducerQueue<GenDone> _done = new();
     private readonly Stack<byte[]> _bufPool = new();      // generator scratch buffers (lock)
@@ -340,6 +369,7 @@ public sealed class ResidencyManager : IDisposable
         public Rec R = null!;
         public int Gen, Lod;
         public Int3 C;
+        public bool Saved;      // the store has this chunk: load it instead of generating
 
         public GenJob(ResidencyManager m) { _m = m; Run = Execute; }
 
@@ -350,7 +380,15 @@ public sealed class ResidencyManager : IDisposable
             lock (m._bufPool) m._bufPool.TryPop(out buf);
             buf ??= new byte[VoxelVolume.ChunkVolume];
             long a0 = StreamingAllocProbe.Begin();
-            try { m._gen.Generate(C, Lod, buf); }
+            try
+            {
+                bool loaded = false;
+                if (Saved)
+                {
+                    try { loaded = m._store!.TryLoad(StoreKey(Lod, C), buf); } catch (Exception) { loaded = false; }      // unreadable: regenerate
+                }
+                if (!loaded) m._gen.Generate(C, Lod, buf);
+            }
             catch (Exception e)
             {
                 if (Interlocked.Exchange(ref m._faultReported, 1) == 0)
@@ -408,6 +446,14 @@ public sealed class ResidencyManager : IDisposable
         _sched = new MeshScheduler(_src, palette, _o.VoxelSize, _o.MeshWorkers);
         _exec = _o.Executor ?? new GenerationWorkers(_o.GenerationWorkers);
         _ownsExec = _o.Executor == null;
+        _pal = palette;
+        _store = _o.Store;
+        _sched.Connectivity = _o.Connectivity;
+        if (_store != null)
+        {
+            _io = _o.IoExecutor ?? new GenerationWorkers(1);
+            _ownsIo = _o.IoExecutor == null;
+        }
     }
 
     /// <summary>The layout (read-only use: queries and centres).</summary>
@@ -439,7 +485,8 @@ public sealed class ResidencyManager : IDisposable
     public bool Settled =>
         _requestedCount == 0 && _inFlight == 0 && _meshPendingCount == 0 && _obsolete.Count == 0 && _pendingShow.Count == 0 &&
         _stale.Count == 0 && !_displayDirty && _needMesh.Count == 0 && _held.Count == 0 && _done.IsEmpty && _sched.Pending == 0 && !HasDirty() &&
-        _lvPending == 0 && _evictQ.Count == 0 && _waiting.Count == 0 && _rdActive.Count == 0 && _rdDone.IsEmpty;
+        _lvPending == 0 && _evictQ.Count == 0 && _waiting.Count == 0 && _rdActive.Count == 0 && _rdDone.IsEmpty &&
+        _checkQ.Count == 0 && _checksInFlight == 0 && Volatile.Read(ref _saveInFlight) == 0 && _checkDone.IsEmpty;
 
     private bool HasDirty()
     {
@@ -482,15 +529,229 @@ public sealed class ResidencyManager : IDisposable
 
     /// <summary>
     /// Marks the ancestors (levels 1 and up) of an edited level-0 chunk stale. Resident ancestors are re-derived from
-    /// their resident children during the next Updates (<see cref="ResidencyOptions.MaxRederivePerUpdate"/> per call).
+    /// their resident children during the next Updates (<see cref="ResidencyOptions.MaxRederivePerUpdate"/> per call), and the chunk
+    /// itself is marked edited: with a <see cref="ResidencyOptions.Store"/> it is saved when evicted.
     /// </summary>
     public void NotifyEdited(Int3 lod0Chunk)
     {
+        if (_recs[0].TryGetValue(lod0Chunk, out Rec? er) && er.State >= ResidencyState.Installed && er.State != ResidencyState.Evicting) er.Edited = true;
         Int3 c = lod0Chunk;
         for (int n = 1; n < _levels; n++)
         {
             c = ClipmapLayout.Parent(c);
             _stale.Add(new ChunkKey(n, c));
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------ editing and persistence
+
+    private bool UsesStore(int lod) => _store != null && (lod == 0 || _o.PersistCoarseLevels);
+
+    /// <summary>Key of a chunk in the region store: the chunk itself at level 0, <c>(x, y + lod * 2^24, z)</c> above it.</summary>
+    private static Int3 StoreKey(int lod, Int3 c) => lod == 0 ? c : LodChunkSource.Key(lod, c);
+
+    /// <summary>Saves and existence checks handed to the IO thread and not finished yet (0 without a <see cref="ResidencyOptions.Store"/>).</summary>
+    public int PendingIo => Volatile.Read(ref _saveInFlight) + _checksInFlight;
+
+    /// <summary>
+    /// Carves a sphere out of the LOD-0 terrain (voxel units of level 0, see <see cref="VoxelEdit.CarveSphere"/>) and records the
+    /// chunks it changed as edited: they are remeshed, their coarser ancestors are re-derived, and with a
+    /// <see cref="ResidencyOptions.Store"/> they are saved when evicted. Chunks that are not resident are not touched (nothing is
+    /// removed there). Negative and far coordinates work. Main thread only.
+    /// </summary>
+    public EditResult CarveSphere(Vector3 centerVoxels, float radiusVoxels, byte power) =>
+        ApplyEdit(v => VoxelEdit.CarveSphere(v, _pal, centerVoxels, radiusVoxels, power));
+
+    /// <summary>As <see cref="CarveSphere"/> for a capsule (see <see cref="VoxelEdit.CarveCapsule"/>).</summary>
+    public EditResult CarveCapsule(Vector3 a, Vector3 b, float radiusVoxels, byte power) =>
+        ApplyEdit(v => VoxelEdit.CarveCapsule(v, _pal, a, b, radiusVoxels, power));
+
+    /// <summary>
+    /// Runs your edit (any <see cref="VoxelEdit"/> or <see cref="Stamps"/> call) on the LOD-0 store, whose bounds are the resident
+    /// chunks (<see cref="IVoxelBounds"/>), then marks the chunks in the returned box as edited (<see cref="MarkEdited(EditResult)"/>).
+    /// Main thread only.
+    /// </summary>
+    public EditResult ApplyEdit(Func<SparseVolume, EditResult> edit)
+    {
+        ArgumentNullException.ThrowIfNull(edit);
+        EditResult r = edit(_vols[0]);
+        MarkEdited(r);
+        return r;
+    }
+
+    /// <summary>Marks the chunks of an edit's box edited (see <see cref="MarkEdited(Int3, Int3)"/>). Does nothing when nothing was removed.</summary>
+    public void MarkEdited(EditResult result)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+        if (result.Any) MarkEdited(result.Min, result.Max);
+    }
+
+    /// <summary>
+    /// Records that voxels in the inclusive LOD-0 voxel box were written through <see cref="Volume"/>(0): each resident chunk in it
+    /// is saved when evicted (with a store) and its ancestors are re-derived (<see cref="NotifyEdited"/>).
+    /// </summary>
+    public void MarkEdited(Int3 minVoxel, Int3 maxVoxelInclusive)
+    {
+        Int3 a = Int3.Min(minVoxel, maxVoxelInclusive), b = Int3.Max(minVoxel, maxVoxelInclusive);
+        for (int z = a.Z >> 5; z <= b.Z >> 5; z++)
+            for (int y = a.Y >> 5; y <= b.Y >> 5; y++)
+                for (int x = a.X >> 5; x <= b.X >> 5; x++)
+                    NotifyEdited(new Int3(x, y, z));
+    }
+
+    /// <summary>
+    /// <see cref="Islands.DetachFloatingSparse"/> on the LOD-0 store with the streaming anchor rule (a voxel next to a chunk that is not
+    /// resident counts as anchored), then marks the chunks the islands were cut from as edited. Main thread only.
+    /// </summary>
+    public List<VoxelIsland> DetachFloating(Int3 editMin, Int3 editMax, int maxVoxels = 20000, int anchorY = int.MinValue, IslandAnchorRule? anchorRule = null)
+    {
+        List<VoxelIsland> islands = Islands.DetachFloatingSparse(_vols[0], _pal, editMin, editMax, maxVoxels, anchorY, anchorRule);
+        foreach (VoxelIsland i in islands)
+            MarkEdited(i.Origin, i.Origin + i.Grid.Size - Int3.One);
+        return islands;
+    }
+
+    /// <summary>Face connectivity of a LOD-0 chunk for <see cref="CaveCullerWindow"/>: from its last mesh when
+    /// <see cref="ResidencyOptions.Connectivity"/> is on; <see cref="ChunkConnectivity.AllConnected"/> (conservative) for chunks that are
+    /// empty, not meshed yet or not resident.</summary>
+    public ushort Connectivity(Int3 lod0Chunk) =>
+        _recs[0].TryGetValue(lod0Chunk, out Rec? r) && r.HasConn && r.State >= ResidencyState.Installed && r.State != ResidencyState.Evicting && !r.Air
+            ? r.Conn : ChunkConnectivity.AllConnected;
+
+    /// <summary>Counts every change of a LOD-0 chunk's connectivity (a new mesh with another value): rebuild the cave culling when it moves.</summary>
+    public int ConnectivityRevision => _connRevision;
+
+    /// <summary>
+    /// Saves every edited resident chunk (levels with persistence) and waits until the IO thread has written everything, then flushes the
+    /// store to disk. Call it before quitting or at a save point; <see cref="Dispose"/> calls it too. Blocks the caller for the writes.
+    /// Does nothing without a <see cref="ResidencyOptions.Store"/>.
+    /// </summary>
+    public void Flush()
+    {
+        if (_store == null) return;
+        for (int n = 0; n < _levels; n++)
+            if (UsesStore(n))
+                foreach (Rec r in _recs[n].Values)
+                    if (r.Edited && r.State >= ResidencyState.Installed && r.State != ResidencyState.Evicting) SaveRec(r);
+        var sw = new SpinWait();
+        while (Volatile.Read(ref _saveInFlight) > 0) sw.SpinOnce();
+        try { _store.Flush(); } catch (Exception e) { ReportIoFault(e); }
+    }
+
+    private void ReportIoFault(Exception e)
+    {
+        if (Interlocked.Exchange(ref _ioFaultReported, 1) == 0)
+            Console.Error.WriteLine($"VoxelKit: saving to the chunk store failed; edits may be lost. {e}");
+    }
+
+    /// <summary>Copies a resident edited chunk and hands the copy to the IO thread. The copy is private to the job, so the chunk may be
+    /// evicted, its buffers recycled or edited again right after.</summary>
+    private void SaveRec(Rec r)
+    {
+        byte[]? buf;
+        lock (_ioBufs) _ioBufs.TryPop(out buf);
+        buf ??= new byte[VoxelVolume.ChunkVolume];
+        if (!_vols[r.Lod].ReadChunk(r.C, buf))
+        {
+            lock (_ioBufs) _ioBufs.Push(buf);
+            return;
+        }
+        r.Edited = false;
+        SaveJob? job;
+        lock (_saveJobs) _saveJobs.TryPop(out job);
+        job ??= new SaveJob(this);
+        job.Key = StoreKey(r.Lod, r.C);
+        job.Buf = buf;
+        Interlocked.Increment(ref _saveInFlight);
+        _io!.Post(job.Run);
+    }
+
+    /// <summary>One save, pooled with its delegate.</summary>
+    private sealed class SaveJob
+    {
+        private readonly ResidencyManager _m;
+        public readonly Action Run;
+        public Int3 Key;
+        public byte[] Buf = null!;
+
+        public SaveJob(ResidencyManager m) { _m = m; Run = Execute; }
+
+        private void Execute()
+        {
+            ResidencyManager m = _m;
+            try { m._store!.Save(Key, Buf); }
+            catch (Exception e) { m.ReportIoFault(e); }
+            byte[] b = Buf;
+            Buf = null!;
+            lock (m._ioBufs) m._ioBufs.Push(b);
+            lock (m._saveJobs) m._saveJobs.Push(this);
+            Interlocked.Decrement(ref m._saveInFlight);
+        }
+    }
+
+    private const int CheckBatch = 256;
+
+    /// <summary>A batch of "is this chunk in the store" questions for requested chunks. Pooled with its delegate and arrays.</summary>
+    private sealed class CheckJob
+    {
+        private readonly ResidencyManager _m;
+        public readonly Action Run;
+        public readonly Entry[] E = new Entry[CheckBatch];
+        public readonly Int3[] K = new Int3[CheckBatch];
+        public readonly bool[] Present = new bool[CheckBatch];
+        public int N;
+
+        public CheckJob(ResidencyManager m) { _m = m; Run = Execute; }
+
+        private void Execute()
+        {
+            ResidencyManager m = _m;
+            try { for (int i = 0; i < N; i++) Present[i] = m._store!.Contains(K[i]); }
+            catch (Exception) { Array.Clear(Present, 0, N); }
+            m._checkDone.Enqueue(this);
+        }
+    }
+
+    /// <summary>Posts the chunks gathered by the uniform stage that must be looked up in the store first.</summary>
+    private void FlushChecks()
+    {
+        int i = 0;
+        while (i < _checkQ.Count)
+        {
+            CheckJob job = _checkJobs.Count > 0 ? _checkJobs.Pop() : new CheckJob(this);
+            int n = Math.Min(CheckBatch, _checkQ.Count - i);
+            for (int k = 0; k < n; k++)
+            {
+                Entry e = _checkQ[i + k];
+                job.E[k] = e;
+                job.K[k] = StoreKey(e.R.Lod, e.R.C);
+            }
+            job.N = n;
+            i += n;
+            _checksInFlight++;
+            _io!.Post(job.Run);
+        }
+        _checkQ.Clear();
+    }
+
+    /// <summary>Applies finished store lookups: a saved chunk is generated from the store (skipping the uniform shortcut), the rest go on to the uniform probe.</summary>
+    private void ProcessChecks()
+    {
+        while (_checkDone.TryDequeue(out CheckJob? job))
+        {
+            _checksInFlight--;
+            for (int i = 0; i < job.N; i++)
+            {
+                Entry e = job.E[i];
+                job.E[i] = default;
+                if (!EntryValid(e)) continue;
+                int n = e.R.Lod;
+                e.R.Saved = job.Present[i] ? (byte)3 : (byte)2;
+                (job.Present[i] ? _ready[n] : _unprobed[n]).L.Add(e);
+                _listDirty[n] = true;
+            }
+            job.N = 0;
+            _checkJobs.Push(job);
         }
     }
 
@@ -539,6 +800,7 @@ public sealed class ResidencyManager : IDisposable
         if (_lvPending != 0) RunLayout();
         Lap(ResidencyPhase.Layout, ref t);
 
+        if (_store != null) ProcessChecks();
         ProcessGenerated();
         Lap(ResidencyPhase.Install, ref t);
         ProbeAndDispatch();
@@ -666,7 +928,7 @@ public sealed class ResidencyManager : IDisposable
         Rec r = _recPool.Count > 0 ? _recPool.Pop() : new Rec();
         r.Lod = lod; r.C = c; r.Gen = _nextGen++; r.State = state; r.Wanted = wanted;
         r.MeshPending = false; r.Air = false; r.Visible = false; r.Mesh = null;
-        r.RequestedAt = _time; r.MeshCount = 0; r.BlockedEpoch = -1; r.Waiting = false; r.InstalledAt = 0; r.Pooled = false;
+        r.RequestedAt = _time; r.MeshCount = 0; r.BlockedEpoch = -1; r.Waiting = false; r.InstalledAt = 0; r.Pooled = false; r.Edited = false; r.Saved = 0; r.Conn = ChunkConnectivity.AllConnected; r.HasConn = false;
         return r;
     }
 
@@ -742,6 +1004,7 @@ public sealed class ResidencyManager : IDisposable
     private void EvictCore(Rec r)
     {
         if (r.State == ResidencyState.Evicting) return;
+        if (r.Edited && r.State >= ResidencyState.Installed && UsesStore(r.Lod)) SaveRec(r);      // copy before the chunk leaves the store
         if (r.State >= ResidencyState.Installed && r.State != ResidencyState.Evicting) _vols[r.Lod].EvictChunk(r.C);
         DropMesh(r);
         if (r.State == ResidencyState.Requested) _requestedCount--;
@@ -825,6 +1088,7 @@ public sealed class ResidencyManager : IDisposable
                 if (!EntryValid(e)) continue;
                 probes++;
                 Rec r = e.R;
+                if (_store != null && r.Saved == 0 && UsesStore(n)) { r.Saved = 1; _checkQ.Add(e); continue; }      // asks the store first (IO thread)
                 if (_gen.TryGetUniform(r.C, r.Lod, out byte id))
                 {
                     _requestedCount--;
@@ -841,6 +1105,7 @@ public sealed class ResidencyManager : IDisposable
             if (!TimeLeft(0.6)) break;
         }
 
+        if (_checkQ.Count > 0) FlushChecks();
         Lap(ResidencyPhase.Uniform, ref t);
         // stage B: dispatch, coarse levels first
         for (int n = _levels - 1; n >= 0 && _inFlight < _o.MaxGeneratorJobs; n--)
@@ -863,6 +1128,7 @@ public sealed class ResidencyManager : IDisposable
                 job.Gen = e.Gen;
                 job.C = r.C;
                 job.Lod = r.Lod;
+                job.Saved = r.Saved == 3 && _store != null;
                 _exec.Post(job.Run);
             }
             rd.Compact();
@@ -893,6 +1159,7 @@ public sealed class ResidencyManager : IDisposable
             budget--;
             _vols[r.Lod].InstallPrepared(r.C, d.Prep);
             OnInstalled(r);
+            if (r.Saved == 3 && r.Lod == 0 && !_o.PersistCoarseLevels) NotifyEdited(r.C);      // no saved coarse levels: derive them from the loaded edits
             // a few installs always go through; the rest wait for the share of the budget
             if (++installed >= 4 && !TimeLeft(0.6)) break;
         }
@@ -1052,6 +1319,11 @@ public sealed class ResidencyManager : IDisposable
         r.MeshPending = false;
         _meshesAccepted++; if (r.MeshCount++ == 0) _chunksMeshed++;
         _meshPendingCount--;
+        if (lod == 0 && m.HasConnectivity)
+        {
+            if (!r.HasConn || r.Conn != m.Connectivity) _connRevision++;
+            r.Conn = m.Connectivity; r.HasConn = true;
+        }
         // the scheduler folds a request that arrived during the job into one result; a later change delivers another
         if (!r.Wanted) { _sched.Return(m); return; }   // retired, or an obsolete displayed chunk that keeps its old mesh until swapped out
         MeshData? mesh = m;
@@ -1248,6 +1520,7 @@ public sealed class ResidencyManager : IDisposable
                 _recs[n].Add(d.Key.C, rec);
             }
             rec.Air = _vols[n].IsChunkUniform(d.Key.C, out byte id) && id == 0;
+            if (UsesStore(n)) rec.Edited = true;
             if (++published >= 4 && !TimeLeft(0.7)) break;
         }
 
@@ -1322,7 +1595,12 @@ public sealed class ResidencyManager : IDisposable
             {
                 byte[] parent = _parent, childBuf = _childBuf;
                 bool ok = true;
-                if (Rec == null) m._gen.Generate(Key.C, Key.Lod, parent);
+                if (Rec == null)
+                {
+                    bool loaded = false;
+                    if (m.UsesStore(Key.Lod)) { try { loaded = m._store!.TryLoad(StoreKey(Key.Lod, Key.C), parent); } catch (Exception) { loaded = false; } }
+                    if (!loaded) m._gen.Generate(Key.C, Key.Lod, parent);
+                }
                 else ok = Parent.ReadChunk(Key.C, parent);
                 if (ok)
                 {
@@ -1355,9 +1633,11 @@ public sealed class ResidencyManager : IDisposable
     public void Dispose()
     {
         if (_disposed) return;
+        if (_store != null) Flush();
         _disposed = true;
         _sched.Dispose();
         if (_ownsExec) _exec.Dispose();
+        if (_ownsIo) _io!.Dispose();
     }
 }
 

@@ -5,9 +5,9 @@ namespace VoxelKit;
 /// must return 0.</summary>
 public interface IIslandWorld
 {
-    /// <summary>Lowest valid voxel coordinate, inclusive. Each component must be at least -1048576.</summary>
+    /// <summary>Lowest valid voxel coordinate, inclusive. Any int: keys are relative to the search box, so far-away coordinates work.</summary>
     Int3 Min { get; }
-    /// <summary>One past the highest valid voxel coordinate, exclusive. Each component must be at most 1048576.</summary>
+    /// <summary>One past the highest valid voxel coordinate, exclusive. Keep it below int.MaxValue - 2 (the search steps one voxel past the edit box).</summary>
     Int3 MaxExclusive { get; }
     /// <summary>Material id at a voxel (0 = empty).</summary>
     byte Get(int x, int y, int z);
@@ -109,6 +109,25 @@ public static class Islands
         return Run(world, anchorMat, editMin, editMax, maxVoxels, anchorY, anchorRule);
     }
 
+    /// <summary>
+    /// The island search for a streamed world (<see cref="SparseVolume"/>, any signed coordinates). A component is anchored when
+    /// it reaches a voxel on a face of a resident chunk whose neighbour chunk is not resident (the unloaded part may hold the
+    /// ground, so terrain is never cut loose because its surroundings are not loaded yet), or when the usual rules say so:
+    /// <paramref name="anchorRule"/> (default: <c>y &lt;= anchorY</c>, and the default <paramref name="anchorY"/> is
+    /// <see cref="int.MinValue"/>, so no height anchors), a bedrock or indestructible material (needs <paramref name="pal"/>),
+    /// or more than <paramref name="maxVoxels"/> voxels. Islands are cut out of the volume and returned with world coordinates.
+    /// Main thread; resident chunks only.
+    /// </summary>
+    public static List<VoxelIsland> DetachFloatingSparse(SparseVolume v, VoxelPalette? pal, Int3 editMin, Int3 editMax,
+        int maxVoxels = 20000, int anchorY = int.MinValue, IslandAnchorRule? anchorRule = null)
+    {
+        ArgumentNullException.ThrowIfNull(v);
+        var world = new SparseIslandWorld(v);
+        IslandAnchorRule rule = (x, y, z) =>
+            world.TouchesUnloaded(x, y, z) || (anchorRule != null ? anchorRule(x, y, z) : y <= anchorY);
+        return DetachFloatingWorld(world, pal, editMin, editMax, maxVoxels, anchorY, rule);
+    }
+
     private static void FillAnchorMat(Span<bool> anchorMat, VoxelPalette pal)
     {
         anchorMat[0] = false;
@@ -123,17 +142,12 @@ public static class Islands
 
     [ThreadStatic] private static Scratch? t_scratch;
 
-    // Keys hold three 21-bit fields, each the coordinate plus a bias, so negative coordinates (-2^20 .. 2^20 - 1) pack
-    // without sign problems. Existing non-negative volumes give the same ordering as before shifted by the bias.
+    // Keys hold three 21-bit fields, each the offset from the search box origin plus a bias, so the coordinates may be anything (far from the origin, negative)
+    // as long as the component stays within about 2^20 voxels of the box: the voxel cap is lowered to fit (see Run).
     private const int CoordBits = 21;
     private const long CoordMask = (1L << CoordBits) - 1;
     private const int Bias = 1 << (CoordBits - 1);
 
-    private static long Pack(int x, int y, int z) =>
-        (long)(x + Bias) | ((long)(y + Bias) << CoordBits) | ((long)(z + Bias) << (2 * CoordBits));
-    private static int UnX(long k) => (int)(k & CoordMask) - Bias;
-    private static int UnY(long k) => (int)((k >> CoordBits) & CoordMask) - Bias;
-    private static int UnZ(long k) => (int)((k >> (2 * CoordBits)) & CoordMask) - Bias;
 
     private static List<VoxelIsland> Run<TWorld>(TWorld v, ReadOnlySpan<bool> anchorMat, Int3 editMin, Int3 editMax, int maxVoxels,
         int anchorY, IslandAnchorRule? rule) where TWorld : IIslandWorld
@@ -148,8 +162,14 @@ public static class Islands
         int x1 = Math.Min(hi.X, wmax.X - 1), y1 = Math.Min(hi.Y, wmax.Y - 1), z1 = Math.Min(hi.Z, wmax.Z - 1);
         if (x0 > x1 || y0 > y1 || z0 > z1) return result;
 
+        // keys are offsets from the search box corner: a component stays within maxVoxels of its seed, so cap that to fit the field
+        long extent = Math.Max((long)x1 - x0, Math.Max((long)y1 - y0, (long)z1 - z0));
+        long room = Bias - 2 - extent;
+        if (room < 1) return result;
+        if (maxVoxels > room) maxVoxels = (int)room;
+
         var s = t_scratch ??= new Scratch();
-        s.BeginCall();
+        s.BeginCall(x0, y0, z0);
         int fillId = 0;
 
         for (int z = z0; z <= z1; z++)
@@ -158,7 +178,7 @@ public static class Islands
         {
             byte id = v.Get(x, y, z);
             if (id == 0) continue;
-            long key = Pack(x, y, z);
+            long key = s.Pack(x, y, z);
             if (s.Contains(key)) continue;
 
             fillId++;
@@ -177,14 +197,14 @@ public static class Islands
         s.StackCount = 0;
         s.Add(seed, fillId);
         s.PushComp(seed);
-        if ((rule == null ? UnY(seed) <= anchorY : rule(UnX(seed), UnY(seed), UnZ(seed))) || anchorMat[seedId]) return true;
+        if ((rule == null ? s.UnY(seed) <= anchorY : rule(s.UnX(seed), s.UnY(seed), s.UnZ(seed))) || anchorMat[seedId]) return true;
         if (s.CompCount > maxVoxels) return true;
         s.Push(seed);
 
         while (s.StackCount > 0)
         {
             long key = s.Pop();
-            int x = UnX(key), y = UnY(key), z = UnZ(key);
+            int x = s.UnX(key), y = s.UnY(key), z = s.UnZ(key);
 
             // Pushed last is popped first: down is tried first, up last.
             for (int n = 0; n < 6; n++)
@@ -201,7 +221,7 @@ public static class Islands
                 }
                 byte id = v.Get(nx, ny, nz);
                 if (id == 0) continue;
-                long nk = Pack(nx, ny, nz);
+                long nk = s.Pack(nx, ny, nz);
                 int owner = s.GetOrAdd(nk, fillId);
                 if (owner >= 0)
                 {
@@ -229,7 +249,7 @@ public static class Islands
         for (int i = 0; i < count; i++)
         {
             long k = comp[i];
-            int x = UnX(k), y = UnY(k), z = UnZ(k);
+            int x = s.UnX(k), y = s.UnY(k), z = s.UnZ(k);
             if (x < minX) minX = x; if (x > maxX) maxX = x;
             if (y < minY) minY = y; if (y > maxY) maxY = y;
             if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
@@ -241,7 +261,7 @@ public static class Islands
         for (int i = 0; i < count; i++)
         {
             long k = comp[i];
-            int x = UnX(k), y = UnY(k), z = UnZ(k);
+            int x = s.UnX(k), y = s.UnY(k), z = s.UnZ(k);
             data[(x - minX) + sx * ((y - minY) + sy * (z - minZ))] = v.Get(x, y, z);
             v.Set(x, y, z, 0);
         }
@@ -266,8 +286,17 @@ public static class Islands
         public long[] Comp = new long[4096];
         public int CompCount;
 
-        public void BeginCall()
+        private int _bx, _by, _bz;
+
+        public long Pack(int x, int y, int z) =>
+            (long)((long)x - _bx + Bias) | ((long)((long)y - _by + Bias) << CoordBits) | ((long)((long)z - _bz + Bias) << (2 * CoordBits));
+        public int UnX(long k) => (int)((k & CoordMask) - Bias + _bx);
+        public int UnY(long k) => (int)(((k >> CoordBits) & CoordMask) - Bias + _by);
+        public int UnZ(long k) => (int)(((k >> (2 * CoordBits)) & CoordMask) - Bias + _bz);
+
+        public void BeginCall(int bx, int by, int bz)
         {
+            _bx = bx; _by = by; _bz = bz;
             _count = 0;
             if (++_gen == int.MaxValue)
             {

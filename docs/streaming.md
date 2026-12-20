@@ -61,9 +61,9 @@ the loaded region lose their top faces. With `Air` the border faces are drawn an
 `Get` returns 0 for a missing chunk in both modes. A mesh result for a chunk evicted while its job ran can still be
 delivered; drop results for non-resident chunks.
 
-**Coordinates.** `Size` is `int.MaxValue` per axis. Voxel coordinates are absolute and signed. `Stamps` and `VoxelEdit`
-clip to `0..Size-1`, so they reach non-negative space only; edit negative space with `Get`/`Set` loops until a ranged
-helper exists. `ResidentBounds` gives the box of loaded chunks.
+**Coordinates.** `Size` is `int.MaxValue` per axis. Voxel coordinates are absolute and signed. `Stamps` and `VoxelEdit` clip to the
+box of the resident chunks (`IVoxelBounds`, negative coordinates included), so a write into a chunk that is not resident is a no-op
+(see Editing and persistence). `ResidentBounds` gives the box of loaded chunks in chunk coordinates.
 
 **Concurrency design.** The writer thread changes the store; mesher threads read without locks.
 
@@ -278,3 +278,23 @@ budget), not a pause.
 
 Resident chunks at 300 m/s stay about 19 000. A stationary `Update` is about 1 us.
 9 levels): cold start to full display of a stationary focus 165 to 185 ms (16 384 chunks, 2048 at level 0 and 1792 on each
+
+## Editing and persistence
+
+Everything `VoxelWorld` does near the camera works on the streamed LOD-0 store. All of it is main thread, additive, and off unless used.
+
+**Unbounded edits.** `IVoxelBounds { Int3 Min; Int3 MaxExclusive }` (optional, next to `IVoxelAccess`) tells `VoxelEdit` and `Stamps` which box to clip to. `VoxelVolume` reports `0 .. Size`, so its results are byte-identical to before (tested with random shapes against the old path). `SparseVolume` reports the box of its resident chunks (one pass over the chunk table per call), so edits work at negative and far coordinates and a write into a chunk that is not resident is a no-op (nothing is removed there, the result's box covers only what changed). A target without the interface is clipped to `0 .. Size` as before.
+
+**Through the manager.** `res.CarveSphere(centerVoxels, radius, power)`, `res.CarveCapsule(a, b, radius, power)` and `res.ApplyEdit(v => ...)` (any `VoxelEdit`/`Stamps` call) run on `Volume(0)` and mark the chunks of the changed box edited. After writing through `Volume(0)` yourself call `res.MarkEdited(minVoxel, maxVoxelInclusive)` (or the older `NotifyEdited(chunk)`, which now marks the chunk too). Marked chunks are remeshed through the normal budgeted dirty path, and their LOD ancestors are re-derived (`LodDownsample`) on a worker.
+
+**Floating pieces.** `Islands.DetachFloatingSparse(sparse, palette, editMin, editMax, ...)` (or `res.DetachFloating`, which also marks the islands' chunks edited) is `DetachFloating` for a streamed world, over `SparseIslandWorld`. Search keys are relative to the search box, so coordinates anywhere in the int range work (the voxel cap is lowered if a component could leave the 2^20 range of the key; the default 20000 never is). Anchor rule: a voxel on a chunk face whose neighbouring chunk is not resident, or on the edge of the resident area, counts as anchored. A piece next to unloaded space is therefore never cut loose because its surroundings have not arrived; the price is that a piece that really floats right at the edge of the loaded area stays until the neighbour loads and the next edit. `anchorY` defaults to `int.MinValue` (no height anchor); pass `anchorRule` for a game rule. Bedrock and indestructible materials anchor as before.
+
+**Persistence.** Set `ResidencyOptions.Store` to a `ChunkRegionStore` (the manager does not dispose it; `null`, the default, persists nothing).
+
+- *Save.* When an edited chunk is evicted (or on `res.Flush()` / `Dispose`) its voxels are copied into a private 32 KB buffer on the main thread (one decode, about 15 us) and a pooled job writes it on the IO thread. The copy is the job's own, so buffer-pool epochs, eviction, recycling and further edits cannot touch it. Unedited chunks are never written.
+- *Load.* A requested chunk is first looked up in the store (`Contains`, batched 256 per IO job; absent regions are cached so a miss costs a hash lookup). A saved chunk skips the uniform shortcut and the generator job reads it from the store instead (`TryLoad`, with the generator as fallback for an unreadable record). Saved data wins over the generator, also over sky chunks the generator calls uniform. The store lookup adds about one frame of latency to requests; with no store the request path is unchanged.
+- *Ordering.* Saves and lookups go through one FIFO IO thread (`IoExecutor` may replace it, but must run jobs one at a time in order), so a chunk saved on eviction and requested again right after is found.
+- *Coarse levels, the edited-parent cache.* A re-derived ancestor is marked edited too and saved under the key `(x, y + lod * 2^24, z)` (the same key shape as the mesh scheduler's), `PersistCoarseLevels` (default true). On reload an ancestor comes from the store first, so a far level keeps showing an edit after its children were evicted. A re-derive job that starts from a chunk that is not resident also starts from the store before the generator. Cost: one existence check per requested coarse chunk. With `PersistCoarseLevels = false` the limitation is: a coarse chunk whose children are not resident shows the generator's terrain, not the edit (loading an edited LOD-0 chunk then re-derives its ancestors from it instead).
+- *Failure.* A failed save (disk full) is reported once on stderr and the edit stays only in memory; a corrupt record loads as missing. `res.PendingIo` counts jobs in flight and `Settled` includes them.
+
+**Cave culling window.** `CaveCullerWindow(sizeInChunks, connectivity)` runs `CaveCuller` over a window of LOD-0 chunks centred on the viewer (or on an origin you give), asking `connectivity(chunk)` for each chunk instead of keeping a grid for the whole world. The search is the fixed-grid one on the window, so on the same data and window the visible sets are identical (tested); chunks outside the window are visible. Providers: `res.Connectivity` (turn on `ResidencyOptions.Connectivity`; unmeshed, empty or non-resident chunks are `AllConnected`, i.e. conservative; `res.ConnectivityRevision` changes when a chunk's connectivity does) or `new CaveCullerWindow(size, chunkSource)` which computes it from the voxels and caches per chunk version. `CaveCuller` itself is unchanged.
