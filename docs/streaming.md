@@ -412,3 +412,21 @@ colliders 1.2 ms at 50 m/s (Jolt's BVH build, 5 to 7 builds per frame).
 3 to 5 ms residency, 2 to 3 ms colliders and 5 to 8 ms pre-draw at once). Frame max at 50 m/s (41 ms) is one blocking gen2 collection per run,
 caused by the allocation that remains (about 3 MB/s: chunk copies growing until the pools are warm, and at 300 m/s 75 MB per 30 s inside the
 residency update). About 0 gen0 collections after warm-up is not reached: 1 to 2 in the last 20 s (was 9 to 13).
+
+### Frame-time round 3 (what was tried, what was kept)
+
+Node main-thread ms (incl. pre-draw), median of 3, 30 s, same machine as above, after merging the LOD seam walls:
+
+| | avg / p99 / max, 50 m/s | avg / p99 / max, 300 m/s |
+|---|---|---|
+| seams on (`LodSeams`, the default) | 7.9 / 19.6 / 24.6 | 6.9 / 22.6 / 35.1 |
+| seams off | 4.1 / 9.7 / 37.7 | 3.6 / 12.6 / 23.6 |
+
+Frame p99 with seams on 21.8 / 24.7 ms, off 18.3 / 18.6 ms; 0 holes in every run. The seams roughly double node time (border remeshes
+each re-encode a region); the targets (p99 4 ms, max 8 ms) are not met either way.
+
+| Idea | Result |
+|---|---|
+| `VoxelTerrain.CoarseShaderAo = false` (levels above 0 mesh with baked AO, no occupancy texture; kept as an option, default true) | AO texture upload 493 to 131 ms per 30 s, but baked AO stops greedy merging on coarse levels: vertices encoded 35 M to 71 M, encode 1.2 to 2.3 s. Node avg 4.2 to 4.8 ms, p99 10.3 to 11.9 ms at 50 m/s. A net loss; the AO texture write is no longer the largest cost (0.5 s per 30 s now). |
+| Chunk-copy pool by array size class; pooling arrays a copy outgrows | no change in allocation (events 75 to 70 MB per 30 s): arrays only ever grow, so outgrown ones are never reused. Reverted. The remaining allocation is copies' arrays growing as re-meshes get bigger (about 5 300 array allocations per 30 s) plus Godot's `Disposer` / `WeakReference` per server array. |
+| Swap staging, one global frame budget, strictly budgeted colliders | not done in this round. |

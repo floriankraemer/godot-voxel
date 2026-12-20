@@ -78,6 +78,9 @@ public partial class VoxelTerrain : Node3D
 
     /// <summary>Shader AO (default true), as <see cref="VoxelWorld.ShaderAo"/>. Read by <see cref="Start"/>.</summary>
     public bool ShaderAo { get; set; } = true;
+    /// <summary>With <see cref="ShaderAo"/>: also use shader AO on LOD levels above 0 (default true; false makes coarse levels use the AO baked by the mesher,
+    /// which costs no occupancy texture writes). Read by <see cref="Start"/>.</summary>
+    public bool CoarseShaderAo { get; set; } = true;
 
     /// <summary>Compact 16-byte vertices (default false), as <see cref="VoxelWorld.CompactVertices"/>. Read by <see cref="Start"/>.</summary>
     public bool CompactVertices { get; set; }
@@ -298,6 +301,7 @@ public partial class VoxelTerrain : Node3D
             PersistCoarseLevels = o?.PersistCoarseLevels ?? true,
             Connectivity = OcclusionCulling || (o?.Connectivity ?? false),
             ShaderAo = ShaderAo,
+            ShaderAoMaxLevel = CoarseShaderAo ? int.MaxValue : 0,
             PackRender = true,
             GeometryHash = true,
             CollisionSplit = CollisionSubdivision,
@@ -309,6 +313,7 @@ public partial class VoxelTerrain : Node3D
         {
             HotChunks = _hot,
             PlayBudgetMs = _applyBudgetMs,
+            ShaderAoMaxLevel = CoarseShaderAo ? int.MaxValue : 0,
         };
         _render.SetVisible(IsVisibleInTree());
         if (_layers != 1) _render.SetLayerMask(_layers);

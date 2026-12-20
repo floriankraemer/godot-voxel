@@ -44,6 +44,9 @@ internal sealed class ChunkLodRenderer : IDisposable
         Array.Fill(_castShadows, true);
     }
 
+    /// <summary>Highest level drawn with shader AO (others use the baked AO of their meshes). Set before the first Show. Default: all.</summary>
+    public int ShaderAoMaxLevel { get; set; } = int.MaxValue;
+
     public int Levels => _levels.Length;
 
     /// <summary>Chunks shown, over all levels.</summary>
@@ -60,7 +63,7 @@ internal sealed class ChunkLodRenderer : IDisposable
         if ((uint)lod >= (uint)_levels.Length) throw new ArgumentOutOfRangeException(nameof(lod));
         var r = _levels[lod];
         if (r != null) return r;
-        r = new ChunkRenderer(_scenario, _voxelSize, _shaderAo, _regionShift(lod), _compactPalette, lod);
+        r = new ChunkRenderer(_scenario, _voxelSize, _shaderAo && lod <= ShaderAoMaxLevel, _regionShift(lod), _compactPalette, lod);
         r.SetWorldTransform(_xf);
         if (!_visible) r.SetVisible(false);
         if (_layerMask != 1) r.SetLayerMask(_layerMask);

@@ -159,6 +159,8 @@ public sealed class ResidencyOptions
     public bool Connectivity { get; init; }
     /// <summary>Mesh without baked AO and attach the occupancy data the shader-AO render path needs (see <see cref="MeshScheduler"/>). Default false: baked AO, as before.</summary>
     public bool ShaderAo { get; init; }
+    /// <summary>With <see cref="ShaderAo"/>: highest level that uses shader AO; coarser levels are meshed with baked AO and no occupancy (default <see cref="int.MaxValue"/>: all levels, as before).</summary>
+    public int ShaderAoMaxLevel { get; init; } = int.MaxValue;
     /// <summary>Also build the packed render form on the mesh workers (<see cref="MeshScheduler.PackRender"/>) so the renderer's chunk copy is cheap. Default false.</summary>
     public bool PackRender { get; init; }
     /// <summary>Also hash the geometry of every mesh on the workers (<see cref="MeshScheduler.GeometryHash"/>), so a renderer can skip re-uploading a re-mesh that changed nothing visible. Default false.</summary>
@@ -460,7 +462,7 @@ public sealed class ResidencyManager : IDisposable
             _recs[n] = new Dictionary<Int3, Rec>(footprint * 2);
         }
         _src = new LodChunkSource(_vols, _pool);
-        _sched = new MeshScheduler(_src, palette, _o.VoxelSize, _o.MeshWorkers, _o.ShaderAo) { PackRender = _o.PackRender, GeometryHash = _o.GeometryHash, CollisionSplit = _o.CollisionSplit, CollisionFilter = _o.MaxCollisionLevel == int.MaxValue ? null : (key => LodChunkSource.Decode(key, out _) <= _o.MaxCollisionLevel) };
+        _sched = new MeshScheduler(_src, palette, _o.VoxelSize, _o.MeshWorkers, _o.ShaderAo) { ShaderAoFilter = _o.ShaderAoMaxLevel == int.MaxValue ? null : (key => LodChunkSource.Decode(key, out _) <= _o.ShaderAoMaxLevel), PackRender = _o.PackRender, GeometryHash = _o.GeometryHash, CollisionSplit = _o.CollisionSplit, CollisionFilter = _o.MaxCollisionLevel == int.MaxValue ? null : (key => LodChunkSource.Decode(key, out _) <= _o.MaxCollisionLevel) };
         _exec = _o.Executor ?? new GenerationWorkers(_o.GenerationWorkers);
         _ownsExec = _o.Executor == null;
         _pal = palette;
