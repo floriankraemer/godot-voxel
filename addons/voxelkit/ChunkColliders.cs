@@ -297,7 +297,7 @@ internal sealed class ChunkColliders
                 e.Cells[c] = PhysicsServer3D.ConcavePolygonShapeCreate();
                 PhysicsServer3D.ShapeSetData(e.Cells[c], _shapeData);
                 PhysicsServer3D.BodyAddShape(e.Body, e.Cells[c]);
-                e.Idx[c] = e.NextIdx++;
+                e.Idx![c] = e.NextIdx++; // Idx is allocated with Cells above
             }
             else
             {
