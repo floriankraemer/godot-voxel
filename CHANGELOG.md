@@ -79,6 +79,7 @@ default.
 
 ### New API (additive)
 - `VoxelSurfaceEncoder` / `EncodedSurface` / `SurfaceTarget`: worker-thread-safe `MeshData` to surface encoder; the main thread only calls `AddTo(Rid)` (about 15 ns per vertex instead of about 100 for `FillMesh`) or `AddTo(ArrayMesh)`. Same surface as `FillMesh`; falls back to arrays when the direct format is not calibrated or unsupported. See docs/rendering.md.
+- `GreedyMesher.Build(..., BoxFaces closedFaces, ...)` and `BoxFaces` flags: close chosen sides of a meshed box with walls (outside counts as empty for culling) while baked AO still reads the real neighbours, so the walls match a seamless mesh. Collision follows the walls. `BoxFaces.None` is byte-identical to the existing overload; see docs/meshing-core.md.
 - `VoxelWorld`: `HotChunks`, `CompactVertices`, `OcclusionCulling`, `CollisionSubdivision`.
 - `MeshScheduler`: `PackRender`, `CollisionSplit`, `Connectivity`, `Reprioritize`, static `PriorityOf`.
 - `MeshData`: packed render form, grouped collision cells, chunk connectivity.

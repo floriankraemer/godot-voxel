@@ -57,7 +57,32 @@ public static class GreedyMesher
     /// <param name="collisionSplit">1 (default) = one collision triangle list. 2 or 4: collision quads are merged within cells of 32/n voxels of a 32-voxel box (use size 32 per axis) and each quad records its cell in <see cref="MeshData.CollisionQuadCells"/>; see <see cref="MeshData.CopyCollisionGrouped"/>.</param>
     public static void Build(IVoxelAccess src, Int3 min, Int3 size, VoxelPalette pal, float voxelSize, MeshData output, bool withCollision,
         bool bakeAo = true, int collisionSplit = 1)
+        => BuildCore(src, min, size, pal, voxelSize, output, withCollision, BoxFaces.None, bakeAo, collisionSplit);
+
+    /// <summary>
+    /// As <see cref="Build(IVoxelAccess, Int3, Int3, VoxelPalette, float, MeshData, bool, bool, int)"/>, but with a
+    /// separate cull context and AO context at the box boundary.
+    ///
+    /// For every face in <paramref name="closedFaces"/>, voxels just outside that side of the box count as empty for
+    /// <b>face culling</b>: solid voxels on the box edge get a closing wall toward the outside, so the box mesh is closed there.
+    /// <b>Ambient occlusion</b> (baked) keeps reading the real voxels of <paramref name="src"/> outside the box, so a wall
+    /// face (and its neighbours) get the AO a seamless larger mesh would give. Faces not in the mask behave exactly as in
+    /// the plain overload. With <see cref="BoxFaces.None"/> the output is byte-identical to the plain overload.
+    /// Boundary walls are included in <see cref="MeshData.CollisionTris"/> (collision follows the culling context).
+    /// A side of the box that lies outside <paramref name="src"/> is empty anyway and meshed as always.
+    /// This method does not produce <see cref="MeshData.Occupancy"/> (only <see cref="MeshScheduler"/> does; there the
+    /// equivalent is <see cref="IChunkSource.OpenFacesAoSplit"/>, where the occupancy follows the AO context).
+    /// Cost: only tiles touching a closed side pay (one copy of the 34 x 34 solidity masks); thread-safety as the plain overload.
+    /// </summary>
+    /// <param name="closedFaces">Box sides that get closing walls (flags; <see cref="BoxFaces.All"/> for a closed box).</param>
+    public static void Build(IVoxelAccess src, Int3 min, Int3 size, VoxelPalette pal, float voxelSize, MeshData output, bool withCollision,
+        BoxFaces closedFaces, bool bakeAo = true, int collisionSplit = 1)
+        => BuildCore(src, min, size, pal, voxelSize, output, withCollision, closedFaces, bakeAo, collisionSplit);
+
+    private static void BuildCore(IVoxelAccess src, Int3 min, Int3 size, VoxelPalette pal, float voxelSize, MeshData output, bool withCollision,
+        BoxFaces closedFaces, bool bakeAo, int collisionSplit)
     {
+        uint closed = (uint)closedFaces & 63u;
         ArgumentNullException.ThrowIfNull(src);
         ArgumentNullException.ThrowIfNull(pal);
         ArgumentNullException.ThrowIfNull(output);
@@ -86,13 +111,29 @@ public static class GreedyMesher
                 for (int tx = x0; tx < x1; tx += T)
                 {
                     int sx = Math.Min(T, x1 - tx);
+                    uint open = 0;
+                    if (closed != 0)
+                    {
+                        if (tx + sx == x1) open |= closed & 1;
+                        if (tx == x0) open |= closed & 2;
+                        if (ty + sy == y1) open |= closed & 4;
+                        if (ty == y0) open |= closed & 8;
+                        if (tz + sz == z1) open |= closed & 16;
+                        if (tz == z0) open |= closed & 32;
+                    }
                     bool anySolid;
                     if (grid != null)
+                    {
                         anySolid = ctx.LoadGrid(grid, tx, ty, tz, sx, sy, sz);
+                        if (open != 0 && anySolid) ctx.CloseBorder(open);
+                    }
                     else if (chunkAligned && sx == T && sy == T && sz == T)
-                        anySolid = ctx.LoadChunk(new VolumeChunkSource(volume!), new Int3(tx >> 5, ty >> 5, tz >> 5));
+                        anySolid = ctx.LoadChunk(new VolumeChunkSource(volume!, open == 0 ? 0u : open | IChunkSource.OpenFacesAoSplit), new Int3(tx >> 5, ty >> 5, tz >> 5));
                     else
+                    {
                         anySolid = ctx.LoadGeneric(src, tx, ty, tz, sx, sy, sz);
+                        if (open != 0 && anySolid) ctx.CloseBorder(open);
+                    }
 
                     if (anySolid && ctx.BuildFaces())
                         ctx.Emit(pal, voxelSize, output, withCollision, tx - min.X, ty - min.Y, tz - min.Z, bakeAo, collisionSplit);
@@ -268,6 +309,26 @@ internal sealed unsafe class MesherContext
         }
         if (open != 0) ClearBorder(_solid, open);
         return true;
+    }
+
+    /// <summary>After a grid/generic load of the current tile: makes the walls' border empty on the sides in <paramref name="open"/>
+    /// (bit 0 +X, 1 -X, 2 +Y, 3 -Y, 4 +Z, 5 -Z) while AO keeps the loaded border (private copy in <c>_solidAo</c>).</summary>
+    internal void CloseBorder(uint open)
+    {
+        new ReadOnlySpan<ulong>(_solid, Pad * Pad).CopyTo(new Span<ulong>(_solidAo, Pad * Pad));
+        _aoSolid = _solidAo;
+        if ((open & 3) != 0)
+        {
+            ulong keep = ~(((open & 1) != 0 ? 1UL << (_sx + 1) : 0UL) | ((open & 2) != 0 ? 1UL : 0UL));
+            for (int i = 0; i < Pad * Pad; i++) _solid[i] &= keep;
+        }
+        for (int pz = 0; pz < Pad; pz++)
+        {
+            if ((open & 4) != 0) _solid[pz * Pad + _sy + 1] = 0;
+            if ((open & 8) != 0) _solid[pz * Pad] = 0;
+        }
+        if ((open & 16) != 0) new Span<ulong>(_solid + (_sz + 1) * Pad, Pad).Clear();
+        if ((open & 32) != 0) new Span<ulong>(_solid, Pad).Clear();
     }
 
     /// <summary>Makes the 1-voxel border on the faces in <paramref name="open"/> (<see cref="IChunkSource.OpenFaces"/>) empty, so the
@@ -902,9 +963,20 @@ internal sealed unsafe class MesherContext
 internal readonly struct VolumeChunkSource : IChunkSource
 {
     private readonly VoxelVolume _v;
-    public VolumeChunkSource(VoxelVolume v) => _v = v;
+    private readonly uint _open;
+    public VolumeChunkSource(VoxelVolume v) { _v = v; _open = 0; }
+    public VolumeChunkSource(VoxelVolume v, uint open) { _v = v; _open = open; }
     public bool ChunkInBounds(Int3 chunk) => _v.ChunkInBounds(chunk);
     public byte[]? ChunkRaw(Int3 chunk, out byte uniform, out int solid) => _v.ChunkRaw(chunk.X, chunk.Y, chunk.Z, out uniform, out solid);
     public uint ChunkVersion(Int3 chunk) => _v.ChunkVersion(chunk);
-    public uint OpenFaces(Int3 chunk) => 0;
+    public uint OpenFaces(Int3 chunk) => _open;
+}
+
+/// <summary>Sides of a box, as flags. Used by <see cref="GreedyMesher"/> to choose which box boundaries get closing walls.</summary>
+[Flags]
+public enum BoxFaces : byte
+{
+    None = 0,
+    PosX = 1, NegX = 2, PosY = 4, NegY = 8, PosZ = 16, NegZ = 32,
+    All = 63,
 }
