@@ -121,7 +121,7 @@ Every voxel mesh uses one material, `Conversions.SharedMaterial`:
 - Created on first use and shared. Its `ResourceName` is `VoxelKitShared`.
 - Used by standalone meshes, bodies and debris, and by world chunks in baked AO mode.
 
-Do not replace it. You may set its shader parameters:
+Do not replace it. To draw a world or terrain with your own material use `VoxelWorld.MaterialOverride` / `VoxelTerrain.MaterialOverride` ([details](voxel-world.md#material-override)). You may set its shader parameters:
 
 ```csharp
 Conversions.SharedMaterial.SetShaderParameter("variation", 0.10f);

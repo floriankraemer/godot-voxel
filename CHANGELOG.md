@@ -85,6 +85,8 @@ default.
 - Streaming (phase 2): `VoxelTerrain`, `IVoxelGenerator`, `HeightmapGenerator`, `IChunkSource`, `SparseVolume`, `ClipmapLayout`, `ClipmapOptions`, `FinestLevelPolicy`, `ResidencyManager`,
   `ResidencyOptions`, `ResidencyStats`, `DisplayEvent`, `LodDownsample`, `ChunkRegionStore`, `GenerationWorkers`; `VoxelTerrain` settings `Levels`, `Radius`, `VerticalRadius`, `LodSeams`,
   `ClosedChunks`, `CoarseShaderAo`, `CoarseRegionShift`, `AdaptiveDetail`, `RebaseThreshold`, `FrameBudgetMs`, `SavePath` and events `InitialDetailLoaded`, `Carved`, `OriginShifted`.
+- `VoxelWorld`: per-chunk visibility `SetChunkVisible`, `IsChunkVisible`, `SetVisibleBox`, `ShowAllChunks`, `HiddenChunkCount` (hidden chunks are left out of their region surface: not drawn, no shadow, collision unchanged; survives edits, hot chunks and `Load`).
+- `VoxelWorld.MaterialOverride` and `VoxelTerrain.MaterialOverride`: draw the chunks with your own material, live, compatible with shader AO, baked AO and compact vertices; null (default) is the stock output. See [docs/voxel-world.md](docs/voxel-world.md#material-override).
 - Shader include: `VOXEL_SHADER_AO_ARRAY` and `VOXEL_COMPACT` defines. Without them `voxel.gdshaderinc` compiles as
   before.
 

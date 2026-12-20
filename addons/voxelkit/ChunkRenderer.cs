@@ -331,6 +331,8 @@ internal sealed class ChunkRenderer
             if (p.Texture.IsValid) RenderingServer.FreeRid(p.Texture);
         }
         _pages.Clear();
+        _ovr?.Dispose();
+        _ovr = null;
         if (_compactMaterial.IsValid) RenderingServer.FreeRid(_compactMaterial);
         _compactMaterial = default;
         _compact?.Dispose();
@@ -373,7 +375,7 @@ internal sealed class ChunkRenderer
     {
         if (_visible == visible) return;
         _visible = visible;
-        ForEachInstance((inst, culled) => RenderingServer.InstanceSetVisible(inst, visible && !(DebugCullHide && culled)));
+        ForEachInstance((inst, culled, hidden) => RenderingServer.InstanceSetVisible(inst, visible && !hidden && !(DebugCullHide && culled)));
     }
 
     /// <summary>Render layers (<c>VisualInstance3D.Layers</c>, one bit per layer; default 1) of every instance, present and future.</summary>
@@ -381,7 +383,7 @@ internal sealed class ChunkRenderer
     {
         if (_layerMask == mask) return;
         _layerMask = mask;
-        ForEachInstance((inst, _) => RenderingServer.InstanceSetLayerMask(inst, mask));
+        ForEachInstance((inst, _, _) => RenderingServer.InstanceSetLayerMask(inst, mask));
     }
 
     /// <summary>Whether the instances cast shadows (default true). Cave culling still switches culled instances to
@@ -390,28 +392,29 @@ internal sealed class ChunkRenderer
     {
         if (_castShadows == cast) return;
         _castShadows = cast;
-        ForEachInstance((inst, culled) => RenderingServer.InstanceGeometrySetCastShadowsSetting(inst, ShadowSetting(culled)));
+        ForEachInstance((inst, culled, _) => RenderingServer.InstanceGeometrySetCastShadowsSetting(inst, ShadowSetting(culled)));
     }
 
     private RenderingServer.ShadowCastingSetting ShadowSetting(bool culled) =>
         !_castShadows ? RenderingServer.ShadowCastingSetting.Off
         : culled && !DebugCullHide ? RenderingServer.ShadowCastingSetting.ShadowsOnly : RenderingServer.ShadowCastingSetting.On;
 
-    private void ForEachInstance(Action<Rid, bool> f)
+    /// <summary>Calls <paramref name="f"/> with every instance, its culled flag and (hot chunks only) whether the user hid its chunk.</summary>
+    private void ForEachInstance(Action<Rid, bool, bool> f)
     {
         foreach (var r in _regions.Values)
         {
-            if (r.Instance.IsValid) f(r.Instance, r.Culled);
+            if (r.Instance.IsValid) f(r.Instance, r.Culled, false);
             if (r.Hot != null)
-                foreach (var h in r.Hot.Values)
-                    if (h.Instance.IsValid) f(h.Instance, h.Culled);
+                foreach (var kv in r.Hot)
+                    if (kv.Value.Instance.IsValid) f(kv.Value.Instance, kv.Value.Culled, IsHidden(r, kv.Key));
         }
     }
 
     /// <summary>Applies the non-default node-level settings to a new instance (default settings cost no server call).</summary>
-    private void ConfigureInstance(Rid inst)
+    private void ConfigureInstance(Rid inst, bool hidden = false)
     {
-        if (!_visible) RenderingServer.InstanceSetVisible(inst, false);
+        if (!_visible || hidden) RenderingServer.InstanceSetVisible(inst, false);
         if (_layerMask != 1) RenderingServer.InstanceSetLayerMask(inst, _layerMask);
         if (!_castShadows) RenderingServer.InstanceGeometrySetCastShadowsSetting(inst, RenderingServer.ShadowCastingSetting.Off);
     }
@@ -459,11 +462,14 @@ internal sealed class ChunkRenderer
         foreach (var r in _regions.Values) SyncCull(r);
     }
 
+    private Int3 ChunkOf(Region r, ChunkMeshCopy c) =>
+        new((r.Key.X << RegionShift) + c.Ox / VoxelVolume.ChunkSize,
+            (r.Key.Y << RegionShift) + c.Oy / VoxelVolume.ChunkSize,
+            (r.Key.Z << RegionShift) + c.Oz / VoxelVolume.ChunkSize);
+
     private bool ChunkVisible(Region r, ChunkMeshCopy c)
     {
-        var chunk = new Int3((r.Key.X << RegionShift) + c.Ox / VoxelVolume.ChunkSize,
-                             (r.Key.Y << RegionShift) + c.Oy / VoxelVolume.ChunkSize,
-                             (r.Key.Z << RegionShift) + c.Oz / VoxelVolume.ChunkSize);
+        var chunk = ChunkOf(r, c);
         return Culler != null ? Culler.IsVisible(chunk) : CullTest!(chunk);
     }
 
@@ -474,19 +480,19 @@ internal sealed class ChunkRenderer
         {
             bool visible = false;
             foreach (var c in r.Chunks)
-                if (ChunkVisible(r, c)) { visible = true; break; }
-            SetCulled(r.Instance, ref r.Culled, !visible);
+                if (!IsHidden(r, c) && ChunkVisible(r, c)) { visible = true; break; }
+            SetCulled(r.Instance, ref r.Culled, !visible, false);
         }
         if (r.Hot != null)
             foreach (var kv in r.Hot)
-                if (kv.Value.Instance.IsValid) SetCulled(kv.Value.Instance, ref kv.Value.Culled, !ChunkVisible(r, kv.Key));
+                if (kv.Value.Instance.IsValid) SetCulled(kv.Value.Instance, ref kv.Value.Culled, !ChunkVisible(r, kv.Key), IsHidden(r, kv.Key));
     }
 
-    private void SetCulled(Rid instance, ref bool flag, bool culled)
+    private void SetCulled(Rid instance, ref bool flag, bool culled, bool hidden)
     {
         if (flag == culled) return;
         flag = culled;
-        if (DebugCullHide) RenderingServer.InstanceSetVisible(instance, _visible && !culled);
+        if (DebugCullHide) RenderingServer.InstanceSetVisible(instance, _visible && !hidden && !culled);
         else RenderingServer.InstanceGeometrySetCastShadowsSetting(instance, ShadowSetting(culled));
     }
 
@@ -540,6 +546,7 @@ internal sealed class ChunkRenderer
     {
         if (_disposed) return;
         if (_pages.Count > 0 || _compactMaterial.IsValid) SyncSharedParams();
+        if (_ovr != null) SyncOverride();
         if (_xfChanged)
         {
             _xfChanged = false;
@@ -684,8 +691,9 @@ internal sealed class ChunkRenderer
             {
                 h.Instance = RenderingServer.InstanceCreate2(h.Mesh, _scenario);
                 h.Culled = false;
-                ConfigureInstance(h.Instance);
+                ConfigureInstance(h.Instance, IsHidden(r, c));
                 if (_shaderAo) RenderingServer.InstanceGeometrySetShaderParameter(h.Instance, LayerParam, r.AoLayer);
+                ApplyOverride(h.Instance, r);
                 RenderingServer.InstanceSetTransform(h.Instance, RegionTransform(r));
                 InstanceDelta(1);
             }
@@ -758,13 +766,14 @@ internal sealed class ChunkRenderer
     private bool RebuildCold(Region r)
     {
         int vc = 0, ic = 0;
-        foreach (var c in r.Chunks) { vc += c.VertexCount; ic += c.IndexCount; }
+        var src = DrawnChunks(r);
+        foreach (var c in src) { vc += c.VertexCount; ic += c.IndexCount; }
         if (vc == 0 || ic == 0)
         {
             DebugHashes?.Remove(r.Key);
-            if (r.Hot != null)
+            if (r.Hot != null || (!ReferenceEquals(src, r.Chunks) && r.Chunks.Count > 0))
             {
-                // Only hot chunks left: drop the empty region mesh, keep the texture and material they use.
+                // Only hot chunks (or only user-hidden chunks) left: drop the empty region mesh, keep the texture and material they use.
                 if (r.Instance.IsValid) { RenderingServer.FreeRid(r.Instance); InstanceDelta(-1); }
                 if (r.Mesh.IsValid) RenderingServer.FreeRid(r.Mesh);
                 r.Instance = default;
@@ -783,7 +792,7 @@ internal sealed class ChunkRenderer
         if (fresh) { r.Mesh = RenderingServer.MeshCreate(); Acc(ref VoxelKitStats.SrvMeshMiscTicks, tm); }
         else { RenderingServer.MeshClear(r.Mesh); Acc(ref VoxelKitStats.SrvMeshClearTicks, tm); }
 
-        AddSurface(r.Mesh, r.Chunks, vc, ic, r.Key, true);
+        AddSurface(r.Mesh, src, vc, ic, r.Key, true);
         if (_shaderAo)
         {
             long aoT0 = VoxelKitStats.Now();
@@ -802,13 +811,14 @@ internal sealed class ChunkRenderer
             r.Culled = false;
             ConfigureInstance(r.Instance);
             if (_shaderAo) RenderingServer.InstanceGeometrySetShaderParameter(r.Instance, LayerParam, r.AoLayer);
+            ApplyOverride(r.Instance, r);
             RenderingServer.InstanceSetTransform(r.Instance, RegionTransform(r));
             InstanceDelta(1);
             Acc(ref VoxelKitStats.SrvInstTicks, tm);
             VoxelKitStats.SrvCreates++;
         }
         RegionStats.Rebuilt(vc);
-        if (VoxelKitStats.Enabled) VoxelKitStats.TerrainRebuiltChunks += r.Chunks.Count;
+        if (VoxelKitStats.Enabled) VoxelKitStats.TerrainRebuiltChunks += src.Count;
         if (VoxelKitStats.Enabled) { VoxelKitStats.TerrainRebuildsByLod[Lod]++; VoxelKitStats.TerrainVertsByLod[Lod] += vc; }
         return _shaderAo;
     }
@@ -1019,6 +1029,7 @@ internal sealed class ChunkRenderer
         p.Texture = CreateArray(cap, width, height, owners);
         p.Capacity = cap;
         RenderingServer.MaterialSetParam(p.Material, OccupancyParam, p.Texture);
+        _ovr?.SetParam(index, OccupancyParam, p.Texture);
         RenderingServer.FreeRid(old);
         DebugAoGrowths++;
         DebugAoGrowMs += Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
@@ -1046,6 +1057,135 @@ internal sealed class ChunkRenderer
         RenderingServer.MaterialSetParam(material, VoxelSizeParam, _voxelSize);
         _axisNormals ??= RegionSurface.DecodedAxisNormals(_voxelSize) ?? ExactAxes;
         RenderingServer.MaterialSetParam(material, AxisNormalParam, Variant.From(_axisNormals));
+    }
+
+    // ------------------------------------------------------------------ user-hidden chunks (VoxelWorld.SetChunkVisible)
+
+    /// <summary>Chunks the user hid (null or empty = none). A hidden chunk's geometry is left out of its region surface (so it neither
+    /// draws nor casts a shadow) and a hot chunk's instance is switched off; the CPU copy, the occupancy (neighbours' AO) and collision are
+    /// untouched. Survives re-meshes, hot promotion/merge and region rebuilds because it is a set of coordinates, not a flag of an object.</summary>
+    private HashSet<Int3>? _hidden;
+
+    /// <summary>Chunks hidden now.</summary>
+    internal int HiddenCount => _hidden?.Count ?? 0;
+
+    internal bool IsChunkHidden(Int3 chunk) => _hidden != null && _hidden.Contains(chunk);
+
+    private bool IsHidden(Region r, ChunkMeshCopy c) => _hidden != null && _hidden.Count > 0 && _hidden.Contains(ChunkOf(r, c));
+
+    /// <summary>The chunks that make up the region surface: all cold chunks, minus the hidden ones. The cold list itself when nothing is hidden.</summary>
+    private List<ChunkMeshCopy> DrawnChunks(Region r)
+    {
+        if (_hidden == null || _hidden.Count == 0) return r.Chunks;
+        List<ChunkMeshCopy>? list = null;
+        for (int i = 0; i < r.Chunks.Count; i++)
+        {
+            if (!IsHidden(r, r.Chunks[i])) continue;
+            list = new List<ChunkMeshCopy>(r.Chunks.Count);
+            for (int j = 0; j < r.Chunks.Count; j++) if (!IsHidden(r, r.Chunks[j])) list.Add(r.Chunks[j]);
+            break;
+        }
+        return list ?? r.Chunks;
+    }
+
+    /// <summary>Hides or shows a chunk (it need not have a mesh yet). Reaches the server in the next pre-draw, in the same frame whatever the budget.</summary>
+    internal void SetChunkHidden(Int3 chunk, bool hidden)
+    {
+        _hidden ??= new();
+        if (hidden ? !_hidden.Add(chunk) : !_hidden.Remove(chunk)) return;
+        if (!_chunks.TryGetValue(chunk, out var copy)) return;
+        var region = _regions[RegionOf(chunk)];
+        BeginBatch();
+        if (region.Hot != null && region.Hot.TryGetValue(copy, out var hot))
+        {
+            if (hot.Instance.IsValid) RenderingServer.InstanceSetVisible(hot.Instance, _visible && !hidden && !(DebugCullHide && hot.Culled));
+        }
+        else
+        {
+            region.ColdDirty = true;
+            MarkDirty(region);
+        }
+        EndBatch();
+    }
+
+    // ------------------------------------------------------------------ material override (VoxelWorld.MaterialOverride)
+
+    private ChunkMaterialOverride? _ovr;
+    private bool _ovrWarned;
+
+    /// <summary>Draws every region with <paramref name="material"/> instead of the stock material (null = stock, byte-identical to never having set
+    /// one). Applied to existing instances at once. A shader material whose shader declares <c>ao_occupancy</c> only makes sense on a
+    /// shader-AO renderer, and one without <c>voxel_palette</c> not on a compact one: such a combination is not applied (a warning says why).</summary>
+    internal void SetMaterialOverride(Material? material)
+    {
+        _ovr?.Dispose();
+        _ovr = null;
+        if (material != null && GodotObject.IsInstanceValid(material))
+        {
+            var o = new ChunkMaterialOverride(material);
+            if (Accepts(o)) _ovr = o; else o.Dispose();
+        }
+        _ovrSource = material;
+        foreach (var r in _regions.Values)
+        {
+            if (r.Instance.IsValid) ApplyOverride(r.Instance, r);
+            if (r.Hot != null)
+                foreach (var h in r.Hot.Values)
+                    if (h.Instance.IsValid) ApplyOverride(h.Instance, r);
+        }
+        _ovrApplied = _ovr != null;
+    }
+
+    private Material? _ovrSource;
+
+    private bool Accepts(ChunkMaterialOverride o)
+    {
+        string? problem = null;
+        if (_compact != null && !(o.IsDerived && o.HasPalette)) problem = "the world uses CompactVertices, so the material needs a ShaderMaterial whose shader declares voxel_palette (include voxel.gdshaderinc with VOXEL_COMPACT)";
+        else if (!_shaderAo && o.HasOccupancy) problem = "its shader declares ao_occupancy (shader AO) but this renderer meshes with baked AO (ShaderAo off, or a LOD level above ShaderAoMaxLevel)";
+        if (problem != null)
+        {
+            if (!_ovrWarned) GD.PushWarning($"VoxelKit: MaterialOverride not applied on LOD {Lod}: {problem}.");
+            _ovrWarned = true;
+            return false;
+        }
+        if (_shaderAo && o.IsDerived && !o.HasOccupancy && !_ovrWarned)
+        {
+            _ovrWarned = true;
+            GD.PushWarning("VoxelKit: MaterialOverride shader declares no ao_occupancy: this world uses shader AO, so ambient occlusion will not show (include voxel.gdshaderinc with VOXEL_SHADER_AO_ARRAY, or set ShaderAo = false).");
+        }
+        return true;
+    }
+
+    private void ApplyOverride(Rid instance, Region r)
+    {
+        if (_ovr == null) { if (_ovrApplied) RenderingServer.InstanceGeometrySetMaterialOverride(instance, default); return; }
+        int slot = _shaderAo ? r.AoPage : 0;
+        if (slot < 0) return;
+        RenderingServer.InstanceGeometrySetMaterialOverride(instance, _ovr.Get(slot, rid => ConfigureOverride(rid, slot)));
+        _ovrApplied = true;
+    }
+
+    private bool _ovrApplied;
+
+    private void ConfigureOverride(Rid rid, int slot)
+    {
+        var o = _ovr!;
+        if (_shaderAo && o.HasOccupancy) RenderingServer.MaterialSetParam(rid, OccupancyParam, _pages[slot].Texture);
+        if (_compact != null)
+        {
+            RenderingServer.MaterialSetParam(rid, PaletteParam, _compact.Texture);
+            _axisNormals ??= RegionSurface.DecodedAxisNormals(_voxelSize) ?? ExactAxes;
+            RenderingServer.MaterialSetParam(rid, VoxelSizeParam, _voxelSize);
+            RenderingServer.MaterialSetParam(rid, AxisNormalParam, Variant.From(_axisNormals));
+        }
+    }
+
+    /// <summary>Per frame: mirrors parameter changes of the user's shader material; re-derives when it was freed or got another shader.</summary>
+    private void SyncOverride()
+    {
+        if (!_ovr!.IsCurrent) { SetMaterialOverride(_ovrSource != null && GodotObject.IsInstanceValid(_ovrSource) ? _ovrSource : null); return; }
+        _ovr.Sync();
     }
 
     /// <summary>Copies changes of <see cref="Conversions.SharedMaterial"/>'s tuning uniforms to every page material.</summary>

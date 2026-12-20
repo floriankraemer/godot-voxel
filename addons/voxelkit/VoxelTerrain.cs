@@ -233,6 +233,22 @@ public partial class VoxelTerrain : Node3D
         set { _layers = value; _render?.SetLayerMask(value); }
     }
 
+    /// <summary>
+    /// A material to draw the terrain's chunks with instead of the stock VoxelKit material, on every LOD level; null (default) = stock,
+    /// output unchanged. Live. Same rules as <see cref="VoxelWorld.MaterialOverride"/> (include <c>voxel.gdshaderinc</c> with
+    /// <c>VOXEL_SHADER_AO_ARRAY</c> when <see cref="ShaderAo"/> is on, plus <c>VOXEL_COMPACT</c> with <see cref="CompactVertices"/>).
+    /// With <see cref="CoarseShaderAo"/> off, levels above 0 are meshed with baked AO: an override built for shader AO (it declares
+    /// <c>ao_occupancy</c>) is then applied to level 0 only, and the coarse levels keep the stock material (a warning is printed once
+    /// per level); use an override without <c>ao_occupancy</c> to restyle every level.
+    /// </summary>
+    public Material? MaterialOverride
+    {
+        get => _materialOverride;
+        set { _materialOverride = value; _render?.SetMaterialOverride(value); }
+    }
+
+    private Material? _materialOverride;
+
     // ---- state ----
 
     /// <summary>The palette given to <see cref="Start"/>; null before.</summary>
@@ -390,6 +406,7 @@ public partial class VoxelTerrain : Node3D
         };
         _render.SetVisible(IsVisibleInTree());
         if (_layers != 1) _render.SetLayerMask(_layers);
+        if (_materialOverride != null) _render.SetMaterialOverride(_materialOverride);
         ApplyShadows();
         _colliders = new ChunkColliders(world.Space, CollisionLayer, GetInstanceId(), _voxelSize) { PoolCapacity = 256 };
         if (OcclusionCulling)
