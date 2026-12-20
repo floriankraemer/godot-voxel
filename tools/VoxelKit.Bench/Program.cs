@@ -64,6 +64,9 @@ internal static class Program
                  "Sparse memory per chunk, plain", "Sparse memory per chunk, packed", "Sparse memory, 4600 chunks, plain", "Sparse memory, 4600 chunks, packed at rest",
                  "Sparse memory, 4600 chunks, packed + decoded", "Mesh throughput, VoxelVolume (same data)", "Mesh throughput, SparseVolume cold", "Mesh throughput, SparseVolume warm"], SparseStore);
 
+        Section(["Region store save, deflate", "Region store load, deflate", "Region store bytes/chunk, deflate",
+                 "Region store save, no deflate", "Region store load, no deflate", "Region store bytes/chunk, no deflate"], RegionStore);
+
         Report.PrintTable(Rows, Console.Out);
         var (pass, fail, skipped, info) = Report.Count(Rows);
         Console.WriteLine();
@@ -684,6 +687,59 @@ internal static class Program
     }
 
     // ---------------------------------------------------------------- sparse store
+
+    private static void RegionStore(List<BenchRow> rows)
+    {
+        // Heightmap terrain, 8 x 3 x 8 chunks, carved with 1 m spheres at random surface points; the chunks whose
+        // version changed are the "edited" chunks a streaming world would persist.
+        var gen = new HeightmapGenerator { Seed = 1, BaseHeight = 40, Amplitude = 24, Frequency = 1f / 128f };
+        var vol = new VoxelVolume(new Int3(8, 3, 8));
+        var buf = new byte[VoxelVolume.ChunkVolume];
+        for (int z = 0; z < 8; z++) for (int y = 0; y < 3; y++) for (int x = 0; x < 8; x++)
+        { gen.Generate(new Int3(x, y, z), 0, buf); vol.WriteChunk(new Int3(x, y, z), buf); }
+        var before = new Dictionary<Int3, uint>();
+        for (int z = 0; z < 8; z++) for (int y = 0; y < 3; y++) for (int x = 0; x < 8; x++) before[new Int3(x, y, z)] = vol.ChunkVersion(new Int3(x, y, z));
+        var rng = new Random(5);
+        int carves = _quick ? 20 : 60;
+        for (int i = 0; i < carves; i++)
+        {
+            int x = rng.Next(20, vol.Size.X - 20), z = rng.Next(20, vol.Size.Z - 20);
+            for (int y = vol.Size.Y - 2; y > 4; y--)
+                if (vol.Get(x, y, z) != 0) { VoxelEdit.CarveSphere(vol, _pal, new Vector3(x + .5f, y + .5f, z + .5f), 12.5f, BenchScene.CarvePower); break; }
+        }
+        var edited = before.Where(kv => vol.ChunkVersion(kv.Key) != kv.Value).Select(kv => kv.Key).ToArray();
+        if (edited.Length == 0) throw new InvalidOperationException("no chunk was edited");
+        var data = edited.Select(c => { var a = new byte[VoxelVolume.ChunkVolume]; vol.ReadChunk(c, a); return a; }).ToArray();
+
+        foreach (bool deflate in new[] { true, false })
+        {
+            string tag = deflate ? "deflate" : "no deflate";
+            string dir = Path.Combine(Path.GetTempPath(), "vkr-bench-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                using var store = new ChunkRegionStore(dir, new ChunkRegionStoreOptions { Deflate = deflate });
+                for (int i = 0; i < edited.Length; i++) store.Save(edited[i], data[i]); // warm up
+                int reps = _quick ? 3 : 10;
+                var sw = Stopwatch.StartNew();
+                for (int r = 0; r < reps; r++) for (int i = 0; i < edited.Length; i++) store.Save(edited[i], data[i]);
+                double saveUs = sw.Elapsed.TotalMilliseconds * 1000 / (reps * edited.Length);
+                sw.Restart();
+                for (int r = 0; r < reps; r++) for (int i = 0; i < edited.Length; i++) store.TryLoad(edited[i], buf);
+                double loadUs = sw.Elapsed.TotalMilliseconds * 1000 / (reps * edited.Length);
+                store.Dispose();
+                long bytes = 0;
+                foreach (var f in Directory.GetFiles(dir, "*.vkr")) bytes += new FileInfo(f).Length;
+                using var again = new ChunkRegionStore(dir, new ChunkRegionStoreOptions { Deflate = deflate });
+                var cmp = new byte[VoxelVolume.ChunkVolume];
+                for (int i = 0; i < edited.Length; i++)
+                    if (!again.TryLoad(edited[i], cmp) || !cmp.AsSpan().SequenceEqual(data[i])) throw new InvalidOperationException("region store round trip mismatch");
+                rows.Add(BenchRow.Info($"Region store save, {tag}", "us/chunk", saveUs, $"{edited.Length} edited chunks, includes {reps}x overwrite garbage"));
+                rows.Add(BenchRow.Info($"Region store load, {tag}", "us/chunk", loadUs));
+                rows.Add(BenchRow.Info($"Region store bytes/chunk, {tag}", "bytes", (double)bytes / edited.Length, $"file bytes incl. superseded records (upper bound), 32768 raw"));
+            }
+            finally { try { Directory.Delete(dir, true); } catch (IOException) { } }
+        }
+    }
 
     private static void SparseStore(List<BenchRow> rows)
     {
