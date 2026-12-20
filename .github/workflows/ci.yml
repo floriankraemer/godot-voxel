@@ -63,6 +63,7 @@ jobs:
         with:
           use_oidc: true
           files: TestResults/**/coverage.cobertura.xml
+          disable_search: true
           flags: core
           fail_ci_if_error: false
 
