@@ -387,4 +387,66 @@ public class MeshSchedulerTests
         var results = Drain(s);
         Assert.Single(results);
     }
+
+    [Fact]
+    public void Reprioritize_ReordersQueuedChunksByNewDistance()
+    {
+        // One worker stalls once ReadyMeshLimit results wait, so the rest stays queued while we re-rank it.
+        var v = VolumeWithOneVoxelPerChunk(8, 8, 4); // 256 chunks
+        using var s = new MeshScheduler(v, Pal, 1f, 1);
+        var far = new System.Numerics.Vector3(0.5f, 0.5f, 0.5f);
+        var focus = new System.Numerics.Vector3(7.5f, 7.5f, 3.5f);
+        for (int z = 0; z < 4; z++) for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++)
+            s.Request(new Int3(x, y, z), MeshScheduler.PriorityOf(new Int3(x, y, z), far));
+        TestData.WaitUntil(() => s.Pending == 256, "all pending", 5000);
+        Thread.Sleep(300); // worker stalls at the ready limit
+        s.Reprioritize(focus);
+
+        var order = new List<Int3>();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (order.Count < 256)
+        {
+            if (s.TryTakeResult(out var c, out var d)) { order.Add(c); s.Return(d); continue; }
+            if (sw.ElapsedMilliseconds > 15000) Assert.Fail("timeout");
+            Thread.Sleep(1);
+        }
+        Assert.Equal(256, order.Distinct().Count());
+        // Skip what was meshed (or in flight) before the re-rank.
+        var tail = order.Skip(MeshScheduler.ReadyMeshLimit + 2).Select(c => MeshScheduler.PriorityOf(c, focus)).ToList();
+        Assert.True(tail.Count > 100);
+        for (int i = 1; i < tail.Count; i++) Assert.True(tail[i - 1] <= tail[i], $"order broken at {i}");
+    }
+
+    [Fact]
+    public void Reprioritize_ConcurrentWithRequestsAndCompletion_LosesAndDuplicatesNothing()
+    {
+        var v = VolumeWithOneVoxelPerChunk(6, 6, 6);
+        using var s = new MeshScheduler(v, Pal, 1f, 3);
+        using var cts = new CancellationTokenSource();
+        var rnd = new Random(7);
+        var reprio = Task.Run(() =>
+        {
+            var r = new Random(3);
+            while (!cts.IsCancellationRequested)
+                s.Reprioritize(new System.Numerics.Vector3(r.Next(6), r.Next(6), r.Next(6)));
+        });
+        var seen = new HashSet<Int3>();
+        for (int round = 0; round < 5; round++)
+        {
+            for (int z = 0; z < 6; z++) for (int y = 0; y < 6; y++) for (int x = 0; x < 6; x++)
+                s.Request(new Int3(x, y, z), rnd.Next(1000));
+            seen.Clear();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (seen.Count < 216 || s.Pending > 0)
+            {
+                if (s.TryTakeResult(out var c, out var d)) { Assert.True(seen.Add(c), "duplicate result " + c); s.Return(d); continue; }
+                if (sw.ElapsedMilliseconds > 15000) Assert.Fail($"timeout, Pending = {s.Pending}");
+                Thread.Sleep(1);
+            }
+            Assert.Equal(216, seen.Count);
+        }
+        cts.Cancel();
+        reprio.Wait();
+        Assert.Equal(0, s.Pending);
+    }
 }

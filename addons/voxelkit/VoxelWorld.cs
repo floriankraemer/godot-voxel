@@ -50,6 +50,7 @@ public partial class VoxelWorld : Node3D
     private float _voxelSize = Constants.WorldVoxelSize;
 
     private MeshScheduler? _scheduler;
+    private Int3 _lastCamCell = new(int.MinValue, 0, 0);
     private ChunkRenderer? _renderer;
     private ChunkColliders? _colliders;
     private bool _active;
@@ -215,7 +216,14 @@ public partial class VoxelWorld : Node3D
         renderer.SetWorldTransform(xf);
         colliders.SetWorldTransform(xf);
 
-        // 1. dirty chunks to the scheduler, prioritised by distance to the camera.
+        // 1. dirty chunks to the scheduler, prioritised by distance to the camera. When the camera enters another
+        // chunk cell, queued chunks are re-ranked so the ones near it are meshed first.
+        var camCell = new Int3((int)MathF.Floor(camChunk.X), (int)MathF.Floor(camChunk.Y), (int)MathF.Floor(camChunk.Z));
+        if (camCell != _lastCamCell)
+        {
+            _lastCamCell = camCell;
+            if (sched.Pending > 0) sched.Reprioritize(new System.Numerics.Vector3(camChunk.X, camChunk.Y, camChunk.Z));
+        }
         while (_volume.TryDequeueDirty(out var dirty))
             sched.Request(dirty, PriorityOf(dirty, camChunk));
 
@@ -277,12 +285,8 @@ public partial class VoxelWorld : Node3D
         return (Xf.AffineInverse() * pos) / (VoxelVolume.ChunkSize * _voxelSize);
     }
 
-    private static int PriorityOf(Int3 c, Vector3 camChunk)
-    {
-        float dx = c.X + 0.5f - camChunk.X, dy = c.Y + 0.5f - camChunk.Y, dz = c.Z + 0.5f - camChunk.Z;
-        float d = (dx * dx + dy * dy + dz * dz) * 64f;
-        return d >= 1e9f ? 1_000_000_000 : (int)d;
-    }
+    private static int PriorityOf(Int3 c, Vector3 camChunk) =>
+        MeshScheduler.PriorityOf(c, new System.Numerics.Vector3(camChunk.X, camChunk.Y, camChunk.Z));
 
     /// <summary>The node's world transform; usable before the node is in the tree.</summary>
     private Transform3D Xf => IsInsideTree() ? GlobalTransform : Transform;

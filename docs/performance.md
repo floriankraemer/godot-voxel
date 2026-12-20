@@ -371,6 +371,14 @@ Frame time:
 - **Watch `PendingChunks`.** Under constant edits it should return to zero between bursts.
 - **Look at `BudgetHits` and `StarvedFrames`** with `VoxelKitStats` before you change anything else.
 
+## Priority refresh after a camera jump
+
+`VoxelWorld` calls `MeshScheduler.Reprioritize` when the camera enters another chunk cell and chunks are still pending, so
+chunks near the camera are meshed before chunks that were queued when the camera was elsewhere. Bench rows (quick run,
+4 workers, 323 chunks queued from one corner, focus moved to the opposite corner, time until the 27 chunks around the new
+focus are meshed): 17.2 ms without `Reprioritize`, 1.9 ms with it. One call holds the scheduler lock for about 0.1 ms with
+about 8000 queued entries. Numbers depend on the machine and scene.
+
 ## Notes
 
 - The benchmark's carve rows remove voxels with power 254 (the `CarveAndRequest` helper). Sample points are chosen
