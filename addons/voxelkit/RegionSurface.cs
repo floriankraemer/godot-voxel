@@ -36,22 +36,66 @@ internal sealed class ChunkMeshCopy
 
     public ChunkMeshCopy(int ox, int oy, int oz) { Ox = ox; Oy = oy; Oz = oz; }
 
-    /// <summary>Replaces the copy with the render part of <paramref name="d"/>. Reuses the arrays when they are big enough.</summary>
+    /// <summary>Test hook: compare every packed result with the per-vertex computation done here (the pre-packing
+    /// path). Slow. A mismatch is reported once and the computed values are used.</summary>
+    internal static bool VerifyPacked;
+    private static int _verifyPackedLeft = 8;
+
+    /// <summary>Replaces the copy with the render part of <paramref name="d"/>. Reuses the arrays when they are big enough.
+    /// When the worker already packed the mesh (<see cref="MeshData.HasPacked"/>, same voxel size) the packed position
+    /// and material arrays are swapped in (<paramref name="d"/> gets this copy's old arrays, and loses its packed
+    /// state); otherwise the per-vertex work is done here.</summary>
     public void CopyFrom(MeshData d, float voxelSize)
     {
         int n = d.VertexCount, ni = d.IndexCount;
-        if (PosNrm.Length < n)
-        {
-            int cap = PosNrm.Length == 0 ? n : n + n / 4;
-            PosNrm = new uint[cap];
-            Colors = new uint[cap];
-            Mat = new ushort[cap];
-        }
-        if (Indices.Length < ni) Indices = new int[Indices.Length == 0 ? ni : ni + ni / 4];
+        if (Colors.Length < n) Colors = new uint[n + n / 4];
+        if (Indices.Length < ni) Indices = new int[ni + ni / 4];
         VertexCount = n;
         IndexCount = ni;
-        MatCount = 0;
 
+        bool packed = d.HasPacked && d.PackedVoxelSize == voxelSize && d.PackedPosNrm != null && d.PackedMat != null
+            && d.PackedPosNrm.Length >= n && d.PackedMat.Length >= n;
+        bool bad;
+        if (packed && (VerifyPacked || _verifyPackedLeft > 0)) packed = VerifyAgainstPacked(d, voxelSize);
+        if (packed)
+        {
+            (PosNrm, d.PackedPosNrm) = (d.PackedPosNrm!, PosNrm);
+            (Mat, d.PackedMat) = (d.PackedMat!, Mat);
+            int mc = d.PackedMatCount;
+            if (MatTable.Length < mc) MatTable = new NVector3[Math.Max(mc, MatTable.Length * 2)];
+            d.PackedMatTable.AsSpan(0, mc).CopyTo(MatTable);
+            MatCount = mc;
+            MinX = d.PackedMinX; MinY = d.PackedMinY; MinZ = d.PackedMinZ; MaxX = d.PackedMaxX; MaxY = d.PackedMaxY; MaxZ = d.PackedMaxZ;
+            bad = d.PackedOffGrid;
+            d.HasPacked = false;
+        }
+        else
+        {
+            if (PosNrm.Length < n) PosNrm = new uint[n + n / 4];
+            if (Mat.Length < n) Mat = new ushort[n + n / 4];
+            bad = ComputePacked(d, voxelSize);
+        }
+        d.Colors.AsSpan(0, n).CopyTo(Colors);
+        d.Indices.AsSpan(0, ni).CopyTo(Indices);
+        if (d.HasOccupancy && d.Occupancy != null)
+        {
+            Occupancy ??= new byte[MeshData.OccupancyBytes];
+            d.Occupancy.AsSpan(0, MeshData.OccupancyBytes).CopyTo(Occupancy);
+        }
+        else Occupancy = null;
+        if (bad && !_warned)
+        {
+            _warned = true;
+            GD.PushWarning("ChunkRenderer: a chunk mesh has vertices off the voxel grid; they were snapped to it.");
+        }
+    }
+
+    /// <summary>Computes the packed form of <paramref name="d"/> here into this copy's arrays (the arrays must be
+    /// long enough). Returns true when a vertex was off the voxel grid.</summary>
+    private bool ComputePacked(MeshData d, float voxelSize)
+    {
+        int n = d.VertexCount;
+        MatCount = 0;
         float inv = 1f / voxelSize;
         int minX = int.MaxValue, minY = int.MaxValue, minZ = int.MaxValue, maxX = int.MinValue, maxY = int.MinValue, maxZ = int.MinValue;
         var pos = d.Positions;
@@ -92,20 +136,26 @@ internal sealed class ChunkMeshCopy
             }
             mat[i] = (ushort)lastIdx;
         }
-        d.Colors.AsSpan(0, n).CopyTo(Colors);
-        d.Indices.AsSpan(0, ni).CopyTo(Indices);
-        if (d.HasOccupancy && d.Occupancy != null)
-        {
-            Occupancy ??= new byte[MeshData.OccupancyBytes];
-            d.Occupancy.AsSpan(0, MeshData.OccupancyBytes).CopyTo(Occupancy);
-        }
-        else Occupancy = null;
         MinX = minX; MinY = minY; MinZ = minZ; MaxX = maxX; MaxY = maxY; MaxZ = maxZ;
-        if (bad && !_warned)
-        {
-            _warned = true;
-            GD.PushWarning("ChunkRenderer: a chunk mesh has vertices off the voxel grid; they were snapped to it.");
-        }
+        return bad;
+    }
+
+    /// <summary>Debug check: the worker's packed form must equal what <see cref="ComputePacked"/> gives. Returns true
+    /// when it does (the packed data may be used); on a mismatch warns once and returns false.</summary>
+    private bool VerifyAgainstPacked(MeshData d, float voxelSize)
+    {
+        _verifyPackedLeft--;
+        int n = d.VertexCount;
+        var refPn = new uint[n];
+        var refMat = new ushort[n];
+        var probe = new ChunkMeshCopy(0, 0, 0) { PosNrm = refPn, Mat = refMat };
+        probe.ComputePacked(d, voxelSize);
+        bool ok = d.PackedMatCount == probe.MatCount && probe.MinX == d.PackedMinX && probe.MinY == d.PackedMinY
+            && probe.MinZ == d.PackedMinZ && probe.MaxX == d.PackedMaxX && probe.MaxY == d.PackedMaxY && probe.MaxZ == d.PackedMaxZ;
+        for (int i = 0; ok && i < probe.MatCount; i++) ok = probe.MatTable[i] == d.PackedMatTable[i];
+        for (int i = 0; ok && i < n; i++) ok = refPn[i] == d.PackedPosNrm![i] && refMat[i] == d.PackedMat![i];
+        if (!ok) GD.PushWarning("ChunkRenderer: the worker-packed mesh differs from the per-vertex computation; using the latter.");
+        return ok;
     }
 
     private int FindOrAdd(float e, float r, float m)
@@ -224,8 +274,9 @@ internal static class RegionSurface
     private sealed class EncodeJob
     {
         public List<ChunkMeshCopy> Chunks = null!;
-        public byte[] Vb = null!, Ab = null!, Ib = null!;
-        public int[] BaseV = null!, BaseI = null!;
+        /// <summary>Grow-only buffers, longer than the data; only the first bytes of a rebuild are meaningful.</summary>
+        public byte[] Vb = [], Ab = [], Ib = [];
+        public int[] BaseV = [], BaseI = [];
         public bool Wide;
         public int NBase;
         public float Vs;
@@ -285,26 +336,49 @@ internal static class RegionSurface
         }
     }
 
+    private static readonly EncodeJob Job = new();
+    private static Godot.Collections.Dictionary? _surface;
+    // Dictionary keys made once (a string key would be marshalled to a native string on every access).
+    private static readonly Variant KVertexData = "vertex_data", KAttributeData = "attribute_data", KIndexData = "index_data",
+        KVertexCount = "vertex_count", KIndexCount = "index_count", KAabb = "aabb";
+
+    /// <summary>Grow-only: a buffer is replaced when too small, or when it is far bigger than needed and large.</summary>
+    private static void Ensure(ref byte[] b, int n)
+    {
+        if (b.Length < n || (b.Length > (8 << 20) && b.Length > n * 4)) b = new byte[n + n / 4];
+    }
+
+    private static void Ensure(ref int[] b, int n)
+    {
+        if (b.Length < n) b = new int[n + n / 2];
+    }
+
     /// <summary>
     /// The surface dictionary of a region for <c>RenderingServer.MeshAddSurface</c>. Only valid when
-    /// <see cref="FastPath"/> is true. Allocates the three byte buffers it hands to the server (once per rebuild).
+    /// <see cref="FastPath"/> is true. The encode buffers, the job and the dictionary are reused between calls, so the
+    /// returned dictionary is the same object every time and is valid until the next call: pass it to the server, then
+    /// call <see cref="ReleaseSurface"/>. The only copies left are the three native byte arrays the server API takes.
     /// </summary>
     public static Godot.Collections.Dictionary Encode(List<ChunkMeshCopy> chunks, int vc, int ic, float vs)
     {
         long nrmOff = _nrmOffA * vc + _nrmOffB;
         int vbytes = (int)Math.Max(nrmOff + (long)vc * _nrmStride, (long)vc * _posStride);
-        var job = new EncodeJob
-        {
-            Chunks = chunks,
-            Vb = new byte[vbytes],
-            Ab = new byte[vc * _attrStride],
-            Wide = vc > _index16Max,
-            NBase = (int)(nrmOff / 4),
-            Vs = vs,
-            BaseV = new int[chunks.Count],
-            BaseI = new int[chunks.Count],
-        };
-        job.Ib = new byte[ic * (job.Wide ? 4 : 2)];
+        int abytes = vc * _attrStride;
+        var job = Job;
+        job.Chunks = chunks;
+        Ensure(ref job.Vb, vbytes);
+        Ensure(ref job.Ab, abytes);
+        // Reused buffers hold the previous rebuild: zero the used part so that padding bytes, if the format has any,
+        // are 0 as in a fresh array (one memset, a few microseconds).
+        job.Vb.AsSpan(0, vbytes).Clear();
+        job.Ab.AsSpan(0, abytes).Clear();
+        job.Wide = vc > _index16Max;
+        job.NBase = (int)(nrmOff / 4);
+        job.Vs = vs;
+        Ensure(ref job.BaseV, chunks.Count);
+        Ensure(ref job.BaseI, chunks.Count);
+        int ibytes = ic * (job.Wide ? 4 : 2);
+        Ensure(ref job.Ib, ibytes);
         int bv = 0, bi = 0;
         for (int k = 0; k < chunks.Count; k++)
         {
@@ -316,18 +390,35 @@ internal static class RegionSurface
         // One pass over the vertices of every chunk (about 50 ns per vertex in the unoptimized dev build). Encoding the
         // chunks of a region in parallel was measured and was slower for single edits (thread-pool wake-up).
         for (int k = 0; k < chunks.Count; k++) job.Run(k);
+        job.Chunks = null!;
 
-        var d = _template!.Duplicate();
-        var vb = job.Vb;
-        var ab = job.Ab;
-        var ib = job.Ib;
-        d["vertex_data"] = vb;
-        d["attribute_data"] = ab;
-        d["vertex_count"] = vc;
-        d["index_data"] = ib;
-        d["index_count"] = ic;
-        d["aabb"] = Bounds(chunks, vs);
+        if (_surface == null)
+        {
+            _surface = _template!.Duplicate();
+            _surface.Remove(KVertexData);
+            _surface.Remove(KAttributeData);
+            _surface.Remove(KIndexData);
+        }
+        var d = _surface;
+        // Variant.CreateFrom(Span) makes the one native copy of the bytes; the temporaries are disposed so that the
+        // native arrays are referenced by the dictionary only.
+        using (var v = Variant.CreateFrom(job.Vb.AsSpan(0, vbytes))) d[KVertexData] = v;
+        using (var v = Variant.CreateFrom(job.Ab.AsSpan(0, abytes))) d[KAttributeData] = v;
+        using (var v = Variant.CreateFrom(job.Ib.AsSpan(0, ibytes))) d[KIndexData] = v;
+        d[KVertexCount] = vc;
+        d[KIndexCount] = ic;
+        d[KAabb] = Bounds(chunks, vs);
         return d;
+    }
+
+    /// <summary>Drops the dictionary's references to the byte arrays of the last <see cref="Encode"/> (the server has
+    /// its own by now), so their native memory is free before the next rebuild.</summary>
+    public static void ReleaseSurface()
+    {
+        if (_surface == null) return;
+        _surface.Remove(KVertexData);
+        _surface.Remove(KAttributeData);
+        _surface.Remove(KIndexData);
     }
 
     /// <summary>
@@ -440,6 +531,7 @@ internal static class RegionSurface
         _template = reference.Duplicate();
         FastPath = true;
         string? diff = Compare(reference, Encode(chunks, vc, ic, vs));
+        ReleaseSurface();
         if (diff != null) { FastPath = false; why = diff; return false; }
         why = "";
         return true;

@@ -155,6 +155,41 @@ RESULT: PASS | NOT PASSED
 
 Each row shows its value, its budget, and a note. Use `--json` to compare runs.
 
+## In-engine harness
+
+The core benchmark cannot see main-thread cost. `demo/perf/PerfHarness.cs` (scene `demo/perf/perf.tscn`, not part of the
+add-on) builds the bench scene (`tools/VoxelKit.Bench/BenchScene.cs`, 323 chunks at 8 cm), loads it into a `VoxelWorld`
+with a camera, waits for the initial pass, then carves 200 spheres (r = 1 m, deterministic points, 4 per frame, no debris)
+and prints a summary from `VoxelKitStats`: main-thread apply time (total and per carve; chunk copy and region encode plus
+server calls), managed bytes allocated on the main thread (`GC.GetAllocatedBytesForCurrentThread`) over the carve phase,
+gen0 GC count, and average and p99 frame time (p99 of apply per frame as well).
+
+```
+tools/perf/run-perf.sh 3                      # builds the demo project, runs the scene 3 times
+tools/perf/run-perf.sh 1 --carves=400 --ao=0  # extra harness args: --carves=N --per-frame=N --radius=M --ao=0|1
+```
+
+which runs, per run:
+
+```
+Godot_v4.8-rc2_mono_win64_console.exe --path . --rendering-driver vulkan --windowed --minimized --resolution 640x360 \
+    --disable-vsync res://demo/perf/perf.tscn -- --carves=200
+```
+
+Do not use `--headless` (or `--display-driver headless`) for the numbers: the dummy renderer never emits
+`RenderingServer.frame_pre_draw`, so region re-uploads (`RegionSurface.Calibrate`, the encoding, the occupancy textures)
+never run and only the chunk copy is measured. A minimized window with the Vulkan driver runs them for real. Frame time
+is capped near 60 fps while minimized, so look at the apply figures rather than the frame average. The numbers come from
+the Debug build Godot makes, which is slower than a release build.
+
+Two hooks prove that a change does not alter what is uploaded (both internal, off by default):
+
+- `--hash` prints a hash of the last surface bytes (vertex, attribute and index data, bounds, and the occupancy texture
+  source) of every region after the run. Chunks are put in a canonical order in this mode, so the hash is the same on
+  every run and can be compared between two builds of the library.
+- `--verify` compares every region upload and every worker-packed mesh with the engine's own array path and with the
+  per-vertex computation, and warns on a difference.
+
 ## Memory figures
 
 From the source comments and from the field types:

@@ -40,7 +40,7 @@ public partial class PerfHarness : Node3D
             else if (a.StartsWith("--per-frame=")) _perFrame = int.Parse(a[12..]);
             else if (a.StartsWith("--radius=")) _radius = float.Parse(a[9..], System.Globalization.CultureInfo.InvariantCulture);
             else if (a == "--hash") _hash = 1;
-            else if (a == "--verify") RegionSurface.VerifyAlways = true;
+            else if (a == "--verify") { RegionSurface.VerifyAlways = true; ChunkMeshCopy.VerifyPacked = true; }
             else if (a.StartsWith("--ao=")) _shaderAo = int.Parse(a[5..]);
         }
         VoxelKitStats.Enabled = true;
@@ -164,7 +164,7 @@ public partial class PerfHarness : Node3D
         GD.Print("PERF | ---- summary ----");
         GD.Print($"PERF | carves {_points.Count} (r={_radius} m), frames {_frameMs.Count}, wall {wall:0} ms, chunks applied {VoxelKitStats.Applies}, vertices {VoxelKitStats.Vertices}");
         GD.Print($"PERF | main apply total {apply:0.00} ms ({apply / n:0.000} ms/carve)  [copy {arrays:0.00} ms/{arrays / n:0.000}, region encode+server {server:0.00} ms/{server / n:0.000}]");
-        GD.Print($"PERF | collision faces {faces:0.00} ms, colliders {coll:0.00} ms, world _Process total {world:0.00} ms");
+        GD.Print($"PERF | collision faces {faces:0.00} ms ({VoxelKitStats.CollisionVertices * 12 / 1024} KiB of Vector3[]), colliders {coll:0.00} ms, world _Process total {world:0.00} ms");
         GD.Print($"PERF | main-thread managed alloc {alloc / 1024.0:0} KiB ({alloc / 1024.0 / n:0.0} KiB/carve), gen0 GCs {gc0}");
         GD.Print($"PERF | frame time avg {_frameMs.Average():0.00} ms, p99 {Percentile(_frameMs, 0.99):0.00} ms, max {_frameMs.Max():0.00} ms; apply-per-frame p99 {Percentile(_applyMs, 0.99):0.000} ms");
         if (_hash != 0) GD.Print($"PERF | final upload hash {ChunkRenderer.DebugFinalHash():x16} over {ChunkRenderer.DebugHashes!.Count} regions");

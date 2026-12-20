@@ -169,7 +169,7 @@ public partial class VoxelWorld : Node3D
         bool shaderAo = ShaderAo;
         _renderer = new ChunkRenderer(world.Scenario, _voxelSize, shaderAo, RenderRegionShift);
         _colliders = new ChunkColliders(world.Space, CollisionLayer, GetInstanceId(), _voxelSize);
-        _scheduler = new MeshScheduler(vol, _palette!, _voxelSize, MeshWorkers > 0 ? MeshWorkers : Math.Max(1, System.Environment.ProcessorCount - 2), shaderAo);
+        _scheduler = new MeshScheduler(vol, _palette!, _voxelSize, MeshWorkers > 0 ? MeshWorkers : Math.Max(1, System.Environment.ProcessorCount - 2), shaderAo) { PackRender = true };
         _initial.Clear();
         var camChunk = CameraInChunkUnits();
         foreach (var c in vol.NonEmptyChunks())

@@ -90,6 +90,15 @@ public sealed class MeshScheduler : IDisposable
     // before a job, so one pass over the world warms all workers instead of each one meeting its largest chunk alone.
     private int _scratchVertices, _scratchIndices, _scratchCollision;
     private int _faultReported;
+    private volatile bool _packRender;
+
+    /// <summary>
+    /// Opt-in. When true, workers also fill the packed render form of every non-empty result
+    /// (<see cref="MeshData.PackRender"/>: <see cref="MeshData.HasPacked"/> is then true), so a renderer can take it
+    /// without per-vertex work on its own thread. The existing arrays are filled as before. Set it before the first
+    /// <see cref="Request"/>; changing it later only affects chunks meshed afterwards. Default false.
+    /// </summary>
+    public bool PackRender { get => _packRender; set => _packRender = value; }
 
     /// <summary>Starts <paramref name="workers"/> background threads (at least 1).</summary>
     /// <param name="shaderAo">Shader-AO mode: results carry no baked ambient occlusion (faces merge by material alone,
@@ -354,6 +363,8 @@ public sealed class MeshScheduler : IDisposable
         data.VertexCount = v;
         data.IndexCount = i;
         data.CollisionVertexCount = c;
+        data.HasPacked = false; // a pooled buffer may carry the previous result's packed form
+        if (_packRender) data.PackRender(_voxelSize);
         if (_shaderAo)
         {
             data.Occupancy ??= new byte[MeshData.OccupancyBytes];

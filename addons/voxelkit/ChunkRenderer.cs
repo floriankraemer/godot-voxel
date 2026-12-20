@@ -71,6 +71,8 @@ internal sealed class ChunkRenderer
     private static Shader? _aoShader;
     /// <summary>Shader-AO mode: CPU source of one region's occupancy texture, shared (the image copies it).</summary>
     private static byte[]? _aoScratch;
+    /// <summary>Shader-AO mode: the image the occupancy textures are made and updated from (see <see cref="UpdateAo"/>).</summary>
+    private static Image? _aoImage;
     /// <summary>Uniforms copied from <see cref="Conversions.SharedMaterial"/> when a region material is created.</summary>
     private static readonly StringName[] SharedParams = { "variation", "ao_albedo" };
 
@@ -257,8 +259,12 @@ internal sealed class ChunkRenderer
             RegionStats.EncodeTicks += Stopwatch.GetTimestamp() - te;
             RegionSurface.VerifyIfDue(r.Chunks, vc, ic, _voxelSize, surface);
             if (DebugHashes != null && RegionSurface.FastPath) DebugHashes[r.Key] = HashSurface(surface);
-            if (RegionSurface.FastPath) RenderingServer.MeshAddSurface(r.Mesh, surface);
-            else RenderingServer.MeshAddSurfaceFromArrays(r.Mesh, RenderingServer.PrimitiveType.Triangles, RegionSurface.BuildArrays(r.Chunks, vc, ic, _voxelSize));
+            if (RegionSurface.FastPath) { RenderingServer.MeshAddSurface(r.Mesh, surface); RegionSurface.ReleaseSurface(); }
+            else
+            {
+                RegionSurface.ReleaseSurface();
+                RenderingServer.MeshAddSurfaceFromArrays(r.Mesh, RenderingServer.PrimitiveType.Triangles, RegionSurface.BuildArrays(r.Chunks, vc, ic, _voxelSize));
+            }
         }
         else
         {
@@ -355,7 +361,11 @@ internal sealed class ChunkRenderer
             DebugHashes.TryGetValue(r.Key, out ulong prev);
             DebugHashes[r.Key] = prev ^ h;
         }
-        var image = Image.CreateFromData(width, height, false, Image.Format.R8, buf);
+        // One image object for all regions: SetData replaces its contents (the server copies them), so a rebuild does not
+        // allocate a managed Image. The span overload makes the one native copy the API needs.
+        var image = _aoImage;
+        if (image == null || !GodotObject.IsInstanceValid(image)) _aoImage = image = new Image();
+        image.SetData(width, height, false, Image.Format.R8, buf.AsSpan(0, width * height));
         if (!r.AoTexture.IsValid)
         {
             r.AoTexture = RenderingServer.Texture2DCreate(image);
