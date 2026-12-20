@@ -218,7 +218,8 @@ internal sealed unsafe class MesherContext
         byte[]? centre = vol.ChunkRaw(chunk, out byte centreId, out int centreSolid);
         LastCentreSolid = centreSolid;
         if (centreSolid == 0) return false;
-        if (centreSolid == VoxelVolume.ChunkVolume &&
+        uint open = vol.OpenFaces(chunk);
+        if (centreSolid == VoxelVolume.ChunkVolume && open == 0 &&
             FacingLayerSolid(vol, new Int3(cx - 1, cy, cz), 0, Tile - 1) && FacingLayerSolid(vol, new Int3(cx + 1, cy, cz), 0, 0) &&
             FacingLayerSolid(vol, new Int3(cx, cy - 1, cz), 1, Tile - 1) && FacingLayerSolid(vol, new Int3(cx, cy + 1, cz), 1, 0) &&
             FacingLayerSolid(vol, new Int3(cx, cy, cz - 1), 2, Tile - 1) && FacingLayerSolid(vol, new Int3(cx, cy, cz + 1), 2, 0))
@@ -244,7 +245,26 @@ internal sealed unsafe class MesherContext
                     LoadRows(pm, midId, left, leftId, right, rightId, dy, dz);
             }
         }
+        if (open != 0) ClearBorder(open);
         return true;
+    }
+
+    /// <summary>Makes the 1-voxel border on the faces in <paramref name="open"/> (<see cref="IChunkSource.OpenFaces"/>) empty, so the
+    /// chunk's own voxels there get faces toward it.</summary>
+    private void ClearBorder(uint open)
+    {
+        if ((open & 3) != 0)
+        {
+            ulong keep = ~(((open & 1) != 0 ? 1UL << (Tile + 1) : 0UL) | ((open & 2) != 0 ? 1UL : 0UL));
+            for (int i = 0; i < Pad * Pad; i++) _solid[i] &= keep;
+        }
+        for (int pz = 0; pz < Pad; pz++)
+        {
+            if ((open & 4) != 0) _solid[pz * Pad + Pad - 1] = 0;
+            if ((open & 8) != 0) _solid[pz * Pad] = 0;
+        }
+        if ((open & 16) != 0) new Span<ulong>(_solid + (Pad - 1) * Pad, Pad).Clear();
+        if ((open & 32) != 0) new Span<ulong>(_solid, Pad).Clear();
     }
 
     /// <summary>True when the chunk exists and its 32 x 32 layer at local coordinate <paramref name="layer"/> on
@@ -863,4 +883,5 @@ internal readonly struct VolumeChunkSource : IChunkSource
     public bool ChunkInBounds(Int3 chunk) => _v.ChunkInBounds(chunk);
     public byte[]? ChunkRaw(Int3 chunk, out byte uniform, out int solid) => _v.ChunkRaw(chunk.X, chunk.Y, chunk.Z, out uniform, out solid);
     public uint ChunkVersion(Int3 chunk) => _v.ChunkVersion(chunk);
+    public uint OpenFaces(Int3 chunk) => 0;
 }

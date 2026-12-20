@@ -24,4 +24,11 @@ public interface IChunkSource
 
     /// <summary>Sequence-lock counter of a chunk (volatile read). 0 for a chunk the source does not hold.</summary>
     uint ChunkVersion(Int3 chunk);
+
+    /// <summary>
+    /// Faces of a chunk whose neighbour the mesher must treat as empty whatever the source holds there: bit 0 +X, 1 -X, 2 +Y,
+    /// 3 -Y, 4 +Z, 5 -Z. The chunk then gets border walls on those sides (LOD seams, see docs/streaming.md). Part of the
+    /// chunk's mesh input: a change must bump <see cref="ChunkVersion"/> like a voxel write. Default 0 (none).
+    /// </summary>
+    uint OpenFaces(Int3 chunk) => 0;
 }

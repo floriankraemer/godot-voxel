@@ -279,6 +279,30 @@ budget), not a pause.
 Resident chunks at 300 m/s stay about 19 000. A stationary `Update` is about 1 us.
 9 levels): cold start to full display of a stationary focus 165 to 185 ms (16 384 chunks, 2048 at level 0 and 1792 on each
 
+## Seams
+
+Where two levels meet, the finer terrain and the coarser one sample the generator at different points, so their surfaces differ by up to a
+few coarse cells and the missing wall between them shows the background (cracks; measured with `--scene=seams`: 114k crack pixels over 32 poses).
+`ResidencyOptions.LodSeams` (`VoxelTerrain.LodSeams`, default true in the node, false in Core) fixes this with **border walls**:
+`ClipmapLayout.SeamMask(level, chunk)` gives six bits for the faces whose neighbour is shown by another level (finer: in the hole;
+coarser: outside the footprint). The mask goes into the chunk store (`SparseVolume.SetOpenFaces`, read by the mesher through
+`IChunkSource.OpenFaces`, a default interface member, 0 for `VoxelVolume`), and `GreedyMesher` treats the neighbour across such a face as empty, so
+the chunk gets a wall down through its solid voxels on that side. Both sides of a border get one: where the finer surface is higher its
+wall closes the gap, where the coarser one is higher its wall does. The walls are buried in solid terrain elsewhere. Walls whose neighbours in the other level are uniform solid are
+left out (deep underground), which keeps the extra meshed chunks to about +12 %.
+
+*Changes.* A mask is set when a chunk installs and in the layout diff. A newly needed wall remeshes the chunk (the version bumps, the chunk is
+dirty). A wall that is no longer needed is dropped at the chunk's next mesh anyway (a stale wall only adds buried faces). Chunks that are uniform solid
+and arrive next to a border re-evaluate the chunks across it (`PokeAcross`). Crack-free again a few frames after a recentre.
+
+*Cost.* Static view: +2.5 % primitives, +5 % draw calls, +11 % renderer chunks. Flying at 50 m/s: about 1400 border remeshes per second
+(`ResidencyManager.SeamMaskChanges`). The wall collides like the chunk, but only level 0 has colliders and its border is far away. Turn `LodSeams` off to compare.
+
+*Test.* `--scene=seams` renders against magenta without fog from 32 poses (8 yaws, heights 2, 2, 30, 80 m, grazing to 45 degrees down) and
+counts magenta pixels below the first 4-pixel run of terrain in each column (heightmap terrain has no overhangs): connected groups of 3+ pixels are
+cracks, 1-2 pixels are sparkles (T-junction rounding). `--seams=0|1`, `--fly=50` (cracks per frame while flying), `--screenshot=path` (worst poses, cracks in cyan).
+It also checks the 2:1 balance (adjacent displayed chunks differ by at most one level).
+
 ## Editing and persistence
 
 Everything `VoxelWorld` does near the camera works on the streamed LOD-0 store. All of it is main thread, additive, and off unless used.
