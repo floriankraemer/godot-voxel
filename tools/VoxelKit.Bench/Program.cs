@@ -52,6 +52,7 @@ internal static class Program
 
         Section(["Scene build, cold", "Scene voxels (solid)", "Scene chunks non-empty", "Scene chunks non-uniform", "Scene memory (approx)"], SceneBuild);
         Section(["Mesh throughput, all cores", "Mesh single-thread median", "Mesh single-thread p95", "Mesh total vertices", "Mesh total triangles", "Alloc per mesh result"], Meshing);
+        Section(["Near chunks after camera jump, no reprioritize", "Near chunks after camera jump, reprioritize", "Reprioritize lock hold (~8000 queued)"], CameraJump);
         Section(["Cache save, memory", "Cache load, memory", "Cache save, file", "Cache load, file", "Cache file size"], Cache);
         Section(["Carve 1 m + remesh, median", "Carve 1 m + remesh, max", "Carve chunks remeshed (mean)", "Alloc per carve"], Carve);
         Section(["Edit throughput"], EditThroughput);
@@ -321,6 +322,69 @@ internal static class Program
         vertices = verts;
         triangles = tris;
         return sw.Elapsed.TotalSeconds;
+    }
+
+    // ---------------------------------------------------------------- camera jump
+
+    private static void CameraJump(List<BenchRow> rows)
+    {
+        var vol = RequireVolume();
+        if (_chunks.Length < 64) throw new SkipException("scene has too few non-empty chunks");
+        var size = vol.SizeInChunks;
+        var far = new System.Numerics.Vector3(0.5f, 0.5f, 0.5f);
+        var focus = new System.Numerics.Vector3(size.X - 0.5f, 0.5f, size.Z - 0.5f);
+        var targets = _chunks.OrderBy(c => MeshScheduler.PriorityOf(c, focus)).Take(27).ToHashSet();
+        int workers = Math.Max(1, Math.Min(4, Environment.ProcessorCount - 2));
+        int reps = _quick ? 3 : 7;
+
+        foreach (bool reprio in new[] { false, true })
+        {
+            var times = new List<double>();
+            for (int r = 0; r < reps; r++)
+            {
+                using var sched = new MeshScheduler(vol, _pal, BenchScene.VoxelSize, workers);
+                var guard = Stopwatch.StartNew();
+                var sw = Stopwatch.StartNew();
+                foreach (var c in _chunks) sched.Request(c, MeshScheduler.PriorityOf(c, far));
+                if (reprio) sched.Reprioritize(focus);
+                int left = targets.Count;
+                var spin = new SpinWait();
+                while (left > 0)
+                {
+                    if (sched.TryTakeResult(out var chunk, out var data))
+                    {
+                        if (targets.Contains(chunk)) left--;
+                        sched.Return(data);
+                        spin.Reset();
+                    }
+                    else WaitSpin(ref spin, guard, 300, "camera jump");
+                }
+                times.Add(sw.Elapsed.TotalMilliseconds);
+            }
+            rows.Add(BenchRow.Info(reprio ? "Near chunks after camera jump, reprioritize" : "Near chunks after camera jump, no reprioritize",
+                "ms", Median(times), $"{_chunks.Length} chunks queued from the far corner, {workers} workers, time until the 27 chunks around the new focus are meshed"));
+        }
+
+        // Lock hold of Reprioritize with 5000 queued entries (workers parked by a big ready backlog are not needed:
+        // a volume with 5000+ chunks is simulated by requesting with a scheduler whose workers cannot keep up).
+        // One voxel per chunk, one worker, nobody takes results: the worker stalls at ReadyMeshLimit and the rest stays queued.
+        var big = new VoxelVolume(new Int3(20, 20, 20));
+        for (int z = 0; z < 20; z++) for (int y = 0; y < 20; y++) for (int x = 0; x < 20; x++) big.Set(x * 32 + 16, y * 32 + 16, z * 32 + 16, 1);
+        big.ClearDirty();
+        var rnd = new Random(1);
+        using var s2 = new MeshScheduler(big, _pal, BenchScene.VoxelSize, 1);
+        for (int z = 0; z < 20; z++) for (int y = 0; y < 20; y++) for (int x = 0; x < 20; x++)
+            s2.Request(new Int3(x, y, z), rnd.Next(100000));
+        Thread.Sleep(500);
+        int queued = s2.Pending - MeshScheduler.ReadyMeshLimit;
+        var hold = new List<double>();
+        for (int i = 0; i < 200; i++)
+        {
+            long t0 = Stopwatch.GetTimestamp();
+            s2.Reprioritize(new System.Numerics.Vector3(rnd.Next(20), rnd.Next(20), rnd.Next(20)));
+            hold.Add(Ms(Stopwatch.GetTimestamp() - t0));
+        }
+        rows.Add(BenchRow.Info("Reprioritize lock hold (~8000 queued)", "us", Median(hold) * 1000, $"~{queued} entries queued, median of 200 calls"));
     }
 
     // ---------------------------------------------------------------- cache

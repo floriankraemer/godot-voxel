@@ -152,6 +152,8 @@ public MeshScheduler(VoxelVolume volume, VoxelPalette pal, float voxelSize, int 
 | --- | --- | --- |
 | constructor | `MeshScheduler(VoxelVolume volume, VoxelPalette pal, float voxelSize, int workers, bool shaderAo = false)` | Starts `workers` background threads (at least 1). `shaderAo` makes results carry no baked AO and an occupancy block. |
 | `Request` | `void Request(Int3 chunk, int priority)` | Queues a chunk. Lower `priority` is meshed sooner. Pass the squared distance to the camera, in chunk units. Re-requesting a queued chunk keeps one entry and takes the lower priority. A chunk outside the volume is ignored. Calls after `Dispose` are ignored. |
+| `PriorityOf` | `static int PriorityOf(Int3 chunk, Vector3 cameraChunk)` | The priority `Request` expects: squared distance from the chunk centre to the camera (both in chunk units) times 64, clamped to 1e9. `VoxelWorld` uses it too. |
+| `Reprioritize` | `void Reprioritize(Vector3 cameraChunk)` | Re-ranks every chunk that is still queued by its distance to `cameraChunk` (camera in chunk units). Chunks being meshed or finished are not touched; no job is added, dropped or duplicated. Call it when the camera moves to another chunk cell. O(queued) under the scheduler lock: about 0.1 ms for 8000 queued chunks. Additive; `Request` is unchanged. |
 | `TryTakeResult` | `bool TryTakeResult(out Int3 chunk, out MeshData data)` | Takes one finished mesh. Results come in the order they finished. When false is returned, `data` is null. |
 | `Return` | `void Return(MeshData data)` | Gives a buffer back to the pool. Do not touch it afterwards. |
 | `Pending` | `int Pending { get; }` | Chunks queued or being meshed, plus results not yet taken. Zero means idle and drained. |
