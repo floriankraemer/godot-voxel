@@ -196,6 +196,7 @@ gen0 GC count, and average and p99 frame time (p99 of apply per frame as well).
 ```
 tools/perf/run-perf.sh 3                      # builds the demo project, runs the scene 3 times
 tools/perf/run-perf.sh 1 --carves=400 --ao=0  # extra harness args: --carves=N --per-frame=N --radius=M --ao=0|1
+# cave culling: --scene=cave|bench --occlusion=0|1 --poses [--gpu-frames=N] [--cullmode=hide] (see "Cave culling" below)
 ```
 
 which runs, per run:
@@ -272,6 +273,64 @@ shader AO, `--carves=400`, mean of 3 runs:
 
 `--hash` with the option off still prints `eb9b98aed8b2b3d1` (`--ao=1`) and `62bf3a94875ebdbf` (`--ao=0`), collision
 `c30e40f2b0572d69`. Considered and rejected: the engine's attribute compression (24 bytes per vertex, not pixel-identical).
+
+### Cave culling
+
+`VoxelWorld.OcclusionCulling` (opt-in, see [rendering.md](rendering.md#cave-culling-opt-in)). Measured with
+`--scene=cave --poses` (a 24 x 5 x 24 chunk rock volume, 61 x 13 x 61 m, with 24 deterministic winding tunnels, chambers and a
+sunlit shaft; camera poses inside the first tunnel, an omni light on the camera plus the shadowed sun) and `--scene=bench --poses`
+(the bench terrain, 6 poses outdoors and inside buildings). Demo built Debug (the core is compiled optimized), 1280 x 720 visible window, vsync off, Vulkan, GPU
+and CPU render time from `RenderingServer.ViewportGetMeasuredRenderTimeGpu/Cpu`, mean of 240 frames after 30 warm-up frames.
+
+```
+GODOT --path . --rendering-driver vulkan --windowed --resolution 1280x720 --disable-vsync res://demo/perf/perf.tscn -- \
+   --scene=cave --poses --occlusion=1 --screenshot=out/cave_on --gpu-frames=240   # --occlusion=0 for the baseline, --cullmode=hide for the variant
+python tools/perf/pngdiff.py out/cave_off.pose0.png out/cave_on.pose0.png
+```
+
+Cave scene, camera pass (the numbers that culling can change):
+
+| pose | instances drawn off / on | main-pass primitives off / on | GPU ms off / on (shadows-only) / on (hidden) | CPU render ms off / on |
+| --- | --- | --- | --- | --- |
+| 0 | 288 / 5 | 279,472 / 13,158 | 0.450 / 0.368 / 0.258 | 0.346 / 0.257 |
+| 1 | 288 / 5 | 598,602 / 9,674 | 0.640 / 0.401 / 0.254 | 0.476 / 0.329 |
+| 2 | 288 / 15 | 258,000 / 40,702 | 0.520 / 0.443 / 0.281 | 0.355 / 0.344 |
+| 3 | 288 / 20 | 475,718 / 36,932 | 0.570 / 0.396 / 0.272 | 0.363 / 0.297 |
+| 4 | 288 / 20 | 122,350 / 36,696 | 0.371 / 0.375 / 0.261 | 0.200 / 0.182 |
+| 5 | 288 / 21 | 47,260 / 25,474 | 0.327 / 0.360 / 0.258 | 0.168 / 0.160 |
+| 6 | 288 / 21 | 14,206 / 14,138 | 0.353 / 0.377 / 0.277 | 0.142 / 0.141 |
+| 7 | 288 / 21 | 66,372 / 13,204 | 0.323 / 0.338 / 0.285 | 0.191 / 0.178 |
+
+Reading it: culling removes 93 to 98 % of the camera-pass instances and, in the poses with a lot of hidden geometry (0 to 3), 84 to
+98 % of the primitives and 15 to 37 % of the GPU time. The scene is small for this GPU (a frame costs 0.3 to 0.6 ms), so poses
+with little hidden geometry (4 to 7) are within noise or slightly slower: culled instances stay in the shadow passes
+(`shadow objects` unchanged: 249 to 547 draws in poses 0 to 3), and the switch to shadows-only costs nothing on its own but saves nothing there.
+`--cullmode=hide` removes the shadow draws too and gives 0.25 to 0.29 ms everywhere, but changes the picture (4 of 8 poses
+differ from the baseline by 6,886 to 374,624 pixels, because the hidden chunks stop casting shadows), so it is a measurement only,
+not a mode. Bench terrain (outdoors): nothing is culled (65 of 65 instances in every pose, 570 to 576 of 576 chunks reached),
+GPU and CPU times equal the baseline within 0.03 ms.
+
+Cost of the feature:
+
+| | |
+| --- | --- |
+| mesher, one worker, bench scene | 0.034 ms/chunk to 0.042 ms/chunk (+0.008 ms, about +25 % on the scene average; about 0.03 ms on a chunk with open space, 0 on empty or solid chunks) |
+| mesher, all 16 workers | +19 % in the same run (31,500 vs 37,600 chunks/s; noisy, the pass is 8 ms long) |
+| `ChunkConnectivity.Compute` alone | median 0.034 ms/chunk, p95 0.073 ms (includes the 32 KB chunk copy of the standalone call) |
+| `CaveCuller.Run`, bench grid (576 chunks, all reached) | 61 us |
+| `CaveCuller.Run`, cave grid (2,880 chunks, 594 reached) | 42 us |
+| `CaveCuller.Run`, 8,192 open chunks (worst case) | 122 us |
+| search + instance update per camera-chunk change (cave, 288 instances) | 0.48 ms (most of it the instance calls; bench 0.13 ms) |
+| memory | about 11 bytes per chunk in the `CaveCuller` (connectivity, entry faces, visit stamp, queue link, visible bit) |
+
+The search runs when the camera enters another chunk or a chunk's connectivity changes, so a camera moving inside one chunk costs nothing. While
+the world loads it runs once per frame in which results arrive. Counters: `VoxelKitStats.CullRuns` and `CullTicks`.
+
+Screenshots, opt-in on against off (same build, same poses, `pngdiff`): bench scene 6 poses, **0 differing pixels** in all;
+cave scene 8 poses: 5 with 0 pixels, 3 with exactly **1 pixel** (poses 0, 1, 3) that is a seam crack in a wall, which shows the far rock
+with culling off and the background with it on. The pixel's ray was checked: the first solid voxel it meets lies in a chunk
+that is visible, and two off runs (and two on runs) are identical to each other, so the pixel is not noise.
+With the option off `--hash` prints `eb9b98aed8b2b3d1` (upload) and `c30e40f2b0572d69` (collision), unchanged.
 
 ### Hot chunks (edited chunks get their own mesh)
 

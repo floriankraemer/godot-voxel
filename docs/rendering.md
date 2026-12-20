@@ -193,6 +193,48 @@ relative to the bounds; 6,651 pixels differed by up to 114 levels in the harness
 
 Measured on the 200-carve harness (Debug build, bench scene, mean of 3): see [performance.md](performance.md#compact-vertices).
 
+### Cave culling (opt-in)
+
+`VoxelWorld.OcclusionCulling = true` (default `false`) stops the camera pass from drawing chunks that no view ray can reach
+from the camera's chunk: the tunnels behind a hillside, the rooms of a building the camera is not in. Nothing changes while it
+is off: no extra work on the mesh workers, no extra calls, the same uploads (`--hash` still prints `eb9b98aed8b2b3d1` /
+`c30e40f2b0572d69`).
+
+**Connectivity (core).** While meshing a chunk, a worker also flood-fills the chunk's empty voxels (id 0) and records which
+of the six faces each pocket touches: 15 bits, one per pair of faces (`ChunkConnectivity`, `MeshData.Connectivity`; opt-in on
+the scheduler with `MeshScheduler.Connectivity`). The fill works on 32-voxel rows as bit masks (a run of empty voxels is filled
+with one add and a few bit operations) and runs on the private copy the mesh is built from, so it always matches the mesh.
+An empty chunk connects every pair, a solid one none. Only id 0 is see-through: the mesher draws every other id, glass
+included, as an opaque surface.
+
+**Search (core).** `CaveCuller` runs a breadth-first search over the chunk grid from the camera's chunk (Checchi's *Advanced Cave
+Culling*, 2014). It steps from a chunk to a neighbour only if the faces the chunk was entered through connect to the exit face,
+and never moves back toward the camera along an axis. The result is conservative: a chunk that a ray from anywhere in the camera's
+chunk can reach is always in it; it may also contain chunks that are in fact hidden. Chunks not meshed yet count as fully open,
+the camera's own chunk can be left through any face, and a camera outside the grid starts from the chunks of the grid faces it
+looks at. Unit tests check this against exact ray traversal through random cave volumes.
+
+The search does not depend on the view direction, so it runs only when the camera enters another chunk or a chunk's connectivity
+changes (an edit that opens or seals a passage), not every frame. Hitchman's frustum clamp (2025) was left out on purpose: its
+result is only valid for the current view, so turning the camera would pop chunks in until the next search, and the engine
+already culls by frustum.
+
+**Applying it.** A render region is drawn when any chunk of its surface is visible; a hot chunk by its own flag. Culled
+instances are not hidden: they are switched to shadows-only (`InstanceGeometrySetCastShadowsSetting`), so a chunk the camera
+cannot see still casts its shadow, for instance sunlight falling through a cave mouth onto the floor the camera looks at.
+Hiding them (`InstanceSetVisible(false)`) would cut shadow passes as well but changes the picture: 4 of 8 cave poses differed by up to
+374,000 pixels. Only instances whose state changes get a server call.
+
+**Limits.**
+
+- One camera. The instances belong to the world's scenario and are shared by every viewport: a second camera (split screen,
+  mirror, minimap) would see the culling computed for the first. Leave the option off in such a game.
+- Shadows are not culled, so the shadow passes cost what they did. The benefit is in the camera pass (draw calls, primitives, fragment work).
+- Regions are 2 x 2 x 2 chunks by default: a region with one visible chunk is drawn whole. `RenderRegionShift = 0` culls per chunk, at the price of more draw calls.
+- A tiny seam crack in a wall (float rounding between quads) shows whatever is behind it; with culling that is the sky colour instead of the far rock. In the cave harness 3 of 8 poses had exactly one such pixel.
+
+Measured numbers: [performance.md](performance.md#cave-culling).
+
 ### Fragment behaviour
 
 Per fragment, the shader:
