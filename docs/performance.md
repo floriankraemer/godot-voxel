@@ -302,6 +302,15 @@ burst can lengthen the physics step; with the setting on, `PhysicsDirectSpaceSta
 option with it), and all physics callbacks and queries must follow Godot's threading rules. Subdivision adds nothing on
 top when threaded; use one or the other. New colliders reach the simulation one physics step later.
 
+### Tried and rejected: row-wise carving
+
+A fast path for `CarveSphere` and `CarveCapsule` on a `VoxelVolume` wrote each row of a carve straight into the
+chunk array, raising chunk versions and marking dirty chunks once per row segment instead of once per voxel. Results
+were identical to the per-voxel path (voxels, `EditResult`, dirty set, versions), but the `Edit throughput` bench row
+fell from about 11.5 to 9.7 million voxels/s on an idle machine (two runs each), so it was not merged. The per-voxel
+`Set` is not the bottleneck of a carve; the extra passes (removed-id buffer, inside mask) cost more than they saved.
+The 8.4 KB allocated per carve comes from building the `EditResult`, not from writing voxels.
+
 ## Memory figures
 
 From the source comments and from the field types:
