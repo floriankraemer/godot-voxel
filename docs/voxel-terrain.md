@@ -66,6 +66,7 @@ Read by `Start` unless marked live.
 | `ApplyBudgetMs` | 4 | Milliseconds per frame for non-atomic region uploads (live). |
 | `CoarseShadows`, `CoarseLevel` | true, 1 | Whether levels `>= CoarseLevel` cast shadows (live). |
 | `Layers` | 1 | Render layer mask (live). |
+| `MaterialOverride` | null | Material drawn instead of the stock one on every LOD level (live; null = stock). Same rules as the world's [material override](voxel-world.md#material-override): include `voxel.gdshaderinc` with `VOXEL_SHADER_AO_ARRAY` (and `VOXEL_COMPACT` with `CompactVertices`). Each level keeps its own copy of the material. With `CoarseShaderAo = false` the coarse levels use baked AO, so an override that declares `ao_occupancy` applies to level 0 only (warning once per level); an override without it restyles all levels. |
 
 Read-only: `FinestLevel`, `Palette`, `Generator`, `VoxelSize`, `Residency` (the `ResidencyManager`, for statistics), `IsRunning`, `IsInitialDetailLoaded`, `PendingChunks`, `ColliderCount`, `RenderCounts`, `CullCounts`, `GetStreamStats()`.
 

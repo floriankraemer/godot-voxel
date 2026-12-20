@@ -83,6 +83,95 @@ public partial class VoxelWorld : Node3D
 
     private uint _layers = 1;
 
+    /// <summary>
+    /// A material to draw the world's chunks with instead of the stock VoxelKit material; null (default) = stock, output unchanged.
+    /// Live: assigning it, or setting it back to null, applies to the chunks that exist now and to later ones. Set it before
+    /// <see cref="Load"/> to avoid a frame with the stock look. Collision is unaffected.
+    /// <para>The meshes keep the stock vertex format, so a <see cref="ShaderMaterial"/> override should include
+    /// <c>res://addons/voxelkit/shaders/voxel.gdshaderinc</c> with the defines of the world's mode (see docs/rendering.md,
+    /// "Material override"): <c>VOXEL_SHADER_AO_ARRAY</c> when <see cref="ShaderAo"/> is on (the default), none when it is off,
+    /// plus <c>VOXEL_COMPACT</c> with <see cref="CompactVertices"/>. VoxelKit never changes your material: it draws with a copy per
+    /// occupancy-texture page that shares your shader, mirrors your parameter changes into the copies every frame, and fills in the
+    /// uniforms it owns (<c>ao_occupancy</c>, <c>voxel_palette</c>, <c>voxel_size</c>, <c>voxel_axis_normal</c>) and the instance uniform
+    /// <c>region_layer</c>. <c>variation</c> and <c>ao_albedo</c> are yours to set (the stock material's values are not copied). Other
+    /// materials (<c>StandardMaterial3D</c> with vertex colours as albedo, ...) work with baked AO (<c>ShaderAo = false</c>) and without
+    /// <see cref="CompactVertices"/>. A combination that cannot render correctly is not applied and a warning says why.</para>
+    /// </summary>
+    public Material? MaterialOverride
+    {
+        get => _materialOverride;
+        set { _materialOverride = value; _renderer?.SetMaterialOverride(value); }
+    }
+
+    private Material? _materialOverride;
+
+    // ---- per-chunk visibility ----
+
+    private readonly HashSet<Int3> _hiddenChunks = new();
+
+    /// <summary>
+    /// Hides or shows one chunk (chunk coordinates: chunk c covers voxels c * 32 to c * 32 + 31). A hidden chunk is not drawn in any pass
+    /// and casts no shadow: its geometry is left out of its render region's surface (that region is re-encoded once, in the next
+    /// pre-draw, whatever the frame budget, so the change shows in the same frame). Collision, <see cref="IsSolidAt"/>, raycasts and edits
+    /// are unaffected, and the chunk's occupancy still feeds its neighbours' ambient occlusion, so hiding does not change how the rest looks.
+    /// <para>The state belongs to the world, like <see cref="Layers"/>: it survives edits (carves, re-meshing, hot chunks) and
+    /// <see cref="Load"/> (so you can hide chunks before the first load), until <see cref="ShowAllChunks"/>. Chunks without geometry
+    /// (empty, or outside the volume) can be hidden too; it takes effect if they ever get some. A chunk is drawn when the node is visible
+    /// (<see cref="Node3D.Visible"/>, parents included), its layer matches (<see cref="Layers"/>), it is not hidden here, and, with
+    /// <see cref="OcclusionCulling"/>, a culled chunk is drawn shadows-only, never a hidden one.</para>
+    /// </summary>
+    public void SetChunkVisible(Int3 chunk, bool visible)
+    {
+        if (visible) _hiddenChunks.Remove(chunk); else _hiddenChunks.Add(chunk);
+        _renderer?.SetChunkHidden(chunk, !visible);
+    }
+
+    /// <summary>Whether a chunk is not hidden by <see cref="SetChunkVisible"/> / <see cref="SetVisibleBox"/> (says nothing about node visibility, layers or culling).</summary>
+    public bool IsChunkVisible(Int3 chunk) => !_hiddenChunks.Contains(chunk);
+
+    /// <summary>
+    /// Hides or shows every chunk that overlaps the voxel box <paramref name="minVoxel"/> to <paramref name="maxVoxel"/> (inclusive,
+    /// volume voxel coordinates). The granularity is the chunk: a box covering part of a chunk affects all of it. All regions touched are
+    /// re-encoded together in the next pre-draw. With a volume loaded the box is clipped to it. See <see cref="SetChunkVisible"/>.
+    /// </summary>
+    public void SetVisibleBox(Int3 minVoxel, Int3 maxVoxel, bool visible)
+    {
+        int cs = VoxelVolume.ChunkSize;
+        var lo = new Int3(FloorDiv(Math.Min(minVoxel.X, maxVoxel.X), cs), FloorDiv(Math.Min(minVoxel.Y, maxVoxel.Y), cs), FloorDiv(Math.Min(minVoxel.Z, maxVoxel.Z), cs));
+        var hi = new Int3(FloorDiv(Math.Max(minVoxel.X, maxVoxel.X), cs), FloorDiv(Math.Max(minVoxel.Y, maxVoxel.Y), cs), FloorDiv(Math.Max(minVoxel.Z, maxVoxel.Z), cs));
+        if (_volume != null)
+        {
+            var sz = _volume.SizeInChunks;
+            lo = new Int3(Math.Max(lo.X, 0), Math.Max(lo.Y, 0), Math.Max(lo.Z, 0));
+            hi = new Int3(Math.Min(hi.X, sz.X - 1), Math.Min(hi.Y, sz.Y - 1), Math.Min(hi.Z, sz.Z - 1));
+        }
+        if (hi.X < lo.X || hi.Y < lo.Y || hi.Z < lo.Z) return;
+        if ((long)(hi.X - lo.X + 1) * (hi.Y - lo.Y + 1) * (hi.Z - lo.Z + 1) > 1 << 22)
+            throw new ArgumentOutOfRangeException(nameof(maxVoxel), "box covers too many chunks");
+        _renderer?.BeginBatch();
+        for (int z = lo.Z; z <= hi.Z; z++)
+            for (int y = lo.Y; y <= hi.Y; y++)
+                for (int x = lo.X; x <= hi.X; x++)
+                    SetChunkVisible(new Int3(x, y, z), visible);
+        _renderer?.EndBatch();
+    }
+
+    /// <summary>Shows every chunk hidden through <see cref="SetChunkVisible"/> / <see cref="SetVisibleBox"/>.</summary>
+    public void ShowAllChunks()
+    {
+        if (_hiddenChunks.Count == 0) return;
+        var all = _hiddenChunks.ToArray();
+        _hiddenChunks.Clear();
+        _renderer?.BeginBatch();
+        foreach (var c in all) _renderer?.SetChunkHidden(c, false);
+        _renderer?.EndBatch();
+    }
+
+    /// <summary>Number of chunks currently hidden by the user.</summary>
+    public int HiddenChunkCount => _hiddenChunks.Count;
+
+    private static int FloorDiv(int a, int b) => a >= 0 ? a / b : -((-a + b - 1) / b);
+
     /// <summary>Chunks per render region edge as a power of two, 0 to 3. Default 1: regions of 2×2×2 chunks, one draw
     /// call each. 0 draws every chunk on its own; larger regions mean fewer draw calls but bigger re-uploads after an
     /// edit. Read when a pass starts, like <see cref="ShaderAo"/>.</summary>
@@ -231,6 +320,8 @@ public partial class VoxelWorld : Node3D
         _renderer = new ChunkRenderer(world.Scenario, _voxelSize, shaderAo, RenderRegionShift, CompactVertices ? _palette : null) { HotChunks = HotChunks };
         _renderer.SetLayerMask(_layers);
         _renderer.SetVisible(IsVisibleInTree());
+        foreach (var c in _hiddenChunks) _renderer.SetChunkHidden(c, true);
+        if (_materialOverride != null) _renderer.SetMaterialOverride(_materialOverride);
         _culler = OcclusionCulling ? new CaveCuller(vol.SizeInChunks) : null;
         _lastCullCell = new Int3(int.MinValue, 0, 0);
         _renderer.Culler = _culler;

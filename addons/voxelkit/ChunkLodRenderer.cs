@@ -69,10 +69,20 @@ internal sealed class ChunkLodRenderer : IDisposable
         if (!_visible) r.SetVisible(false);
         if (_layerMask != 1) r.SetLayerMask(_layerMask);
         if (!_castShadows[lod]) r.SetCastShadows(false);
+        if (_materialOverride != null) r.SetMaterialOverride(_materialOverride);
         if (lod == 0) { r.HotChunks = _hotChunks; r.CullTest = _cullTest; }
         r.PlayBudgetMs = _playBudgetMs;
         for (int i = 0; i < _batch; i++) r.BeginBatch();
         return _levels[lod] = r;
+    }
+
+    private Material? _materialOverride;
+
+    /// <summary>Material drawn instead of the stock one on every level, present and future (null = stock). See <see cref="VoxelTerrain.MaterialOverride"/>.</summary>
+    public void SetMaterialOverride(Material? material)
+    {
+        _materialOverride = material;
+        foreach (var l in _levels) l?.SetMaterialOverride(material);
     }
 
     private int _batch;

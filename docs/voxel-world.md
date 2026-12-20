@@ -90,6 +90,7 @@ All properties are read and written on the main thread.
 | --- | --- | --- | --- | --- |
 | `ShaderAo` | `bool` | `true` | at the start of a pass (`Load`, or entering the tree) | Ambient occlusion mode for the world's chunks. `true`: computed per fragment in the shader. `false`: baked into vertex colours. See [rendering.md](rendering.md#ambient-occlusion). Only the world uses this. Bodies, debris and models always bake AO. |
 | `Layers` | `uint` | `1` | live | Render layers of the world's chunks (`VisualInstance3D.Layers`): cameras and lights with a cull mask see the world only on these layers. |
+| `MaterialOverride` | `Material?` | `null` | live | Draws the world's chunks with your material instead of the stock one (null = stock, output unchanged). See [Material override](#material-override). |
 | `RenderRegionShift` | `int` | `1` | at the start of a pass | Chunks per render region edge as a power of two, clamped to 0 to 3. `1` gives regions of 2 x 2 x 2 chunks. `0` draws every chunk on its own. See [rendering.md](rendering.md#render-regions). |
 | `HotChunks` | `bool` | `true` | at the start of a pass | A chunk of an uploaded render region that is edited gets its own mesh and draw call, so repeated edits re-encode only that chunk (about 0.7 ms per carve instead of re-uploading whole regions); it merges back after 2 s without edits. Trade-off: up to one extra draw call (every pass, shadows included) per recently edited chunk, about 240 at the peak of the 200-carve bench. `false`: every edit re-uploads the whole region, no extra draw calls, costlier edits. Pixels are the same either way. See [rendering.md](rendering.md#render-regions). |
 | `CompactVertices` | `bool` | `false` | at the start of a pass | Opt-in. Uploads the world's render meshes with 16 bytes per vertex instead of 36 (position plus one packed value: palette id, baked AO, face axis), about 15 % less main-thread time per carve in the harness and 55 % less vertex memory. The picture is pixel-identical. Uses the shaders `voxel_compact.gdshader` / `voxel_compact_shader_ao_array.gdshader`, so a game that replaces the world's material or shader must leave it `false` (or build its shader on `voxel.gdshaderinc` with `#define VOXEL_COMPACT`). See [rendering.md](rendering.md#compact-vertices-opt-in). |
@@ -123,6 +124,64 @@ renderer's own load phase, which ends after ten frames in a row with no dirty re
 | Region re-upload per frame (renderer) | 8 ms, while the renderer's load phase lasts | `ApplyBudgetMs`, less the time spent applying meshes in the same frame, at least one region |
 
 These values are constants in the source. They are not properties.
+
+## Per-chunk visibility
+
+```csharp
+world.SetChunkVisible(new Int3(5, 1, 5), false);                 // chunk coordinates
+world.SetVisibleBox(new Int3(160, 0, 160), new Int3(223, 127, 223), false); // voxel box, inclusive
+bool shown = world.IsChunkVisible(new Int3(5, 1, 5));
+world.ShowAllChunks();
+int n = world.HiddenChunkCount;
+```
+
+Hides chunks without touching the volume, for example the ceiling or the rooms above the one the player is in. Semantics:
+
+- **Hidden = not drawn in any pass and no shadow.** The chunk's geometry is left out of its render region's surface when the region is re-encoded, so the GPU never sees it. A hot chunk (one edited recently, with its own instance) has its instance switched off.
+- **Combination.** A chunk is drawn when the node is visible (`Visible`, parents included) *and* its layer matches (`Layers`) *and* it is not hidden here. With `OcclusionCulling`, a culled chunk is drawn shadows-only; a hidden chunk is never drawn, so it is not drawn shadows-only either.
+- **Granularity.** `SetVisibleBox` works on whole chunks (32 voxels): every chunk the box touches is hidden or shown. Render regions (2x2x2 chunks, `RenderRegionShift`) are an internal batching unit and not part of the API.
+- **Cost.** The first hide in a region re-encodes that region once (about 0.15 to 0.3 ms per region of the harness scene), in the next pre-draw and regardless of the frame budget, so it shows in the same frame. A box over many chunks re-encodes each region once, not once per chunk. Showing is the same cost. Hiding a hot chunk is a single server call. The vertex memory of hidden chunks stays on the CPU (so showing is instant) but not on the GPU. Hiding costs no draw calls and saves them (a region with every chunk hidden has no instance).
+- **Unchanged by hiding:** collision (colliders stay; use a separate mechanism if the player must not hit hidden walls), `IsSolidAt`, raycasts, carving (carving into hidden chunks works, stays hidden, and shows when unhidden), debris, and the ambient occlusion of the visible neighbours (the hidden chunk's occupancy still feeds it, so the hole shows the same shading it would have as part of the world).
+- **Survives** re-meshing (carves, a neighbour arriving), hot chunk promotion and merge-back, region rebuilds, and `Load`: the hidden set belongs to the node like `Layers` and `Visible`, so you can hide chunks before the first `Load`. A new level with other geometry at the same coordinates would start partly hidden: call `ShowAllChunks()` before `Load` then.
+- A chunk that is empty or outside the volume can be hidden too (it is just remembered).
+- `VoxelTerrain` has no equivalent yet (its chunks come and go with streaming).
+
+## Material override
+
+`MaterialOverride` replaces the material the world's chunks are drawn with. It is applied live to the chunks that exist and to every later one (new regions, hot chunks, rebuilds); `null` goes back to the stock look, byte-identical to never having set it. Collision is unaffected.
+
+VoxelKit never modifies your material. For a `ShaderMaterial` it makes one internal copy per ambient-occlusion texture page (usually one) that shares your shader, copies your parameter values into the copies every frame (only changes cost anything), and fills in the uniforms it owns. Any other material type (`StandardMaterial3D`, ...) is used as it is.
+
+What the override must be compatible with, by world mode:
+
+| World mode | Shader must | VoxelKit supplies |
+| --- | --- | --- |
+| `ShaderAo = true` (default) | `#include "res://addons/voxelkit/shaders/voxel.gdshaderinc"` after `#define VOXEL_SHADER_AO_ARRAY` (copy `voxel_shader_ao_array.gdshader`) | uniform `ao_occupancy`, instance uniform `region_layer` |
+| `ShaderAo = false` | include the file with no define (copy `voxel.gdshader`), or any shader/`StandardMaterial3D` that reads the vertex colour | nothing |
+| `CompactVertices = true` | add `#define VOXEL_COMPACT` (copy `voxel_compact.gdshader` or `voxel_compact_shader_ao_array.gdshader`); a `ShaderMaterial` is required | uniforms `voxel_palette`, `voxel_size`, `voxel_axis_normal` (plus the above) |
+
+Rules:
+
+- `variation` and `ao_albedo` are ordinary uniforms of the include: set them on your material. The values of the stock `SharedMaterial` are not copied to an override.
+- Setting the property to a material whose shader has not got the uniform the mode needs gives a warning once: a shader-AO world with an override that has no `ao_occupancy` draws without AO; a baked-AO world with an override that declares `ao_occupancy`, or a compact world with a material without `voxel_palette`, is not applied (the stock material stays) because it could not render correctly.
+- A plain unshaded shader (for example a flat debug colour that ignores the vertex streams) is fine in the non-compact modes.
+- Changing the `Shader` of your `ShaderMaterial` later is picked up the next frame; `next_pass` and `render_priority` are copied when the copy is made (re-assign the property after changing them).
+- Instance uniforms other than `region_layer` are not available (the instances are shared by regions).
+
+A shader file that changes the look of the stock shader, for a shader-AO world:
+
+```glsl
+shader_type spatial;
+render_mode cull_back, diffuse_burley, specular_schlick_ggx;
+#define VOXEL_SHADER_AO_ARRAY
+#include "res://addons/voxelkit/shaders/voxel.gdshaderinc"
+```
+
+(this is `voxel_shader_ao_array.gdshader` itself; put your own `uniform`s before the include and your own code after it, or copy the include to edit it.)
+
+```csharp
+world.MaterialOverride = new ShaderMaterial { Shader = GD.Load<Shader>("res://my_voxel.gdshader") };
+```
 
 ## Queries
 
@@ -361,9 +420,10 @@ collision stop.
 
 | Kind | Members |
 | --- | --- |
-| Settings | `ShaderAo`, `Layers`, `RenderRegionShift`, `HotChunks`, `CompactVertices`, `OcclusionCulling`, `ApplyBudgetMs`, `MaxCollidersPerFrame`, `IslandMaxVoxels`, `MeshWorkers`, `CollisionLayer`, `Debris` |
+| Settings | `ShaderAo`, `Layers`, `MaterialOverride`, `RenderRegionShift`, `HotChunks`, `CompactVertices`, `OcclusionCulling`, `ApplyBudgetMs`, `MaxCollidersPerFrame`, `IslandMaxVoxels`, `MeshWorkers`, `CollisionLayer`, `Debris` |
 | State | `Volume`, `Palette`, `VoxelSize`, `IsLoaded`, `LoadProgress`, `PendingChunks` |
 | Lifecycle | `Load(VoxelVolume, VoxelPalette, float)` |
+| Visibility | `SetChunkVisible`, `IsChunkVisible`, `SetVisibleBox`, `ShowAllChunks`, `HiddenChunkCount` |
 | Events | `Loaded`, `Carved` |
 | Coordinates | `WorldToVoxel`, `VoxelToWorld`, `VoxelCornerToWorld` |
 | Queries | `IsSolidAt`, `MaterialAt`, `TryGetHitVoxel`, `RaycastVoxels`, `SolidLength` |

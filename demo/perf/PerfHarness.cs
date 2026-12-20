@@ -65,6 +65,13 @@ public partial class PerfHarness : Node3D
             AddChild(new VisibilityTest());
             return;
         }
+        if (OS.GetCmdlineUserArgs().Contains("--chunkvistest"))
+        {
+            // per-chunk visibility + material override check (see ChunkVisTest).
+            SetProcess(false);
+            AddChild(new ChunkVisTest());
+            return;
+        }
         if (OS.GetCmdlineUserArgs().Contains("--scene=aoshots"))
         {
             // deterministic stills for pixel comparisons (see AoShotTest)
