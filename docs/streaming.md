@@ -120,3 +120,66 @@ store.Flush();            // fsync
 **Thread contract.** All members may be called from any thread. One lock serialises file access; encoding, decoding and CRC checks run outside it. A concurrent Save and TryLoad of one chunk return the old or the new data, never a mix. Intended use: one IO worker, with the main thread only handing it work. `Save` can throw `IOException` (disk full); load never throws for bad data.
 
 **Durability.** A record is one positional write, so a crash tears at most the last record of a file; at open it fails its length/CRC check and is cut off, everything before it stays readable. A corrupt record in the middle is skipped by resyncing on the next CRC-valid record; a record whose CRC fails at load counts as missing (`TryLoad` returns false) and is reported through `Log`. Compaction runs when more than half of a file is superseded data (and at least 64 KiB): live records are written to `.tmp`, flushed, then atomically moved over the region file. Without `Flush()` data survives a process crash but not necessarily power loss. Up to `MaxOpenRegions` (16) region files are kept open, least recently used closed first.
+
+## Residency and LOD
+
+`ResidencyManager` (Core, `Core/Streaming`, no Godot types) turns a moving focus into a stream of "show this mesh / hide that
+chunk" events. A renderer node (later step) only uploads what it is told.
+
+```csharp
+var res = new ResidencyManager(generator, palette, new ResidencyOptions { VoxelSize = 0.08f });
+// every frame, main thread:
+res.Update(cameraPosition, cameraVelocity, delta);
+foreach (var e in res.Events)
+    if (e.Show) Upload(e.Lod, e.Chunk, e.Mesh!);   // mesh valid until the next Update; replaces a shown chunk's mesh
+    else Remove(e.Lod, e.Chunk);
+```
+
+**Clipmap.** Level n has cells of 2^n voxels, so a chunk covers 32 * 2^n voxels. Every level shows a box of +-8 chunks
+horizontally and +-4 vertically (`ClipmapOptions`, 9 levels by default) minus a hole where the next finer level shows. Box
+centres are always even, so the hole is made of whole coarse chunks and the 8 children of a chunk tile it exactly. A level
+may only be centred where the finer box, halved, is at least one chunk inside it (`|c(n) - c(n-1)/2| <= R/2 - 1`); the
+shell is therefore at least one chunk thick everywhere, and **two face-adjacent chunks never differ by more than one level**
+(`ClipmapLayout.FacesBalanced`, tested for random and walked foci). Hysteresis: a level keeps its centre while the focus
+is within 1.5 of its own chunks of it; level 0 recentres every 2 chunks of travel at the earliest, level n every 2 * 2^n.
+
+**Residency states** per (chunk, level): Requested, Generating, Installed, Meshed, Displayed, Evicting. Chunks that move into a
+hole stay resident (not meshed) until they leave the box, so the trailing edge does not regenerate them. Priority is coarse
+levels first (no holes at the horizon), then distance from `focus + velocity * LeadSeconds` (clamped to `MaxLeadMetres`),
+with an aging boost. Per-Update budgets: `MaxUniformPerUpdate`, `MaxInstallsPerUpdate`, `MaxGeneratorJobs` in flight,
+`MaxMeshRequestsPerUpdate`.
+
+**Uniform chunks** (`IVoxelGenerator.TryGetUniform`) are installed on the main thread without a job; the stores use
+`MissingNeighbor.Solid`, so sky chunks are installed as uniform air and a missing neighbour (a hole, the outer edge) adds no
+border faces. Air chunks are never meshed.
+
+**Stale results.** Each request has a generation number. A generator result is installed only if its record still exists
+with that number and is still Generating (`StaleGenerationsDropped` counts the rest). A finished mesh is accepted only if the
+chunk is still resident, has a mesh pending and is wanted: `SparseVolume` reports version 0 for an evicted chunk, so the
+scheduler still delivers the mesh of a chunk that was evicted during the job, and it is dropped here (`StaleMeshesDropped`).
+
+**No holes.** A displayed chunk that is no longer wanted stays until everything that replaces it is ready: all wanted finer
+chunks inside it are meshed (then it is hidden and they are shown in the same Update), or the wanted coarser chunk that covers it
+is meshed. Chunks that leave the outermost level are hidden at once. The tests fly and teleport a focus with delayed,
+out-of-order generation and meshing and check after every Update that displayed chunks never overlap and no sample point
+that was covered and is still inside the outermost level becomes uncovered.
+
+**Execution.** One `MeshScheduler` serves all levels: the levels are presented as one `IChunkSource` with key
+`(x, y + lod * 2^24, z)` (mesh output is chunk-local, so the offset never reaches it), which gives one worker set and one
+priority order instead of nine thread sets. Generator jobs run on a small `GenerationWorkers` pool (2 threads by default,
+or your own `IGenerationExecutor`); the manager keeps the waiting jobs in per-level priority lists and only posts
+`MaxGeneratorJobs` at a time. A shared lane inside the mesher workers was rejected: it puts generator code (and a slow
+generator) into the mesher's hot loop and its priority heap. Mesh positions are chunk-local at the base voxel size: place a
+level-n chunk at `chunk * 32 * 2^n * VoxelSize` and scale it by 2^n.
+
+**Edits.** Edit `res.Volume(0)` (dirty chunks are remeshed automatically), then `res.NotifyEdited(lod0Chunk)`. Ancestors are
+re-derived lazily, lowest level first, `MaxRederivePerUpdate` per Update: each resident child is downsampled into its octant of
+the parent by `LodDownsample` (a parent cell is solid when at least 2 of its 8 child cells are solid; its material is the most
+common solid child material, ties to the lowest id); octants without a resident child keep the parent's data, taken from the
+generator (on the main thread, once) when the parent was not resident. A parent that is evicted later is regenerated without
+the edit until the persistence step feeds saved children back in.
+
+**Measured** (`dotnet run -c Release --project tools/VoxelKit.Bench`, 16 cores, `HeightmapGenerator`, 0.08 m voxels,
+9 levels): cold start to full display of a stationary focus 165 to 185 ms (16 384 chunks, 2048 at level 0 and 1792 on each
+other level, mostly uniform sky or rock); `Update` 1 us when idle, median 0.7 ms at 50 m/s and 2.2 ms at 300 m/s
+(p99 10 ms); about 20 000 resident chunks and 33 MB of chunk payload while flying at 300 m/s.

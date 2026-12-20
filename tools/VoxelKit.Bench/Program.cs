@@ -66,6 +66,8 @@ internal static class Program
 
         Section(["Region store save, deflate", "Region store load, deflate", "Region store bytes/chunk, deflate",
                  "Region store save, no deflate", "Region store load, no deflate", "Region store bytes/chunk, no deflate"], RegionStore);
+        Section(["Residency cold start to full display", "Residency cold start chunks displayed", "Residency Update, stationary (median)",
+                 "Residency Update, 50 m/s", "Residency Update, 300 m/s", "Residency Update 300 m/s, p99", "Residency resident chunks, 300 m/s", "Residency memory, 300 m/s"], Residency);
 
         Report.PrintTable(Rows, Console.Out);
         var (pass, fail, skipped, info) = Report.Count(Rows);
@@ -683,6 +685,77 @@ internal static class Program
             for (int x = 0; x < 16; x++) for (int y = 0; y < 4; y++) for (int z = 0; z < 16; z++)
             { total++; if (gen.TryGetUniform(new Int3(x, y, z), lod, out _)) hit++; }
             rows.Add(BenchRow.Info($"Generator uniform fraction (16x4x16), LOD {lod}", "%", 100.0 * hit / total, $"{hit}/{total} chunks"));
+        }
+    }
+
+    // ---------------------------------------------------------------- residency (streaming + LOD)
+
+    private static void Residency(List<BenchRow> rows)
+    {
+        const float vs = 0.08f;
+        var gen = new HeightmapGenerator { Seed = 1, BaseHeight = 64, Amplitude = 48, Frequency = 1f / 256f };
+        var opts = new ResidencyOptions { VoxelSize = vs };   // 9 levels, +-8 horizontal, +-4 vertical
+        var focus = new Vector3(100 * vs, 70 * vs, 100 * vs);
+
+        // cold start: stationary focus until everything is displayed
+        using (var m = new ResidencyManager(gen, _pal, opts))
+        {
+            var sw = Stopwatch.StartNew();
+            while (!(m.Settled && m.Layout.Initialised) && sw.Elapsed.TotalSeconds < 120)
+            {
+                m.Update(focus, default, 0.016f);
+                Thread.Sleep(0);
+            }
+            double ms = sw.Elapsed.TotalMilliseconds;
+            var st = m.GetStats();
+            rows.Add(BenchRow.Info("Residency cold start to full display", "ms", ms, $"9 levels, {Environment.ProcessorCount} cores, 2 generator + {opts.MeshWorkers} mesher threads"));
+            rows.Add(BenchRow.Info("Residency cold start chunks displayed", "chunks", st.Displayed.Sum(), "per level " + string.Join("/", st.Displayed) + $", {st.Resident.Sum()} resident, {st.PayloadBytes / 1048576.0:0.0} MB payload"));
+
+            // steady state, stationary
+            var t = new List<double>();
+            for (int i = 0; i < 2000; i++)
+            {
+                long a = Stopwatch.GetTimestamp();
+                m.Update(focus, default, 0.016f);
+                t.Add((Stopwatch.GetTimestamp() - a) * 1e6 / Stopwatch.Frequency);
+            }
+            t.Sort();
+            rows.Add(BenchRow.Info("Residency Update, stationary (median)", "us", t[t.Count / 2], "nothing moves, nothing pending"));
+        }
+
+        foreach (double speed in new[] { 50.0, 300.0 })
+        {
+            using var m = new ResidencyManager(gen, _pal, opts);
+            var f = focus;
+            var vel = new Vector3((float)speed, 0, (float)(speed * 0.3));
+            var t = new List<double>();
+            int frames = _quick ? 1500 : 4000;
+            int resMax = 0;
+            long bytes = 0;
+            for (int i = 0; i < frames; i++)
+            {
+                f += vel * (1f / 60f);
+                long a = Stopwatch.GetTimestamp();
+                m.Update(f, vel, 1f / 60f);
+                double us = (Stopwatch.GetTimestamp() - a) * 1e6 / Stopwatch.Frequency;
+                if (i >= 300) t.Add(us);                 // skip the start-up
+                if (i % 60 == 0 && i >= 300)
+                {
+                    var st = m.GetStats();
+                    resMax = Math.Max(resMax, st.Resident.Sum());
+                    bytes = Math.Max(bytes, st.PayloadBytes);
+                }
+                Thread.Sleep(0);
+            }
+            t.Sort();
+            string key = speed == 50 ? "Residency Update, 50 m/s" : "Residency Update, 300 m/s";
+            rows.Add(BenchRow.Info(key, "us", t[t.Count / 2], $"median over {t.Count} frames at 60 Hz, mean {t.Average():0}, max {t[^1]:0}"));
+            if (speed == 300)
+            {
+                rows.Add(BenchRow.Info("Residency Update 300 m/s, p99", "us", t[(int)(t.Count * 0.99)], "stop-and-go work like recentres lands here"));
+                rows.Add(BenchRow.Info("Residency resident chunks, 300 m/s", "chunks", resMax, "max over the run, all levels (uniform sky included)"));
+                rows.Add(BenchRow.Info("Residency memory, 300 m/s", "MB", bytes / 1048576.0, "chunk payload in the sparse stores (meshes not counted)"));
+            }
         }
     }
 
