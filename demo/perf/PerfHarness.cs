@@ -51,6 +51,13 @@ public partial class PerfHarness : Node3D
             AddChild(new LodTest());
             return;
         }
+        if (OS.GetCmdlineUserArgs().Contains("--visibilitytest"))
+        {
+            // VoxelWorld Visible / Layers forwarding check (see VisibilityTest).
+            SetProcess(false);
+            AddChild(new VisibilityTest());
+            return;
+        }
         if (OS.GetCmdlineUserArgs().Contains("--scene=stream"))
         {
             // Streaming terrain flight instead of the VoxelWorld run (see StreamTest).
