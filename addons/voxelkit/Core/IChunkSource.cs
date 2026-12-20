@@ -29,6 +29,13 @@ public interface IChunkSource
     /// Faces of a chunk whose neighbour the mesher must treat as empty whatever the source holds there: bit 0 +X, 1 -X, 2 +Y,
     /// 3 -Y, 4 +Z, 5 -Z. The chunk then gets border walls on those sides (LOD seams, see docs/streaming.md). Part of the
     /// chunk's mesh input: a change must bump <see cref="ChunkVersion"/> like a voxel write. Default 0 (none).
+    /// <para>Bit 6 (<see cref="OpenFacesAoSplit"/>) switches the ambient occlusion (baked, and the shader-AO occupancy) to its own border: the
+    /// walls stay as given by bits 0 to 5, but AO and occupancy read the real voxels of the neighbours, except on the faces in bits 8 to 13
+    /// (same layout as bits 0 to 5), whose border they treat as empty. This lets a chunk be meshed closed (walls on every face) without
+    /// changing the AO at its borders.</para>
     /// </summary>
     uint OpenFaces(Int3 chunk) => 0;
+
+    /// <summary>Flag in <see cref="OpenFaces"/>: the AO border mask is in bits 8 to 13 (see there).</summary>
+    public const uint OpenFacesAoSplit = 1u << 6;
 }

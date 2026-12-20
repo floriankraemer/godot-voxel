@@ -175,6 +175,13 @@ public sealed class ResidencyOptions
     /// <summary>Build border walls on chunk faces that touch another level (<see cref="ClipmapLayout.SeamMask"/>) so no cracks open between
     /// levels of different cell size. Costs some extra faces and meshes the underground chunks along level borders. Default false.</summary>
     public bool LodSeams { get; init; }
+    /// <summary>Mesh every chunk that is not uniform with walls on all six faces, so its mesh depends on the chunk alone: a neighbour arriving or leaving, or a
+    /// level border moving, never changes its geometry (the faces between two solid chunks are buried inside the ground). With <see cref="LodSeams"/>.
+    /// Ambient occlusion is unchanged (the mesher keeps the borders the level borders gave it for AO and occupancy, <see cref="IChunkSource.OpenFacesAoSplit"/>);
+    /// a neighbour or level border change still re-meshes the chunk, but with the same geometry, which costs a texture write with shader AO instead of a replacement upload. Costs about 19 % more vertices in surface chunks; saves the
+    /// replacement uploads for seam walls and neighbours (docs/streaming.md "Closed chunk meshes"). Uniform solid chunks keep the exact walls of
+    /// <see cref="LodSeams"/>. Default false: meshes as before.</summary>
+    public bool ClosedChunks { get; init; }
     /// <summary>Collision sub-cells per chunk edge, 1 (default), 2 or 4 (<see cref="MeshScheduler.CollisionSplit"/>). The mesher builds collision triangles for every level; only a game that uses them (level 0) reads them.</summary>
     public int CollisionSplit { get; init; } = 1;
     /// <summary>Highest level whose meshes carry collision triangles (default <see cref="int.MaxValue"/>: all, as before). A renderer that only
@@ -390,12 +397,11 @@ public sealed class ResidencyManager : IDisposable
     /// <summary>Diagnostics: accepted re-meshes by dirty reason: all, those that drew exactly what the previous mesh drew, and those that were and stayed empty.</summary>
     internal readonly long[] DebugRemeshResult = new long[128], DebugRemeshSame = new long[128], DebugRemeshEmpty = new long[128];
     /// <summary>Experiment switches (docs/streaming-rootcause.md); all off = unchanged behaviour. NoEvictRemesh / FaceOnlyRemesh: skip re-meshes caused
-    /// only by an evicted neighbour / only by edge and corner neighbours. Closed: chunks that are not uniform are meshed with walls on all six faces and
-    /// never re-meshed for a neighbour or a level border. OpenMissing: a face toward a chunk that is not resident gets a wall, and a chunk is not
-    /// re-meshed when a neighbour arrives or leaves (level borders still re-mesh). EvictCap: at most this many forced evictions per Update (0 = off).</summary>
-    internal static bool ExpNoEvictRemesh, ExpFaceOnlyRemesh, ExpClosed, ExpOpenMissing;
+    /// only by an evicted neighbour / only by edge and corner neighbours. EvictCap: at most this many forced evictions per Update (0 = off).</summary>
+    internal static bool ExpNoEvictRemesh, ExpFaceOnlyRemesh;
     internal static int ExpEvictCap;
     private readonly FinestLevelPolicy? _finest;
+    private readonly bool _closed;
     private readonly byte[] _childBuf = new byte[VoxelVolume.ChunkVolume];
     private int _inFlight, _requestedCount, _meshPendingCount, _nextGen = 1;
     private bool _displayDirty;
@@ -489,7 +495,8 @@ public sealed class ResidencyManager : IDisposable
             _vols[n].Reserve(footprint * 2);      // growth would land on a busy frame
             _recs[n] = new Dictionary<Int3, Rec>(footprint * 2);
         }
-        _src = new LodChunkSource(_vols, _pool);
+        _closed = _o.ClosedChunks && _o.LodSeams;
+        _src = new LodChunkSource(_vols, _pool, _closed);
         _sched = new MeshScheduler(_src, palette, _o.VoxelSize, _o.MeshWorkers, _o.ShaderAo) { ShaderAoFilter = _o.ShaderAoMaxLevel == int.MaxValue ? null : (key => LodChunkSource.Decode(key, out _) <= _o.ShaderAoMaxLevel), PackRender = _o.PackRender, GeometryHash = _o.GeometryHash, CollisionSplit = _o.CollisionSplit, CollisionFilter = _o.MaxCollisionLevel == int.MaxValue ? null : (key => LodChunkSource.Decode(key, out _) <= _o.MaxCollisionLevel) };
         _exec = _o.Executor ?? new GenerationWorkers(_o.GenerationWorkers);
         _ownsExec = _o.Executor == null;
@@ -1439,11 +1446,6 @@ public sealed class ResidencyManager : IDisposable
                     const byte evict = SparseVolume.DirtyNeighbourEvict | SparseVolume.DirtyDiagonalEvict, diag = SparseVolume.DirtyDiagonalInstall | SparseVolume.DirtyDiagonalEvict;
                     if (ExpNoEvictRemesh && (why & ~evict) == 0) continue;
                     if (ExpFaceOnlyRemesh && (why & ~diag) == 0) continue;
-                    if ((ExpClosed || ExpOpenMissing) && !v.IsChunkUniform(c, out _))
-                    {
-                        const byte own = SparseVolume.DirtySelfInstall | SparseVolume.DirtyEdit;
-                        if (ExpClosed ? (why & own) == 0 : (why & (own | SparseVolume.DirtyOpenFaces)) == 0) continue;
-                    }
                     DebugRemeshWhy[why & 127]++;
                     if (r.State == ResidencyState.Displayed) DebugRemeshWhyDisplayed[why & 127]++;
                 }
@@ -1839,7 +1841,9 @@ internal sealed class LodChunkSource : IChunkSource, IReadEpochSource
 
     private readonly ChunkBufferPool? _pool;
 
-    public LodChunkSource(SparseVolume[] levels, ChunkBufferPool? pool = null) { _v = levels; _pool = pool; }
+    private readonly bool _closed;
+
+    public LodChunkSource(SparseVolume[] levels, ChunkBufferPool? pool = null, bool closed = false) { _v = levels; _pool = pool; _closed = closed; }
 
     int IReadEpochSource.ReadSlots => _pool?.ReaderSlots ?? 0;
     void IReadEpochSource.EnterRead(int slot) => _pool?.Enter(slot);
@@ -1876,15 +1880,10 @@ internal sealed class LodChunkSource : IChunkSource, IReadEpochSource
         SparseVolume? v = Pick(chunk, out Int3 c);
         if (v == null) return 0;
         uint m = v.OpenFaces(c);
-        if ((ResidencyManager.ExpClosed || ResidencyManager.ExpOpenMissing) && !v.IsChunkUniform(c, out _))
+        if (_closed && !v.IsChunkUniform(c, out _))
         {
-            if (ResidencyManager.ExpClosed) return 63;
-            if (!v.IsResident(new Int3(c.X + 1, c.Y, c.Z))) m |= 1;
-            if (!v.IsResident(new Int3(c.X - 1, c.Y, c.Z))) m |= 2;
-            if (!v.IsResident(new Int3(c.X, c.Y + 1, c.Z))) m |= 4;
-            if (!v.IsResident(new Int3(c.X, c.Y - 1, c.Z))) m |= 8;
-            if (!v.IsResident(new Int3(c.X, c.Y, c.Z + 1))) m |= 16;
-            if (!v.IsResident(new Int3(c.X, c.Y, c.Z - 1))) m |= 32;
+            // walls on every face; the AO border stays what the level borders (m) say, so the occlusion is what an open mesh would get
+            return 63 | IChunkSource.OpenFacesAoSplit | (m << 8);
         }
         return m;
     }

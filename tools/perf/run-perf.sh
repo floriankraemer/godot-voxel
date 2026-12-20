@@ -25,7 +25,7 @@ i=1
 while [ "$i" -le "$RUNS" ]; do
   echo "=== run $i ==="
   "$GODOT" --path . --rendering-driver vulkan --windowed --minimized --resolution 640x360 --disable-vsync \
-    res://demo/perf/perf.tscn -- "$@" 2>&1 | grep -E "PERF|REGIONS|WARNING|ERROR|VIS" | tee "$OUT"
+    res://demo/perf/perf.tscn -- "$@" 2>&1 | grep -E "PERF|REGIONS|WARNING|ERROR|VIS|SEAM|AOSHOT" | tee "$OUT"
   if grep -qE "using the array path|through the array path [1-9]" "$OUT"; then
     echo "FAIL | the direct region encoding fell back to the array path"; rc=2
   fi

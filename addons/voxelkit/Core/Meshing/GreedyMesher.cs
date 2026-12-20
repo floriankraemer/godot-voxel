@@ -121,7 +121,7 @@ internal sealed unsafe class MesherContext
 
     // Pinned arrays, addressed through the raw pointers below. The array fields keep them alive.
     private readonly byte[] _idsArray;
-    private readonly ulong[] _solidArray;
+    private readonly ulong[] _solidArray, _solidAoArray;
     private readonly uint[] _facesArray;
     private readonly ushort[] _keysArray;
     private readonly byte[] _aoLutArray;
@@ -130,6 +130,9 @@ internal sealed unsafe class MesherContext
     private readonly byte* _ids;
     /// <summary>Solidity per row along x: index = (y + 1) + 34 * (z + 1), bit (x + 1), for x, y, z from -1 to size.</summary>
     private readonly ulong* _solid;
+    /// <summary>Solidity as AO and the occupancy copy see it: the same array as <see cref="_solid"/>, or a copy with another border (<see cref="IChunkSource.OpenFacesAoSplit"/>).</summary>
+    private ulong* _aoSolid;
+    private readonly ulong* _solidAo;
     /// <summary>Face bit planes, six directions (+X, -X, +Y, -Y, +Z, -Z) of 32 layers of 32 rows.
     /// X: [x][z] bits y. Y: [y][z] bits x. Z: [z][y] bits x.</summary>
     private readonly uint* _faces;
@@ -149,11 +152,14 @@ internal sealed unsafe class MesherContext
     {
         _idsArray = GC.AllocateUninitializedArray<byte>(Tile * Tile * Tile, pinned: true);
         _solidArray = GC.AllocateArray<ulong>(Pad * Pad, pinned: true);
+        _solidAoArray = GC.AllocateArray<ulong>(Pad * Pad, pinned: true);
         _facesArray = GC.AllocateArray<uint>(6 * PlaneWords, pinned: true);
         _keysArray = GC.AllocateArray<ushort>(Tile * Tile, pinned: true);
         _aoLutArray = GC.AllocateArray<byte>(512, pinned: true);
         _ids = (byte*)Unsafe.AsPointer(ref _idsArray[0]);
         _solid = (ulong*)Unsafe.AsPointer(ref _solidArray[0]);
+        _solidAo = (ulong*)Unsafe.AsPointer(ref _solidAoArray[0]);
+        _aoSolid = _solid;
         _faces = (uint*)Unsafe.AsPointer(ref _facesArray[0]);
         _keys = (ushort*)Unsafe.AsPointer(ref _keysArray[0]);
         _aoLut = (byte*)Unsafe.AsPointer(ref _aoLutArray[0]);
@@ -218,7 +224,8 @@ internal sealed unsafe class MesherContext
         byte[]? centre = vol.ChunkRaw(chunk, out byte centreId, out int centreSolid);
         LastCentreSolid = centreSolid;
         if (centreSolid == 0) return false;
-        uint open = vol.OpenFaces(chunk);
+        uint openAll = vol.OpenFaces(chunk);
+        uint open = openAll & 63;
         if (centreSolid == VoxelVolume.ChunkVolume && open == 0 &&
             FacingLayerSolid(vol, new Int3(cx - 1, cy, cz), 0, Tile - 1) && FacingLayerSolid(vol, new Int3(cx + 1, cy, cz), 0, 0) &&
             FacingLayerSolid(vol, new Int3(cx, cy - 1, cz), 1, Tile - 1) && FacingLayerSolid(vol, new Int3(cx, cy + 1, cz), 1, 0) &&
@@ -245,26 +252,40 @@ internal sealed unsafe class MesherContext
                     LoadRows(pm, midId, left, leftId, right, rightId, dy, dz);
             }
         }
-        if (open != 0) ClearBorder(open);
+        _aoSolid = _solid;
+        if ((openAll & IChunkSource.OpenFacesAoSplit) != 0)
+        {
+            // walls and AO read different borders: AO and occupancy keep the real neighbours except on the faces in bits 8..13
+            uint aoOpen = (openAll >> 8) & 63;
+            if (aoOpen != open)
+            {
+                new ReadOnlySpan<ulong>(_solid, Pad * Pad).CopyTo(new Span<ulong>(_solidAo, Pad * Pad));
+                if (aoOpen != 0) ClearBorder(_solidAo, aoOpen);
+                _aoSolid = _solidAo;
+                if (open != 0) ClearBorder(_solid, open);
+                return true;
+            }
+        }
+        if (open != 0) ClearBorder(_solid, open);
         return true;
     }
 
     /// <summary>Makes the 1-voxel border on the faces in <paramref name="open"/> (<see cref="IChunkSource.OpenFaces"/>) empty, so the
     /// chunk's own voxels there get faces toward it.</summary>
-    private void ClearBorder(uint open)
+    private static void ClearBorder(ulong* solid, uint open)
     {
         if ((open & 3) != 0)
         {
             ulong keep = ~(((open & 1) != 0 ? 1UL << (Tile + 1) : 0UL) | ((open & 2) != 0 ? 1UL : 0UL));
-            for (int i = 0; i < Pad * Pad; i++) _solid[i] &= keep;
+            for (int i = 0; i < Pad * Pad; i++) solid[i] &= keep;
         }
         for (int pz = 0; pz < Pad; pz++)
         {
-            if ((open & 4) != 0) _solid[pz * Pad + Pad - 1] = 0;
-            if ((open & 8) != 0) _solid[pz * Pad] = 0;
+            if ((open & 4) != 0) solid[pz * Pad + Pad - 1] = 0;
+            if ((open & 8) != 0) solid[pz * Pad] = 0;
         }
-        if ((open & 16) != 0) new Span<ulong>(_solid + (Pad - 1) * Pad, Pad).Clear();
-        if ((open & 32) != 0) new Span<ulong>(_solid, Pad).Clear();
+        if ((open & 16) != 0) new Span<ulong>(solid + (Pad - 1) * Pad, Pad).Clear();
+        if ((open & 32) != 0) new Span<ulong>(solid, Pad).Clear();
     }
 
     /// <summary>True when the chunk exists and its 32 x 32 layer at local coordinate <paramref name="layer"/> on
@@ -327,6 +348,7 @@ internal sealed unsafe class MesherContext
     internal bool LoadGrid(VoxelGrid g, int x0, int y0, int z0, int sx, int sy, int sz)
     {
         _sx = sx; _sy = sy; _sz = sz;
+        _aoSolid = _solid;
         Int3 gs = g.Size;
         int gx = gs.X, gy = gs.Y, gz = gs.Z;
         int rx0 = Math.Max(x0 - 1, 0), rx1 = Math.Min(x0 + sx + 1, gx);
@@ -378,6 +400,7 @@ internal sealed unsafe class MesherContext
     internal bool LoadGeneric(IVoxelAccess src, int x0, int y0, int z0, int sx, int sy, int sz)
     {
         _sx = sx; _sy = sy; _sz = sz;
+        _aoSolid = _solid;
         bool any = false;
         for (int pz = 0; pz <= sz + 1; pz++)
         {
@@ -598,7 +621,7 @@ internal sealed unsafe class MesherContext
         {
             for (int row = 0; row < Pad * Pad; row++)
             {
-                ulong m = _solid[row]; // index (py) + 34 * (pz), bit px
+                ulong m = _aoSolid[row]; // index (py) + 34 * (pz), bit px
                 byte* q = p + row * rb;
                 q[0] = (byte)m; q[1] = (byte)(m >> 8); q[2] = (byte)(m >> 16); q[3] = (byte)(m >> 24); q[4] = (byte)(m >> 32);
             }
@@ -614,7 +637,7 @@ internal sealed unsafe class MesherContext
         {
             uint m = rows[z];
             if (m == 0) continue;
-            ulong a = _solid[layerY + Pad * z], b = _solid[layerY + Pad * (z + 1)], c = _solid[layerY + Pad * (z + 2)];
+            ulong a = _aoSolid[layerY + Pad * z], b = _aoSolid[layerY + Pad * (z + 1)], c = _aoSolid[layerY + Pad * (z + 2)];
             byte* idRow = _ids + ((y << 5) | (z << 10));
             ushort* k = _keys + z * Tile;
             FillKeyRow(m, a, b, c, idRow, k, lut);
@@ -624,7 +647,7 @@ internal sealed unsafe class MesherContext
     /// <summary>Keys for a layer of +Z or -Z faces: layer z, rows y, bits x.</summary>
     private void KeysZ(int d, int z, uint* rows, int nv)
     {
-        ulong* layer = _solid + Pad * (z + 1 + (d == 4 ? 1 : -1));
+        ulong* layer = _aoSolid + Pad * (z + 1 + (d == 4 ? 1 : -1));
         byte* lut = _aoLut;
         for (int y = 0; y < nv; y++)
         {
@@ -674,7 +697,7 @@ internal sealed unsafe class MesherContext
         {
             uint m = rows[z];
             if (m == 0) continue;
-            ulong* mid = _solid + Pad * (z + 1) + 1; // indexed by y
+            ulong* mid = _aoSolid + Pad * (z + 1) + 1; // indexed by y
             byte* idCol = _ids + (x | (z << 10));
             ushort* k = _keys + z * Tile;
             do

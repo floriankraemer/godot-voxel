@@ -428,7 +428,7 @@ In this order; each step is measured with the stream harness in both builds, and
    on the array-path warning. Report Debug and optimized side by side from now on.
 2. **Speed-dependent finest level** (cause 1). **DONE** as opt-in `VoxelTerrain.AdaptiveDetail` (docs/streaming.md "Adaptive detail (measured)"). Largest gain, small code, mostly `ClipmapLayout` and the layout diff;
    decide the default `T` and what collision at speed should do.
-3. **Closed chunk meshes for streaming** (cause 3). Removes the seam and neighbour re-meshes, the seam work in the layout
+3. **Closed chunk meshes for streaming** (cause 3). **DONE, adopted** after the screenshot check (docs/streaming.md "Closed chunk meshes"); the AO-refreshing re-meshes stay (same geometry, texture write), so the gain is -10 to -20 % node time, less than the experiment. Removes the seam and neighbour re-meshes, the seam work in the layout
    scan and the neighbour bumps; add the occupancy-only refresh.
 4. **Swap units and one frame budget** (cause 4), with deferred evictions and an incremental layout diff (cause 5). This
    is what bounds p99 and max.

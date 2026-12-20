@@ -20,7 +20,7 @@ public partial class SeamTest : Node3D
     private Camera3D _cam = null!;
     private HeightmapGenerator _gen = null!;
     private string? _shot;
-    private bool _seams = true;
+    private bool _seams = true, _closed = true, _adaptive;
     private int _sparkleMax = 2;
     private float _flySpeed;
     private bool _flying;
@@ -40,11 +40,13 @@ public partial class SeamTest : Node3D
         {
             if (a.StartsWith("--screenshot=")) _shot = a[13..];
             else if (a.StartsWith("--seams=")) _seams = a[8..] != "0";
+            else if (a.StartsWith("--closed=")) _closed = a[9..] != "0";
+            else if (a.StartsWith("--adaptive=")) _adaptive = a[11..] != "0";
             else if (a.StartsWith("--fly=")) _flySpeed = float.Parse(a[6..], CultureInfo.InvariantCulture);
             else if (a.StartsWith("--sparkle=")) _sparkleMax = int.Parse(a[10..], CultureInfo.InvariantCulture);
         }
         _gen = CreateGenerator();
-        _terrain = new VoxelTerrain { Name = "VoxelTerrain", ShaderAo = true, LodSeams = _seams };
+        _terrain = new VoxelTerrain { Name = "VoxelTerrain", ShaderAo = true, LodSeams = _seams, ClosedChunks = _closed, AdaptiveDetail = _adaptive };
         AddChild(_terrain);
         AddChild(new DirectionalLight3D { RotationDegrees = new Vector3(-45, -35, 0), ShadowEnabled = true, DirectionalShadowMaxDistance = 150f });
         AddChild(new WorldEnvironment

@@ -426,6 +426,31 @@ Stream harness `--adaptive=1` (or `--adaptive=<seconds>`), seams on, node avg / 
 
 Finest level during the flight: 2 at 50 m/s, 5 at 300 m/s (2 and 3 level switches). Fill after the camera stops: levels 0 and 1 in 1.1 s (50 m/s) and levels 0 to 3 in 1.7 s (300 m/s), the rest in 0.1 s.
 
+### Closed chunk meshes (`ClosedChunks`, measured)
+
+`ResidencyOptions.ClosedChunks` / `VoxelTerrain.ClosedChunks` (default **true** on the node; needs `LodSeams`; root cause 3 in [streaming-rootcause.md](streaming-rootcause.md)). Every chunk that is not uniform is meshed with a wall on all six faces (`LodChunkSource.OpenFaces` returns 63), so the geometry of a chunk is a function of the chunk alone: a neighbour arriving or leaving and a level border moving no longer change what a chunk draws (the faces between two solid chunks lie buried in the ground). Uniform solid chunks keep the exact walls of `SeamMask` (they need them where the other level is air, and are cheap). Ambient occlusion is untouched: `IChunkSource.OpenFacesAoSplit` (bit 6 of the mask, bits 8 to 13 = faces whose AO border is empty) makes the mesher keep a second copy of the padded solidity for AO and the shader-AO occupancy, with the border the level borders gave it, exactly as an open mesh sees it. A border or neighbour change still re-meshes the chunk (to refresh the AO), but the geometry hash is equal, so the renderer only writes the occupancy (shader AO) instead of re-encoding the region and rebuilding the collider; with baked AO the colours change as before.
+
+Visual check (`--scene=aoshots`, `AoShotTest`: steep terrain, 21 deterministic 1280x720 stills, 12 at level-0 chunk borders 2.5 m from the border and 1 m above ground, 9 at the edges of levels 0, 1 and 2; compared with `tools/perf/pngdiff.py`; two runs of the same build differ in 1 pixel in total):
+
+| | differing pixels, all 21 poses | by size | per pose |
+|---|---|---|---|
+| shader AO, closed vs open | 1 173 of 19.4 M (0.006 %) | 679 within 3/255, 17 within 10, 153 within 30, 307 within 100, 17 above | 3 to 117 |
+| baked AO, closed vs open | 31 930 of 19.4 M (0.16 %) | 25 405 within 3/255, 6 246 within 10, 93 within 30, 173 within 100, 13 above | 533 to 3 569 |
+
+The first closed implementation (AO border read from the real neighbours) differed along every level border by thin lines (up to 5 000 pixels per pose) and was changed to what is described above. In the final one the chunk-border close-ups show no visible difference; what remains are isolated single pixels at quad edges (T-junction rounding; some pixels show sky in the open mesh and ground in the closed one, a few the other way round) and, with baked AO, shifts of 1 to 3 of 255 in the gradient of a few quads. `--scene=seams`: 0 crack pixels in the static 32 poses with and without closed meshes (sparkle pixels 82 open, 10 closed); `--fly=50` 22 of 215 frames with transient cracks open, 18 of 227 closed; `--fly=300` 55 of 219 and 43 of 226.
+
+Stream harness, seams on, node avg / p99 / max ms (`--closed=0|1`):
+
+| | 50 m/s open | 50 m/s closed | 300 m/s open | 300 m/s closed |
+|---|---|---|---|---|
+| Debug | 5.48 / 12.15 / 41.33 | 4.94 / 12.95 / 29.54 | 4.90 / 14.65 / 37.31 | (not repeated) |
+| optimized | 4.17 / 8.60 / 55.68 | 3.32 / 7.53 / 45.88 | 3.51 to 4.02 / 7.9 to 10.9 | 3.23 to 3.43 / 8.9 to 10.4 |
+| optimized, adaptive | 0.67 / 3.47 / 8.90 | 0.61 / 3.31 / 11.26 | 0.47 / 3.19 / 13.63 | 0.27 / 2.80 / 12.64 |
+
+Replacement shows fell from 27 100 to 2 500 per flight and chunk shows to half; vertices at first show are +11 % (surface chunks). The gain is smaller than the `closed` experiment's (which also skipped the AO-refreshing re-meshes and so had wrong AO at borders): the residency update (2.4 ms in Debug) is now the largest part and the next steps address it.
+
+Holes: the 300 m/s optimized runs without adaptive detail show holes in some runs, with open and closed meshes alike (14 to 127 samples of 25 700); every one is a wanted level-8 chunk at the 4 km probe ring whose record is `Installed` (loaded, not meshed or shown yet): chunks entering the outermost level for the first time, which nothing covers. The harness now prints these (`hole samples by wanted level, state of its record and distance`). With adaptive detail on: 0.
+
 ### Frame-time round 3 (what was tried, what was kept)
 
 Node main-thread ms (incl. pre-draw), median of 3, 30 s, same machine as above, after merging the LOD seam walls:

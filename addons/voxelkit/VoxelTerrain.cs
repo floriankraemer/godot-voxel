@@ -99,6 +99,13 @@ public partial class VoxelTerrain : Node3D
     /// <summary>The finest level that is streamed and drawn now: 0 unless <see cref="AdaptiveDetail"/> dropped finer levels because the focus is fast.</summary>
     public int FinestLevel => _res?.Layout.MinLevel ?? 0;
 
+    /// <summary>Closed chunk meshes (default true; <see cref="ResidencyOptions.ClosedChunks"/>): every chunk that is not uniform gets walls on all six faces, so its
+    /// geometry no longer depends on its neighbours or on level borders and a neighbour arriving or a level border moving costs a texture write
+    /// instead of a mesh upload. Ambient occlusion is unchanged (verified with screenshot diffs, docs/streaming.md "Closed chunk meshes"); the price is
+    /// about 19 % more vertices in surface chunks, buried inside the ground. A camera or body inside the terrain sees or touches the extra walls.
+    /// Read by <see cref="Start"/>; needs <see cref="LodSeams"/>.</summary>
+    public bool ClosedChunks { get; set; } = true;
+
     /// <summary>Shader AO (default true), as <see cref="VoxelWorld.ShaderAo"/>. Read by <see cref="Start"/>.</summary>
     public bool ShaderAo { get; set; } = true;
     /// <summary>With <see cref="ShaderAo"/>: also use shader AO on LOD levels above 0 (default true; false makes coarse levels use the AO baked by the mesher,
@@ -315,6 +322,7 @@ public partial class VoxelTerrain : Node3D
             AgingPerSecond = o?.AgingPerSecond ?? 16f,
             MissingSolidId = o?.MissingSolidId ?? 1,
             LodSeams = LodSeams,
+            ClosedChunks = ClosedChunks,
             PackedStorage = o?.PackedStorage ?? true,
             UpdateBudgetMs = o?.UpdateBudgetMs ?? UpdateBudgetMs,
             MeshNeighbourWaitSeconds = o?.MeshNeighbourWaitSeconds ?? 0.25f,

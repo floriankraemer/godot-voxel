@@ -110,7 +110,13 @@ public class ResidencyManagerTests
     [Fact]
     public void AdaptiveFinestLevel_SwitchesLevelsOffAndOn_WithoutHolesOrOverlap() => FlyAndTeleport(1.5f, adaptive: true);
 
-    private static void FlyAndTeleport(float budgetMs, bool adaptive = false)
+    [Fact]
+    public void ClosedChunks_WithSeams_NoHolesOrOverlap_WhileFlyingAndTeleporting() => FlyAndTeleport(1.5f, closed: true);
+
+    [Fact]
+    public void ClosedChunks_AndAdaptiveFinestLevel_Together() => FlyAndTeleport(1.5f, adaptive: true, closed: true);
+
+    private static void FlyAndTeleport(float budgetMs, bool adaptive = false, bool closed = false)
     {
         var ex = new ManualExecutor();
         var rng = new System.Random(11);
@@ -124,7 +130,7 @@ public class ResidencyManagerTests
             return true;
         }
         var o = Opts(ex, hook: Hook, budgetMs: budgetMs);
-        if (adaptive) o = new ResidencyOptions { Clipmap = o.Clipmap, VoxelSize = o.VoxelSize, MeshWorkers = o.MeshWorkers, Executor = ex, AcceptMeshHook = Hook, MaxGeneratorJobs = 64, UpdateBudgetMs = budgetMs, MeshNeighbourWaitSeconds = o.MeshNeighbourWaitSeconds, FinestLevelSeconds = 1.5f, FinestLevelRelaxSeconds = 0.2f };
+        if (adaptive || closed) o = new ResidencyOptions { Clipmap = o.Clipmap, VoxelSize = o.VoxelSize, MeshWorkers = o.MeshWorkers, Executor = ex, AcceptMeshHook = Hook, MaxGeneratorJobs = 64, UpdateBudgetMs = budgetMs, MeshNeighbourWaitSeconds = o.MeshNeighbourWaitSeconds, FinestLevelSeconds = adaptive ? 1.5f : 0f, FinestLevelRelaxSeconds = 0.2f, LodSeams = closed, ClosedChunks = closed };
         using var m = new ResidencyManager(Gen(), Pal, o);
         int minSeen = 0, maxSeen = 0, switches = 0, lastMin = 0;
 
