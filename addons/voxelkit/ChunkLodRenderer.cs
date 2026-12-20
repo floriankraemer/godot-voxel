@@ -65,6 +65,7 @@ internal sealed class ChunkLodRenderer : IDisposable
         if (r != null) return r;
         r = new ChunkRenderer(_scenario, _voxelSize, _shaderAo && lod <= ShaderAoMaxLevel, _regionShift(lod), _compactPalette, lod);
         r.SetWorldTransform(_xf);
+        r.SetOrigin(_origin);
         if (!_visible) r.SetVisible(false);
         if (_layerMask != 1) r.SetLayerMask(_layerMask);
         if (!_castShadows[lod]) r.SetCastShadows(false);
@@ -147,6 +148,15 @@ internal sealed class ChunkLodRenderer : IDisposable
         for (int i = 0; i < events.Count; i++)
             if (events[i].Show && events[i].Mesh != null) Show(events[i].Chunk, events[i].Lod, events[i].Mesh!);
         if (atomic) EndBatch();
+    }
+
+    private Int3 _origin;
+
+    /// <summary>Floating origin in level-0 voxels (see <see cref="ChunkRenderer.SetOrigin"/>); moves all instances of all levels.</summary>
+    public void SetOrigin(Int3 originVoxels)
+    {
+        _origin = originVoxels;
+        foreach (var l in _levels) l?.SetOrigin(originVoxels);
     }
 
     /// <summary>Follows the owning node's transform.</summary>

@@ -341,6 +341,21 @@ internal sealed class ChunkRenderer
     }
 
     /// <summary>Transform of a chunk's local space (origin at its low corner) given the world node's transform.</summary>
+    /// <summary>As <see cref="ChunkTransform(Int3, Transform3D, float, int)"/> with a floating origin: the chunk's position is taken relative to
+    /// <paramref name="originVoxels"/> (level-0 voxels, absolute grid) in exact integer arithmetic, so the result is as precise near the origin
+    /// as it is far from the absolute zero. A zero origin gives the same transform as the overload without it.</summary>
+    public static Transform3D ChunkTransform(Int3 chunk, Transform3D worldXf, float voxelSize, int lod, Int3 originVoxels)
+    {
+        if (originVoxels == default) return ChunkTransform(chunk, worldXf, voxelSize, lod);
+        float scale = 1 << lod;
+        var basis = lod == 0 ? Basis.Identity : Basis.Identity.Scaled(new Vector3(scale, scale, scale));
+        double vs = voxelSize;
+        long rx = (((long)chunk.X * VoxelVolume.ChunkSize) << lod) - originVoxels.X;
+        long ry = (((long)chunk.Y * VoxelVolume.ChunkSize) << lod) - originVoxels.Y;
+        long rz = (((long)chunk.Z * VoxelVolume.ChunkSize) << lod) - originVoxels.Z;
+        return worldXf * new Transform3D(basis, new Vector3((float)(rx * vs), (float)(ry * vs), (float)(rz * vs)));
+    }
+
     public static Transform3D ChunkTransform(Int3 chunk, Transform3D worldXf, float voxelSize, int lod = 0)
     {
         float scale = 1 << lod;
@@ -492,6 +507,15 @@ internal sealed class ChunkRenderer
     public void SetWorldTransform(Transform3D worldXf)
     {
         if (worldXf != _xf) { _xf = worldXf; _xfChanged = true; }
+    }
+
+    private Int3 _origin;
+
+    /// <summary>Floating origin (level-0 voxels on the absolute grid): moves every region instance, nothing is re-meshed or re-uploaded.
+    /// Applied before the next draw like a node move.</summary>
+    public void SetOrigin(Int3 originVoxels)
+    {
+        if (originVoxels != _origin) { _origin = originVoxels; _xfChanged = true; }
     }
 
     /// <summary>Re-uploads dirty regions, oldest first, within the frame budget. Runs on the main thread after every
@@ -785,7 +809,7 @@ internal sealed class ChunkRenderer
     }
 
     private Transform3D RegionTransform(Region r)
-        => ChunkTransform(new Int3(r.Key.X * RegionSize, r.Key.Y * RegionSize, r.Key.Z * RegionSize), _xf, _voxelSize, Lod);
+        => ChunkTransform(new Int3(r.Key.X * RegionSize, r.Key.Y * RegionSize, r.Key.Z * RegionSize), _xf, _voxelSize, Lod, _origin);
 
     /// <summary>Test hook (perf harness): when not null, the hash of the last surface uploaded for every region through
     /// the direct encoding. Used to prove that two builds of the library upload the same bytes. Null in normal use.</summary>

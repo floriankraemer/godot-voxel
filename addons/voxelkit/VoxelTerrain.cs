@@ -65,7 +65,35 @@ public partial class VoxelTerrain : Node3D
     private bool _hot;
     private Vector3[] _noFaces = Array.Empty<Vector3>();
 
+    // floating origin
+    private Int3 _origin;                 // absolute level-0 voxel that sits at the node's local zero; multiple of RebaseGrain
+    private const int RebaseGrain = 64;   // voxels: 2 level-0 chunks (see docs/streaming.md "Floating origin")
+
     // ---- settings ----
+
+    /// <summary>
+    /// Floating origin (metres; default <b>0 = off</b>, which leaves everything exactly as before; live). When the focus is farther than this
+    /// from the node's local zero, the node shifts its internal origin by a whole number of level-0 chunk pairs (<see cref="RebaseGrain"/>
+    /// voxels = 2 chunks per axis) toward the focus, moves every render instance and collider body by the same amount, and raises
+    /// <see cref="OriginShifted"/>. Nothing is regenerated, re-meshed or re-uploaded. See docs/streaming.md "Floating origin" for what the
+    /// game has to move. Use a value of a few hundred metres to a few kilometres (not below about 20 m).
+    /// </summary>
+    public float RebaseThreshold { get; set; }
+
+    /// <summary>
+    /// Raised after the origin shifted, in the frame it happened (in this node's <c>_Process</c>, before that frame's physics step).
+    /// The argument is the world-space distance the origin moved: <b>every voxel of the terrain just moved by -delta in the world</b>, so a game moves
+    /// its own nodes (camera, player, rigid bodies, effects) by <b>-delta</b>, e.g. <c>node.GlobalPosition -= delta</c>, to stay at the same spot of
+    /// the terrain. The <see cref="Focus"/> node must be moved in the handler too (it is read again right after).
+    /// </summary>
+    public event Action<Vector3>? OriginShifted;
+
+    /// <summary>The accumulated shift in world metres: a point at world position <c>p</c> now is at <c>p + OriginOffset</c> in the frame
+    /// where the terrain never shifted. Zero until the first shift. Precision: exact to float rounding of the sum, use <see cref="OriginVoxels"/> for integer maths.</summary>
+    public Vector3 OriginOffset => Xf.Basis * new Vector3((float)(_origin.X * (double)_voxelSize), (float)(_origin.Y * (double)_voxelSize), (float)(_origin.Z * (double)_voxelSize));
+
+    /// <summary>The same offset as an absolute voxel coordinate: the voxel that is at the node's local zero. Zero until the first shift.</summary>
+    public Int3 OriginVoxels => _origin;
 
     /// <summary>Build border walls where levels of different detail meet, so no cracks show between them (default true;
     /// see docs/streaming.md "Seams"). Takes effect at <see cref="Start"/>.</summary>
@@ -371,6 +399,8 @@ public partial class VoxelTerrain : Node3D
         }
         _lastCullCell = new Int3(int.MinValue, 0, 0);
         _lastCullRevision = -1;
+        _origin = default;
+        _shifts = 0;
         _updates = 0;
         _haveLastFocus = false;
         _velocity = Vector3.Zero;
@@ -416,7 +446,12 @@ public partial class VoxelTerrain : Node3D
         render.SetWorldTransform(xf);
         colliders.SetWorldTransform(xf);
 
-        // 1. focus position and velocity (metres, node-local) into the residency manager.
+        // 0b. floating origin: shift before anything reads positions this frame.
+        if (RebaseThreshold > 0f) MaybeRebase(xf);
+        render.SetOrigin(_origin);
+        colliders.SetOrigin(_origin);
+
+        // 1. focus position and velocity (metres, node-local, relative to the floating origin) into the residency manager.
         var focusWorld = FocusPosition(out var focusXf);
         var inv = xf.AffineInverse();
         Vector3 focusLocal = inv * focusWorld;
@@ -441,7 +476,7 @@ public partial class VoxelTerrain : Node3D
         res.DisplayBudget = !_loaded || FrameBudgetMs <= 0 ? int.MaxValue
             : (int)Math.Clamp(FrameBudgetMs * 0.5 / (_msPerVertex > 0 ? _msPerVertex : 0.00006), 8000, 4_000_000);
         long t1 = VoxelKitStats.Now();
-        res.Update(focusLocal.ToNumerics(), _velocity.ToNumerics(), dt);
+        res.Update(AbsoluteLocal(focusLocal).ToNumerics(), _velocity.ToNumerics(), dt);
         _updates++;
         long t2 = VoxelKitStats.Now();
         if (statT0 != 0) a1 = GC.GetAllocatedBytesForCurrentThread();
@@ -458,7 +493,7 @@ public partial class VoxelTerrain : Node3D
         if (statT0 != 0) a2 = GC.GetAllocatedBytesForCurrentThread();
 
         // 3. colliders, nearest first.
-        var camChunk = focusLocal / (VoxelVolume.ChunkSize * _voxelSize);
+        var camChunk = AbsoluteLocal(focusLocal) / (VoxelVolume.ChunkSize * _voxelSize);
         _doneScratch.Clear();
         if (!_loaded)
         {
@@ -533,7 +568,8 @@ public partial class VoxelTerrain : Node3D
         if (GetViewport()?.GetCamera3D() == null && Focus == null) return;   // nothing to cull from
         // The interpolated transform is what is drawn when physics interpolation is on.
         var p = (xf.AffineInverse() * focusXf.Origin) / (VoxelVolume.ChunkSize * _voxelSize);
-        var cell = new Int3((int)MathF.Floor(p.X), (int)MathF.Floor(p.Y), (int)MathF.Floor(p.Z));
+        var cell = new Int3((int)MathF.Floor(p.X) + _origin.X / VoxelVolume.ChunkSize, (int)MathF.Floor(p.Y) + _origin.Y / VoxelVolume.ChunkSize,
+            (int)MathF.Floor(p.Z) + _origin.Z / VoxelVolume.ChunkSize);
         double now = Time.GetTicksMsec() / 1000.0;
         bool moved = cell != _lastCullCell;
         bool changed = res.ConnectivityRevision != _lastCullRevision && now - _lastCullTime >= CullRerunSeconds;
@@ -551,6 +587,57 @@ public partial class VoxelTerrain : Node3D
         }
     }
 
+    /// <summary>Node-local metres relative to the floating origin -> node-local metres on the absolute grid (what the residency manager and the
+    /// Core use). Summed in double, rounded once; the identity when the origin is zero.</summary>
+    private Vector3 AbsoluteLocal(Vector3 rel)
+    {
+        if (_origin == default) return rel;
+        double vs = _voxelSize;
+        return new Vector3((float)(rel.X + _origin.X * vs), (float)(rel.Y + _origin.Y * vs), (float)(rel.Z + _origin.Z * vs));
+    }
+
+    /// <summary>Absolute voxel coordinate (as the Core uses) -> node-local metres relative to the floating origin, exact in the integer part.</summary>
+    private Vector3 RelativeLocalCorner(Int3 voxel) => new(
+        (float)(((long)voxel.X - _origin.X) * (double)_voxelSize), (float)(((long)voxel.Y - _origin.Y) * (double)_voxelSize), (float)(((long)voxel.Z - _origin.Z) * (double)_voxelSize));
+
+    /// <summary>Absolute local frame -> world, for APIs that take absolute voxel positions plus a transform (debris): the node transform moved by -origin.</summary>
+    private Transform3D AbsoluteGridToWorld(Transform3D xf)
+    {
+        if (_origin == default) return xf;
+        double vs = _voxelSize;
+        double dx = _origin.X * vs, dy = _origin.Y * vs, dz = _origin.Z * vs;
+        var b = xf.Basis;
+        var o = new Vector3(
+            (float)(xf.Origin.X - (b.Column0.X * dx + b.Column1.X * dy + b.Column2.X * dz)),
+            (float)(xf.Origin.Y - (b.Column0.Y * dx + b.Column1.Y * dy + b.Column2.Y * dz)),
+            (float)(xf.Origin.Z - (b.Column0.Z * dx + b.Column1.Z * dy + b.Column2.Z * dz)));
+        return new Transform3D(b, o);
+    }
+
+    private void MaybeRebase(Transform3D xf)
+    {
+        var focusWorld = FocusPosition(out _);
+        Vector3 rel = xf.AffineInverse() * focusWorld;
+        if (rel.Length() <= RebaseThreshold) return;
+        float grainM = RebaseGrain * _voxelSize;
+        var shift = new Int3((int)MathF.Round(rel.X / grainM) * RebaseGrain, (int)MathF.Round(rel.Y / grainM) * RebaseGrain,
+            (int)MathF.Round(rel.Z / grainM) * RebaseGrain);
+        if (shift == default) return;
+        _origin += shift;
+        var shiftLocal = new Vector3(shift.X, shift.Y, shift.Z) * _voxelSize;
+        _lastFocus -= shiftLocal;   // keeps the velocity estimate continuous (the focus does not move, the frame does)
+        _render!.SetOrigin(_origin);
+        _colliders!.SetOrigin(_origin);
+        _shifts++;
+        var delta = xf.Basis * shiftLocal;
+        Debris?.ShiftWorld(-delta);
+        OriginShifted?.Invoke(delta);
+    }
+
+    /// <summary>Number of origin shifts since <see cref="Start"/> (statistics and tests).</summary>
+    public int ShiftCount => _shifts;
+    private int _shifts;
+
     /// <summary>The node's world transform; usable before the node is in the tree.</summary>
     private Transform3D Xf => IsInsideTree() ? GlobalTransform : Transform;
 
@@ -560,15 +647,17 @@ public partial class VoxelTerrain : Node3D
     public Int3 WorldToVoxel(Vector3 world)
     {
         var p = (Xf.AffineInverse() * world) / _voxelSize;
-        return new Int3((int)MathF.Floor(p.X), (int)MathF.Floor(p.Y), (int)MathF.Floor(p.Z));
+        return new Int3((int)MathF.Floor(p.X) + _origin.X, (int)MathF.Floor(p.Y) + _origin.Y, (int)MathF.Floor(p.Z) + _origin.Z);
     }
 
     /// <summary>World position of a voxel's centre.</summary>
     public Vector3 VoxelToWorld(Int3 voxel) =>
-        Xf * ((new Vector3(voxel.X, voxel.Y, voxel.Z) + new Vector3(0.5f, 0.5f, 0.5f)) * _voxelSize);
+        _origin == default ? Xf * ((new Vector3(voxel.X, voxel.Y, voxel.Z) + new Vector3(0.5f, 0.5f, 0.5f)) * _voxelSize)
+            : Xf * (RelativeLocalCorner(voxel) + new Vector3(0.5f, 0.5f, 0.5f) * _voxelSize);
 
     /// <summary>World position of a voxel's low corner (a detached island's grid corner is at this point for its <see cref="VoxelIsland.Origin"/>).</summary>
-    public Vector3 VoxelCornerToWorld(Int3 voxel) => Xf * (new Vector3(voxel.X, voxel.Y, voxel.Z) * _voxelSize);
+    public Vector3 VoxelCornerToWorld(Int3 voxel) =>
+        _origin == default ? Xf * (new Vector3(voxel.X, voxel.Y, voxel.Z) * _voxelSize) : Xf * RelativeLocalCorner(voxel);
 
     // ---- queries (resident level-0 chunks only) ----
 
@@ -586,7 +675,7 @@ public partial class VoxelTerrain : Node3D
     {
         if (_res == null) return false;
         var p = (worldToGrid * world) / _voxelSize;
-        return _res.Volume(0).Get((int)MathF.Floor(p.X), (int)MathF.Floor(p.Y), (int)MathF.Floor(p.Z)) != 0;
+        return _res.Volume(0).Get((int)MathF.Floor(p.X) + _origin.X, (int)MathF.Floor(p.Y) + _origin.Y, (int)MathF.Floor(p.Z) + _origin.Z) != 0;
     }
 
     /// <summary>Material id at a world point; 0 when empty, not in a resident level-0 chunk, or before <see cref="Start"/>.</summary>
@@ -630,8 +719,9 @@ public partial class VoxelTerrain : Node3D
         float t0 = 0f, t1 = 1f;
         for (int ax = 0; ax < 3; ax++)
         {
-            float lo = (ax == 0 ? cmin.X : ax == 1 ? cmin.Y : cmin.Z) * (float)VoxelVolume.ChunkSize;
-            float hi = ((ax == 0 ? cmax.X : ax == 1 ? cmax.Y : cmax.Z) + 1) * (float)VoxelVolume.ChunkSize;
+            int og = ax == 0 ? _origin.X : ax == 1 ? _origin.Y : _origin.Z;
+            float lo = (ax == 0 ? cmin.X : ax == 1 ? cmin.Y : cmin.Z) * VoxelVolume.ChunkSize - og;
+            float hi = ((ax == 0 ? cmax.X : ax == 1 ? cmax.Y : cmax.Z) + 1) * VoxelVolume.ChunkSize - og;
             float o = ax == 0 ? a.X : ax == 1 ? a.Y : a.Z, dd = ax == 0 ? d.X : ax == 1 ? d.Y : d.Z;
             if (MathF.Abs(dd) < 1e-9f) { if (o < lo || o >= hi) return false; continue; }
             float ta = (lo - o) / dd, tb = (hi - o) / dd;
@@ -643,14 +733,15 @@ public partial class VoxelTerrain : Node3D
 
         var p0 = a + d * (t0 > 0f ? t0 + 1e-5f : 0f);
         int x = (int)MathF.Floor(p0.X), y = (int)MathF.Floor(p0.Y), z = (int)MathF.Floor(p0.Z);
-        byte m = vol.Get(x, y, z);
+        int ox = _origin.X, oy = _origin.Y, oz = _origin.Z;   // x, y, z below are relative to the floating origin
+        byte m = vol.Get(x + ox, y + oy, z + oz);
         if (m != 0)
         {
             hit = new VoxelRayHit
             {
                 Point = from + worldDir * t0,
                 Normal = worldLen > 1e-9f ? -worldDir / worldLen : Vector3.Up,
-                Voxel = new Int3(x, y, z),
+                Voxel = new Int3(x + ox, y + oy, z + oz),
                 Material = m,
                 Distance = t0 * worldLen,
             };
@@ -677,14 +768,14 @@ public partial class VoxelTerrain : Node3D
             else if (axis == 1) { y += sy; ty += dty; n = new Vector3(0, -sy, 0); }
             else { z += sz; tz += dtz; n = new Vector3(0, 0, -sz); }
 
-            m = vol.Get(x, y, z);
+            m = vol.Get(x + ox, y + oy, z + oz);
             if (m != 0)
             {
                 hit = new VoxelRayHit
                 {
                     Point = from + worldDir * t,
                     Normal = (xf.Basis * n).Normalized(),
-                    Voxel = new Int3(x, y, z),
+                    Voxel = new Int3(x + ox, y + oy, z + oz),
                     Material = m,
                     Distance = t * worldLen,
                 };
@@ -722,7 +813,8 @@ public partial class VoxelTerrain : Node3D
         var inv = Xf.AffineInverse();
         var a = (inv * from) / _voxelSize;
         var b = (inv * to) / _voxelSize;
-        var res = _res.CarveCapsule(a.ToNumerics(), b.ToNumerics(), radiusMeters / _voxelSize, power);
+        var off = new Vector3(_origin.X, _origin.Y, _origin.Z);
+        var res = _res.CarveCapsule((a + off).ToNumerics(), (b + off).ToNumerics(), radiusMeters / _voxelSize, power);
         return FinishCarve(res, spawnDebris, Vector3.Zero);
     }
 
@@ -730,6 +822,7 @@ public partial class VoxelTerrain : Node3D
     {
         if (_res == null) return new EditResult();
         var c = (Xf.AffineInverse() * world) / _voxelSize;
+        c += new Vector3(_origin.X, _origin.Y, _origin.Z);
         var res = _res.CarveSphere(c.ToNumerics(), radiusMeters / _voxelSize, power);
         return FinishCarve(res, spawnDebris, velocity);
     }
@@ -744,7 +837,7 @@ public partial class VoxelTerrain : Node3D
         var islands = _res!.DetachFloating(res.Min, res.Max, IslandMaxVoxels);
 
         var dbg = spawnDebris ? Debris : null;
-        dbg?.SpawnCrumbs(res, xf, _voxelSize, pal, velocity);
+        dbg?.SpawnCrumbs(res, AbsoluteGridToWorld(xf), _voxelSize, pal, velocity);
 
         Int3 lo = res.Min, hi = res.Max;
         int removed = res.Removed;
@@ -758,7 +851,7 @@ public partial class VoxelTerrain : Node3D
                 velocity * DebrisDetachedShare);
         }
 
-        var local = new Aabb(new Vector3(lo.X, lo.Y, lo.Z) * _voxelSize,
+        var local = new Aabb(RelativeLocalCorner(lo),
             new Vector3(hi.X + 1 - lo.X, hi.Y + 1 - lo.Y, hi.Z + 1 - lo.Z) * _voxelSize);
         Carved?.Invoke(xf * local, removed);
         return res;
@@ -772,7 +865,7 @@ public partial class VoxelTerrain : Node3D
     {
         if (_colliders == null) return Array.Empty<Vector3>();
         var list = new List<Vector3>();
-        _colliders.CollectFaces(worldBounds, Xf, list);
+        _colliders.CollectFaces(worldBounds, Xf, list);   // the colliders know the origin
         return list.ToArray();
     }
 }

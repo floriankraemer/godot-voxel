@@ -230,7 +230,7 @@ internal sealed class ChunkColliders
         }
         long t2 = VoxelKitStats.Now();
         PhysicsServer3D.BodySetState(e.Body, PhysicsServer3D.BodyState.Transform,
-            Variant.From(ChunkRenderer.ChunkTransform(chunk, worldXf, _voxelSize)));
+            Variant.From(ChunkRenderer.ChunkTransform(chunk, worldXf, _voxelSize, 0, _origin)));
         _xf = worldXf;
         if (t0 != 0)
         {
@@ -307,7 +307,7 @@ internal sealed class ChunkColliders
         }
         long t1 = VoxelKitStats.Now();
         PhysicsServer3D.BodySetState(e.Body, PhysicsServer3D.BodyState.Transform,
-            Variant.From(ChunkRenderer.ChunkTransform(chunk, worldXf, _voxelSize)));
+            Variant.From(ChunkRenderer.ChunkTransform(chunk, worldXf, _voxelSize, 0, _origin)));
         _xf = worldXf;
         if (t0 != 0)
         {
@@ -346,19 +346,29 @@ internal sealed class ChunkColliders
         _xf = worldXf;
         foreach (var (chunk, e) in _chunks)
             PhysicsServer3D.BodySetState(e.Body, PhysicsServer3D.BodyState.Transform,
-                Variant.From(ChunkRenderer.ChunkTransform(chunk, worldXf, _voxelSize)));
+                Variant.From(ChunkRenderer.ChunkTransform(chunk, worldXf, _voxelSize, 0, _origin)));
     }
 
     private Transform3D _xf = Transform3D.Identity;
+    private Int3 _origin;
+
+    /// <summary>Floating origin in level-0 voxels: teleports every chunk body by the change (a transform write each; shapes untouched).</summary>
+    public void SetOrigin(Int3 originVoxels)
+    {
+        if (originVoxels == _origin) return;
+        _origin = originVoxels;
+        foreach (var (chunk, e) in _chunks)
+            PhysicsServer3D.BodySetState(e.Body, PhysicsServer3D.BodyState.Transform,
+                Variant.From(ChunkRenderer.ChunkTransform(chunk, _xf, _voxelSize, 0, _origin)));
+    }
 
     public void CollectFaces(Aabb worldBounds, Transform3D worldXf, List<Vector3> output)
     {
         float edge = VoxelVolume.ChunkSize * _voxelSize;
         foreach (var (chunk, e) in _chunks)
         {
-            var local = new Transform3D(Basis.Identity, new Vector3(chunk.X * edge, chunk.Y * edge, chunk.Z * edge));
-            var xf = worldXf * local;
-            var bounds = worldXf * new Aabb(local.Origin, new Vector3(edge, edge, edge));
+            var xf = ChunkRenderer.ChunkTransform(chunk, worldXf, _voxelSize, 0, _origin);
+            var bounds = new Transform3D(worldXf.Basis, xf.Origin) * new Aabb(Vector3.Zero, new Vector3(edge, edge, edge));
             if (!bounds.Intersects(worldBounds)) continue;
             var f = e.Faces;
             for (int i = 0, n = e.Count; i < n; i++) output.Add(xf * f[i]);

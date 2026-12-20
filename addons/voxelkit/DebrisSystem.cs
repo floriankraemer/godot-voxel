@@ -502,6 +502,26 @@ public partial class DebrisSystem : Node3D
         WriteTransform(i, c.Pos, 0f);
     }
 
+    /// <summary>Moves every live crumb and body by <paramref name="shift"/> (world space; the crumbs live in this node's frame, which is
+    /// expected to be the world frame, as for the rest of the system). <see cref="VoxelTerrain"/> calls it with <c>-delta</c> when its floating
+    /// origin shifts and <see cref="VoxelTerrain.Debris"/> is set; call it yourself otherwise.</summary>
+    public void ShiftWorld(Vector3 shift)
+    {
+        for (int i = 0; i < _high; i++)
+        {
+            ref Crumb c = ref _crumbs[i];
+            if (c.State == Dead) continue;
+            c.Pos += shift;
+            float fade = c.State == Resting && c.Timer > CrumbRestSeconds ? 1f - (c.Timer - CrumbRestSeconds) / FadeSeconds : 1f;
+            WriteTransform(i, c.Pos, c.Size * MathF.Max(0f, fade));
+        }
+        for (int i = 0; i < _bodies.Count; i++)
+        {
+            var body = _bodies[i].Body;
+            if (IsLive(body) && body.IsInsideTree()) body.GlobalPosition += shift;
+        }
+    }
+
     private void WriteTransform(int i, Vector3 p, float scale)
     {
         int b = i * FloatsPerInstance;
