@@ -51,6 +51,13 @@ public partial class PerfHarness : Node3D
             AddChild(new LodTest());
             return;
         }
+        if (OS.GetCmdlineUserArgs().Contains("--encodertest"))
+        {
+            // VoxelSurfaceEncoder equivalence and cost check (see EncoderTest).
+            SetProcess(false);
+            AddChild(new EncoderTest());
+            return;
+        }
         if (OS.GetCmdlineUserArgs().Contains("--visibilitytest"))
         {
             // VoxelWorld Visible / Layers forwarding check (see VisibilityTest).

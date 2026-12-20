@@ -249,17 +249,19 @@ internal sealed class ChunkMeshCopy
 internal static class RegionSurface
 {
     public static bool Calibrated { get; private set; }
+    /// <summary>True once calibration has finished (successfully or not) and the layout fields are final; safe to read from worker threads (<see cref="FastPath"/> is only meaningful then).</summary>
+    internal static volatile bool Ready;
     public static bool FastPath { get; private set; }
 
-    private static Godot.Collections.Dictionary? _template;
-    private static RenderingServer.ArrayFormat _format;
-    private static int _posStride, _nrmStride, _attrStride, _colOff, _uvOff, _uv2Off;
-    private static long _nrmOffA, _nrmOffB; // normal stream offset = A * vertexCount + B
-    private static int _index16Max;          // largest vertex count that still gets 16-bit indices
-    private static readonly uint[] NormalCodes = new uint[6 * 2];
-    private static int _nrmWords;
-    private static readonly uint[] ColorLut = new uint[256];
-    private static bool _colorIdentity;
+    internal static Godot.Collections.Dictionary? _template;
+    internal static RenderingServer.ArrayFormat _format;
+    internal static int _posStride, _nrmStride, _attrStride, _colOff, _uvOff, _uv2Off;
+    internal static long _nrmOffA, _nrmOffB; // normal stream offset = A * vertexCount + B
+    internal static int _index16Max;          // largest vertex count that still gets 16-bit indices
+    internal static readonly uint[] NormalCodes = new uint[6 * 2];
+    internal static int _nrmWords;
+    internal static readonly uint[] ColorLut = new uint[256];
+    internal static bool _colorIdentity;
     private static int _verifyLeft = 3;
     /// <summary>Test hook: verify every rebuild against the engine's own encoding, not only the first few. Slow.</summary>
     internal static bool VerifyAlways;
@@ -508,6 +510,16 @@ internal static class RegionSurface
         return d;
     }
 
+    /// <summary>A fresh surface dictionary (format, primitive, ...) without the data entries, from the calibration template. Main thread; only when <see cref="FastPath"/>.</summary>
+    internal static Godot.Collections.Dictionary NewSurfaceDict()
+    {
+        var d = _template!.Duplicate();
+        d.Remove(KVertexData);
+        d.Remove(KAttributeData);
+        d.Remove(KIndexData);
+        return d;
+    }
+
     /// <summary>Drops the dictionary's references to the byte arrays of the last <see cref="Encode"/> (the server has
     /// its own by now), so their native memory is free before the next rebuild.</summary>
     public static void ReleaseSurface()
@@ -541,6 +553,12 @@ internal static class RegionSurface
     {
         if (Calibrated) return;
         Calibrated = true;
+        try { CalibrateCore(vs); }
+        finally { Ready = true; }
+    }
+
+    private static void CalibrateCore(float vs)
+    {
         try
         {
             FastPath = TryCalibrate(vs, out string why);

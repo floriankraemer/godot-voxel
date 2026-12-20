@@ -217,7 +217,7 @@ memory becomes the limit on a console-class target; adding clipmap levels (`Voxe
 **After phase 2: consumer requests.** Raised by a game that bakes static scenes with `GreedyMesher.Build` and
 `Conversions.FillMesh`. All additive; output of existing paths unchanged.
 
-- Public, worker-thread-safe `MeshData` to surface encoder, so baking off the main thread does not pay `FillMesh`'s
+- (Done: `VoxelSurfaceEncoder`, see docs/rendering.md.) Public, worker-thread-safe `MeshData` to surface encoder, so baking off the main thread does not pay `FillMesh`'s
   ~120 ns per vertex on the main thread. Needs a stable contract on top of the runtime-calibrated direct encoder
   (`RegionSurface` / `RegionSurfaceCompact`), with the array path as fallback.
 - `VoxelWorld` per-region or per-chunk visibility as public API (today only node `Visible` / `Layers` and the internal

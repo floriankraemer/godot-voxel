@@ -286,6 +286,46 @@ Notes:
 - `Conversions.ToGodot` and `ToNumerics` convert between `System.Numerics` and Godot vectors and quaternions.
   `ToGodot(Int3)` and `ToGodotI(Int3)` convert integer coordinates. `ToInt3(Vector3I)` converts back.
 
+### Encoding off the main thread: `VoxelSurfaceEncoder`
+
+`FillMesh` costs about 100 ns per vertex on the main thread. A game that meshes on workers (`GreedyMesher.Build`) can do the
+conversion there too and leave the main thread a cheap add. `VoxelSurfaceEncoder` (namespace `VoxelKit.Engine`) turns a
+`MeshData` into an `EncodedSurface`; the result is the surface `FillMesh` would make (same vertices, indices, material
+parameters and bounds).
+
+| Member | Thread | Use |
+| --- | --- | --- |
+| `static bool VoxelSurfaceEncoder.Initialize()` | main | Calibrates the engine's surface format once (uploads one tiny mesh). Returns true when the direct encoding is available. Call it before starting workers. |
+| `static bool DirectAvailable` | any | True after a successful `Initialize`. |
+| `static EncodedSurface Encode(MeshData data, Vector3 offsetMeters, float voxelSize, SurfaceTarget target = Rid, EncodedSurface? reuse = null)` | any | Encodes the render part. No Godot objects, no RenderingServer calls; managed buffers only. Pass an old `EncodedSurface` as `reuse` to recycle its buffers. |
+| `static EncodedSurface Encode(MeshData data, Vector3 offsetMeters = default, SurfaceTarget target = Rid)` | any | As `FillMesh(mesh, data, offset)`: uses `data.VoxelSize`. |
+| `EncodedSurface.AddTo(Rid mesh, Rid material = default)` | main | Adds the surface to a RenderingServer mesh (and sets the material when given). Direct data costs a few memory copies (about 15 ns per vertex measured). |
+| `EncodedSurface.AddTo(ArrayMesh mesh, Material? material = null)` | main | Adds the surface to an `ArrayMesh` (default material `Conversions.SharedMaterial`). Needs `SurfaceTarget.ArrayMesh` data. |
+| `EncodedSurface.FillMesh(ArrayMesh mesh)` | main | Clears the mesh and adds the surface with the shared material, like `Conversions.FillMesh`. |
+| `IsEmpty`, `IsDirect`, `Vertices`, `Indices`, `Aabb` | any | Inspect the result. An empty `MeshData` gives an empty surface; adding it does nothing. |
+
+```csharp
+VoxelSurfaceEncoder.Initialize();                       // main thread, once, before the workers start
+// worker:
+var md = new MeshData();
+GreedyMesher.Build(volume, min, size, palette, voxelSize, md, withCollision: false);
+var surface = VoxelSurfaceEncoder.Encode(md, offsetMeters, voxelSize);          // for a Rid mesh
+// main thread:
+var rid = RenderingServer.MeshCreate();
+surface.AddTo(rid, Conversions.SharedMaterial.GetRid());
+```
+
+Contract:
+
+- `Encode` is safe on any thread, also concurrently. Do not use one `EncodedSurface` from two threads at once. An encoded surface does not reference the `MeshData`, which can be reused at once.
+- **Targets.** Godot cannot add a prebuilt surface to an `ArrayMesh`. `SurfaceTarget.Rid` (default) can use the engine's own vertex bytes (`IsDirect`), so the main thread only copies them (about 15 ns per vertex instead of about 100). For an `ArrayMesh` use `SurfaceTarget.ArrayMesh`: the worker prepares exact-size arrays and the main thread wraps them and lets the engine convert (about 75 ns per vertex). `AddTo(ArrayMesh)` on direct data throws `InvalidOperationException`; `AddTo(Rid)` accepts both.
+- **Fallback.** If `Initialize` was not called yet, or calibration found the format unsupported (a warning is logged), or the data has a normal that is not one of the six axes, `Encode` still works: it prepares arrays (`IsDirect` is false) and `AddTo(Rid)` uses the array path. The result is the same, only slower.
+- The format is learned from the engine at run time (the same calibration the chunk renderer uses), not hard-coded, so an engine update that changes it falls back instead of drawing garbage.
+- Only the render surface is encoded: collision data stays in the `MeshData` (`MeshData.CollisionTris`, see `CopyCollisionFaces`).
+
+Measured (dev machine, 448 k vertices, ns per vertex): `FillMesh` main 100 to 107; `AddTo(Rid)` main 14 to 19; `AddTo(ArrayMesh)` main 75 to 82; `Encode(Rid)` worker 33 (Debug) / 17 (optimized); `Encode(ArrayMesh)` worker 24 (Debug) / 9 (optimized).
+`dotnet run`: `tools/perf/run-perf.sh 1 --encodertest` checks equality with `FillMesh` and prints `ENC | PASS`.
+
 ### Which voxel size to pass
 
 `FillMesh` without a size uses `MeshData.VoxelSize`, which `GreedyMesher.Build` sets to the voxel size it was given.
