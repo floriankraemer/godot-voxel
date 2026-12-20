@@ -1,0 +1,312 @@
+using System.Diagnostics;
+using System.Numerics;
+
+namespace VoxelKit.Core.Tests;
+
+public class ResidencyManagerTests
+{
+    private static readonly VoxelPalette Pal = TestData.Palette();
+    private const float Vs = 0.08f;
+    private const float ChunkM = 32 * Vs;   // 2.56 m
+
+    /// <summary>Executor that runs jobs only when the test says so, in any order.</summary>
+    private sealed class ManualExecutor : IGenerationExecutor
+    {
+        public readonly List<Action> Queue = [];
+        public void Post(Action job) => Queue.Add(job);
+        public int RunAll(bool reverse = false)
+        {
+            int n = Queue.Count;
+            var jobs = Queue.ToArray();
+            Queue.Clear();
+            if (reverse) Array.Reverse(jobs);
+            foreach (var j in jobs) j();
+            return n;
+        }
+        public int RunSome(int count, System.Random rng)
+        {
+            int ran = 0;
+            while (ran < count && Queue.Count > 0)
+            {
+                int i = rng.Next(Queue.Count);
+                var j = Queue[i];
+                Queue.RemoveAt(i);
+                j();
+                ran++;
+            }
+            return ran;
+        }
+        public void Dispose() { }
+    }
+
+    private static HeightmapGenerator Gen() => new() { Seed = 5, BaseHeight = 64, Amplitude = 40, Frequency = 1f / 128f };
+
+    private static ResidencyOptions Opts(ManualExecutor? ex = null, int levels = 4, Func<int, Int3, bool>? hook = null) => new()
+    {
+        Clipmap = new ClipmapOptions { Levels = levels, RadiusH = 4, RadiusV = 4 },
+        VoxelSize = Vs,
+        MeshWorkers = 2,
+        Executor = ex,
+        AcceptMeshHook = hook,
+        MaxGeneratorJobs = 64,
+    };
+
+    private static Vector3 At(double voxelsX, double voxelsY, double voxelsZ) => new((float)(voxelsX * Vs), (float)(voxelsY * Vs), (float)(voxelsZ * Vs));
+
+    private static bool Covered(ResidencyManager m, int levels, long x, long y, long z)
+    {
+        for (int n = 0; n < levels; n++)
+            if (m.IsDisplayed(n, ClipmapLayout.ChunkOfVoxel(x, y, z, n))) return true;
+        return false;
+    }
+
+    private static int DisplayedCovering(ResidencyManager m, int levels, long x, long y, long z)
+    {
+        int c = 0;
+        for (int n = 0; n < levels; n++) if (m.IsDisplayed(n, ClipmapLayout.ChunkOfVoxel(x, y, z, n))) c++;
+        return c;
+    }
+
+    private static void Pump(ResidencyManager m, ManualExecutor? ex, Vector3 focus, Vector3 vel, Func<bool> done, double seconds = 20)
+    {
+        var sw = Stopwatch.StartNew();
+        var rng = new System.Random(1);
+        while (!done())
+        {
+            Assert.True(sw.Elapsed.TotalSeconds < seconds, "did not settle");
+            ex?.RunSome(8, rng);
+            m.Update(focus, vel, 0.016f);
+            Thread.Sleep(1);
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------------------
+
+    [Fact]
+    public void ColdStart_DisplaysEveryLevelsShell_AndSettles()
+    {
+        using var m = new ResidencyManager(Gen(), Pal, Opts());
+        Vector3 f = At(500, 70, 900);
+        Pump(m, null, f, default, () => m.Settled && m.Layout.Initialised);
+        // every wanted chunk is displayed (as a visible or an empty chunk), nothing else
+        int expect = 0;
+        for (int n = 0; n < 4; n++) m.Layout.ForEachDesired(n, _ => expect++);
+        int shown = 0;
+        m.ForEachDisplayed((_, _) => shown++);
+        Assert.Equal(expect, shown);
+        // the sky is installed as uniform air, the terrain meshed
+        Assert.True(m.Volume(0).ResidentCount > 0);
+        Assert.True(m.GetStats().Records >= expect);
+    }
+
+    [Fact]
+    public void Displayed_ChunksNeverOverlap_AndNoPointEverLosesCoverage_WhileFlyingAndTeleporting()
+    {
+        var ex = new ManualExecutor();
+        var rng = new System.Random(11);
+        // meshes arrive late and in a different order than they were asked for
+        var held = new Dictionary<(int, Int3), int>();
+        bool Hook(int lod, Int3 c)
+        {
+            if (!held.TryGetValue((lod, c), out int left)) left = rng.Next(0, 4);
+            if (left > 0) { held[(lod, c)] = left - 1; return false; }
+            held.Remove((lod, c));
+            return true;
+        }
+        using var m = new ResidencyManager(Gen(), Pal, Opts(ex, hook: Hook));
+
+        // fixed sample points around the whole route
+        var pts = new List<(long x, long y, long z)>();
+        for (int i = 0; i < 6000; i++)
+            pts.Add((rng.NextInt64(-30000, 90000), rng.NextInt64(-400, 2000), rng.NextInt64(-30000, 90000)));
+        var prev = new bool[pts.Count];
+
+        Vector3 focus = At(0, 70, 0);
+        Vector3 vel = new(120, 0, 40);
+        int frames = 0, holesChecked = 0;
+        var shownByEvents = new HashSet<(int, Int3)>();
+        for (int step = 0; step < 900; step++)
+        {
+            if (step == 300) focus = At(50000, 90, 20000);     // teleport
+            else if (step == 600) focus = At(1000, 70, 1000);  // teleport back
+            else focus += vel * 0.05f;
+            ex.RunSome(rng.Next(0, 6), rng);                    // slow, out-of-order generation
+            m.Update(focus, vel, 0.05f);
+            frames++;
+            foreach (var e in m.Events)
+            {
+                if (e.Show) { Assert.NotNull(e.Mesh); Assert.True(m.IsDisplayed(e.Lod, e.Chunk)); shownByEvents.Add((e.Lod, e.Chunk)); }
+                else shownByEvents.Remove((e.Lod, e.Chunk));
+            }
+            for (int i = 0; i < pts.Count; i++)
+            {
+                var (x, y, z) = pts[i];
+                int covering = DisplayedCovering(m, 4, x, y, z);
+                Assert.True(covering <= 1, $"overlap at step {step}");
+                bool now = covering == 1;
+                if (prev[i] && !now && m.Layout.LevelAt(x, y, z) >= 0 && step != 300 && step != 600)
+                    Assert.Fail($"hole at step {step}, point {x},{y},{z}");
+                if (prev[i] && !now && m.Layout.LevelAt(x, y, z) >= 0) holesChecked++;
+                prev[i] = now;
+            }
+        }
+        Assert.Equal(900, frames);
+        // events and state agree: a chunk the events left visible is a displayed chunk
+        foreach (var (lod, c) in shownByEvents) Assert.True(m.IsDisplayed(lod, c));
+    }
+
+    [Fact]
+    public void FlyingFocus_NoHole_WithRealThreads_AndMemoryPlateaus()
+    {
+        using var m = new ResidencyManager(Gen(), Pal, Opts());
+        var rng = new System.Random(4);
+        var pts = new List<(long x, long y, long z)>();
+        for (int i = 0; i < 3000; i++) pts.Add((rng.NextInt64(-5000, 60000), rng.NextInt64(0, 400), rng.NextInt64(-5000, 20000)));
+        var prev = new bool[pts.Count];
+        var focus = At(0, 70, 0);
+        var vel = new Vector3(40, 0, 10);       // m/s
+        int maxEarly = 0, maxLate = 0;
+        int steps = 900;
+        for (int step = 0; step < steps; step++)
+        {
+            focus += vel * 0.016f * 8;           // 8x faster than real time: 5 m per frame
+            m.Update(focus, vel, 0.016f);
+            for (int i = 0; i < pts.Count; i += 3)
+            {
+                var (x, y, z) = pts[i];
+                bool now = Covered(m, 4, x, y, z);
+                if (prev[i] && !now && m.Layout.LevelAt(x, y, z) >= 0) Assert.Fail($"hole at step {step}");
+                prev[i] = now;
+            }
+            int resident = 0;
+            for (int n = 0; n < 4; n++) resident += m.Volume(n).ResidentCount;
+            if (step > 100 && step < 500) maxEarly = Math.Max(maxEarly, resident);
+            if (step >= 600) maxLate = Math.Max(maxLate, resident);
+            if (step % 4 == 0) Thread.Sleep(1);
+        }
+        // bound: every level's whole box
+        int bound = 0;
+        for (int n = 0; n < 4; n++) { m.Layout.Footprint(n, out var a, out var b); bound += (b.X - a.X) * (b.Y - a.Y) * (b.Z - a.Z); }
+        Assert.True(maxLate <= bound * 2, $"resident {maxLate} vs box total {bound}");
+        Assert.True(maxLate <= Math.Max(maxEarly, 1) * 1.5, $"resident grew: early {maxEarly}, late {maxLate}");
+        // after settling, nothing outside the boxes stays resident
+        Pump(m, null, focus, default, () => m.Settled);
+        for (int n = 0; n < 4; n++)
+            foreach (Int3 c in m.Volume(n).ResidentChunks()) Assert.True(m.Layout.InFootprint(n, c), $"leak at level {n} {c}");
+    }
+
+    [Fact]
+    public void LateGeneratorResults_ForEvictedOrRerequestedChunks_AreDropped()
+    {
+        var ex = new ManualExecutor();
+        using var m = new ResidencyManager(Gen(), Pal, Opts(ex));
+        Vector3 a = At(500, 70, 500), far = At(300000, 70, 300000);
+        m.Update(a, default, 0.016f);
+        m.Update(a, default, 0.016f);
+        int queued = ex.Queue.Count;
+        Assert.True(queued > 0);
+        m.Update(far, default, 0.016f);                 // everything requested for `a` is no longer wanted ...
+        ex.RunAll();                                    // ... when its jobs finish
+        for (int i = 0; i < 20; i++) m.Update(far, default, 0.016f);
+        Assert.True(m.StaleGenerationsDropped > 0, "old results were not recognised as stale");
+        // nothing for the far focus survives, nothing installed twice
+        for (int n = 0; n < 4; n++)
+            foreach (Int3 c in m.Volume(n).ResidentChunks()) Assert.True(m.Layout.InFootprint(n, c));
+    }
+
+    [Fact]
+    public void LateMeshResults_ForEvictedChunks_AreDropped_AndNeverShown()
+    {
+        bool release = false;
+        var ex = new ManualExecutor();
+        using var m = new ResidencyManager(Gen(), Pal, Opts(ex, hook: (_, _) => release));
+        Vector3 a = At(500, 70, 500), far = At(400000, 70, 400000);
+        // meshes are requested but held back by the hook
+        Pump(m, ex, a, default, () => m.GetStats().MeshPending > 50 && ex.Queue.Count == 0 && m.GetStats().Generating == 0, 20);
+        m.Update(far, default, 0.016f);                 // the chunks whose meshes are held back are evicted
+        release = true;
+        var shownOld = new List<(int, Int3)>();
+        for (int i = 0; i < 150; i++)
+        {
+            ex.RunAll();
+            m.Update(far, default, 0.016f);
+            foreach (var e in m.Events) if (e.Show && !m.Layout.IsDesired(e.Lod, e.Chunk)) shownOld.Add((e.Lod, e.Chunk));
+            Thread.Sleep(1);
+        }
+        Assert.Empty(shownOld);
+        for (int n = 0; n < 4; n++) foreach (Int3 c in m.Volume(n).ResidentChunks()) Assert.True(m.Layout.InFootprint(n, c));
+        Assert.True(m.StaleMeshesDropped > 0, "held meshes of evicted chunks were not dropped");
+    }
+
+    [Fact]
+    public void UniformSky_IsInstalledWithoutAGeneratorJob()
+    {
+        var ex = new ManualExecutor();
+        using var m = new ResidencyManager(Gen(), Pal, Opts(ex));
+        m.Update(At(500, 70, 500), default, 0.016f);
+        // a chunk far above the terrain is air, installed immediately, displayed once the manager sees it
+        var sky = new Int3(ClipmapLayout.ChunkOfVoxel(500, 0, 500, 0).X, m.Layout.Centre(0).Y + 3, ClipmapLayout.ChunkOfVoxel(500, 0, 500, 0).Z);
+        Assert.True(m.Layout.IsDesired(0, sky));
+        Assert.True(m.Volume(0).IsResident(sky));
+        Assert.True(m.Volume(0).IsChunkUniform(sky, out byte id) && id == 0);
+        Assert.True(m.IsDisplayed(0, sky));
+    }
+
+    [Fact]
+    public void ParentWaitsForAllChildren_ThenSwapsInOneUpdate()
+    {
+        var ex = new ManualExecutor();
+        using var m = new ResidencyManager(Gen(), Pal, Opts(ex));
+        Vector3 f = At(0, 70, 0);
+        Pump(m, ex, f, default, () => m.Settled && m.Layout.Initialised);
+        // move so level 1 expands over what level 2 showed, with level 0 children generated slowly
+        var swaps = 0;
+        Vector3 g = f;
+        for (int step = 0; step < 300; step++)
+        {
+            g += At(14, 0, 0);
+            ex.RunSome(12, new System.Random(step));
+            m.Update(g, default, 0.016f);
+            var hidden = new HashSet<(int, Int3)>();
+            var shown = new HashSet<(int, Int3)>();
+            foreach (var e in m.Events) (e.Show ? shown : hidden).Add((e.Lod, e.Chunk));
+            foreach (var (lod, c) in hidden)
+            {
+                // a hidden chunk whose region is still wanted by finer chunks: all its displayed replacements appear in this same Update
+                if (lod == 0 || !m.Layout.InHole(lod, c)) continue;
+                swaps++;
+                for (int i = 0; i < 8; i++)
+                {
+                    var ch = new Int3((c.X << 1) | (i & 1), (c.Y << 1) | ((i >> 1) & 1), (c.Z << 1) | (i >> 2));
+                    Assert.True(m.IsDisplayed(lod - 1, ch) || m.Layout.InHole(lod - 1, ch), "parent hidden before child displayed");
+                }
+            }
+            Thread.Sleep(1);
+        }
+        Assert.True(swaps > 0);
+    }
+
+    [Fact]
+    public void NotifyEdited_RederivesResidentAndGeneratedAncestors_WithTheDownsampleRule()
+    {
+        var ex = new ManualExecutor();
+        using var m = new ResidencyManager(Gen(), Pal, Opts(ex));
+        Vector3 f = At(500, 70, 500);
+        Pump(m, ex, f, default, () => m.Settled && m.Layout.Initialised);
+        // an air chunk at level 0, well above the terrain
+        Int3 c0 = m.Layout.Centre(0);
+        var chunk = new Int3(c0.X, c0.Y + 3, c0.Z);
+        Assert.True(m.Volume(0).IsChunkUniform(chunk, out byte id) && id == 0);
+        int bx = chunk.X * 32, by = chunk.Y * 32, bz = chunk.Z * 32;
+        // two voxels of one parent cell: solid; one voxel of another: not solid
+        m.Volume(0).Set(bx + 4, by + 6, bz + 8, 9);
+        m.Volume(0).Set(bx + 5, by + 6, bz + 8, 9);
+        m.Volume(0).Set(bx + 10, by + 6, bz + 8, 9);
+        m.NotifyEdited(chunk);
+        for (int i = 0; i < 10; i++) m.Update(f, default, 0.016f);
+        Assert.Equal(9, m.Volume(1).Get((bx + 4) / 2, (by + 6) / 2, (bz + 8) / 2));
+        Assert.Equal(0, m.Volume(1).Get((bx + 10) / 2, (by + 6) / 2, (bz + 8) / 2));
+        // the next level up sees only one solid child cell of its 8: empty
+        Assert.Equal(0, m.Volume(2).Get((bx + 4) / 4, (by + 6) / 4, (bz + 8) / 4));
+    }
+}
