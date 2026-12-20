@@ -136,6 +136,8 @@ public sealed class ResidencyOptions
     /// requests) and resume next frame; evictions use what is left. Every stage still makes some progress per Update, so a tiny
     /// budget slows streaming down but never stops it. Display decisions are made once the layout diff is complete.</summary>
     public float UpdateBudgetMs { get; init; } = 1.5f;
+    /// <summary>Tick source of the update budget (default <see cref="System.Diagnostics.Stopwatch.GetTimestamp"/>, with <see cref="System.Diagnostics.Stopwatch.Frequency"/> ticks per second). For tests: a scripted clock makes time-sliced stages reproducible.</summary>
+    internal Func<long>? Clock { get; init; }
     /// <summary>A freshly installed chunk waits at most this long for neighbours on its way (generating or requested) before it is
     /// meshed anyway (default 0.5 s). Meshing once instead of again for every neighbour that arrives saves mesher work.
     /// 0 disables waiting.</summary>
@@ -407,6 +409,9 @@ public sealed class ResidencyManager : IDisposable
     private readonly FinestLevelPolicy? _finest;
     private readonly Queue<Rec> _replaceQ = new();
     private int _dispSpent, _dispUnits, _acceptSpent;
+    private readonly HashSet<Rec> _heldParents = [];
+    /// <summary>Vertices of the last Update's shows that the display budget never holds back (chunks filling space nothing displays); part of <see cref="DisplayCost"/>.</summary>
+    internal int ExemptCost { get; private set; }
     private readonly List<(int Lod, Int3 C, MeshData M)> _deferred = [];
     private bool _dispLimited;
     private readonly List<DisplayUnit> _units = [];
@@ -861,7 +866,7 @@ public sealed class ResidencyManager : IDisposable
         _shown.Clear();
         _events.Clear();
         _dispLimited = DisplayBudget != int.MaxValue;
-        _dispSpent = 0; _dispUnits = 0; _acceptSpent = 0;
+        _dispSpent = 0; _dispUnits = 0; _acceptSpent = 0; ExemptCost = 0;
 
         float inv = 1f / _o.VoxelSize;
         Vector3 focusVox = focus * inv;
@@ -874,7 +879,7 @@ public sealed class ResidencyManager : IDisposable
         Array.Clear(_phaseAlloc);
         if (_prof) _allocMark = GC.GetAllocatedBytesForCurrentThread();
         long t = Now();
-        _t0 = Stopwatch.GetTimestamp();
+        _t0 = _o.Clock?.Invoke() ?? Stopwatch.GetTimestamp();
         _budgetTicks = _o.UpdateBudgetMs > 0 ? (long)(_o.UpdateBudgetMs / 1000.0 * Stopwatch.Frequency) : 0;
 
         uint changed = _layout.Recentre(focusVox);
@@ -920,7 +925,7 @@ public sealed class ResidencyManager : IDisposable
     }
 
     /// <summary>True while the Update is below <paramref name="share"/> of its budget (always true without a budget).</summary>
-    private bool TimeLeft(double share) => _budgetTicks <= 0 || Stopwatch.GetTimestamp() - _t0 < _budgetTicks * share;
+    private bool TimeLeft(double share) => _budgetTicks <= 0 || (_o.Clock?.Invoke() ?? Stopwatch.GetTimestamp()) - _t0 < _budgetTicks * share;
 
     // ------------------------------------------------------------------------------------------------ layout changes
 
@@ -1826,6 +1831,7 @@ public sealed class ResidencyManager : IDisposable
     {
         _displayDirty = false;
         bool deferred = false;
+        _heldParents.Clear();
 
         // 1. displayed chunks that are no longer wanted: swap them for what covers them, or drop them
         if (_obsolete.Count > 0)
@@ -1882,7 +1888,11 @@ public sealed class ResidencyManager : IDisposable
                 if (u.Cost > 0 && _dispLimited && _dispSpent >= DisplayBudget && _dispUnits > 0)
                 {
                     deferred = true;
-                    if (u.Group != null) { u.Group.Clear(); _listPool.Push(u.Group); }
+                    if (u.Group != null)
+                    {
+                        _heldParents.Add(u.Parent!);       // its children stay displayed until the swap: showing the parent now would overlap them
+                        u.Group.Clear(); _listPool.Push(u.Group);
+                    }
                     continue;
                 }
                 if (u.Group != null)
@@ -1915,6 +1925,7 @@ public sealed class ResidencyManager : IDisposable
             {
                 if (!r.Wanted || r.State != ResidencyState.Meshed) { _pendingShow.Remove(r); continue; }
                 int e = above[r.Lod];
+                if (_heldParents.Contains(r)) continue;       // its displayed children wait for the budget: the swap shows it
                 if (r.BlockedEpoch == e) continue;       // still blocked: nothing above it was hidden since the last check
                 if (DisplayedAncestor(r)) { r.BlockedEpoch = e; continue; }      // waits for its siblings (step 1 swaps them together)
                 _shows.Add(new ShowCand { R = r, Cost = CostOf(r) });
@@ -1923,7 +1934,7 @@ public sealed class ResidencyManager : IDisposable
             foreach (ShowCand c in _shows)
             {
                 ShowRec(c.R);
-                if (c.Cost > 0) { _dispSpent += c.Cost; _dispUnits++; }
+                if (c.Cost > 0) { _dispSpent += c.Cost; _dispUnits++; ExemptCost += c.Cost; }
             }
             _shows.Clear();
         }

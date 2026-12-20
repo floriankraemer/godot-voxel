@@ -41,7 +41,7 @@ public class ResidencyManagerTests
 
     private static HeightmapGenerator Gen() => new() { Seed = 5, BaseHeight = 64, Amplitude = 40, Frequency = 1f / 128f };
 
-    private static ResidencyOptions Opts(ManualExecutor? ex = null, int levels = 4, Func<int, Int3, bool>? hook = null, float budgetMs = 1.5f, float neighbourWait = 0.5f) => new()
+    private static ResidencyOptions Opts(ManualExecutor? ex = null, int levels = 4, Func<int, Int3, bool>? hook = null, float budgetMs = 1.5f, float neighbourWait = 0.5f, Func<long>? clock = null) => new()
     {
         Clipmap = new ClipmapOptions { Levels = levels, RadiusH = 4, RadiusV = 4 },
         VoxelSize = Vs,
@@ -51,6 +51,7 @@ public class ResidencyManagerTests
         MaxGeneratorJobs = 64,
         UpdateBudgetMs = budgetMs,
         MeshNeighbourWaitSeconds = neighbourWait,
+        Clock = clock,
     };
 
     private static Vector3 At(double voxelsX, double voxelsY, double voxelsZ) => new((float)(voxelsX * Vs), (float)(voxelsY * Vs), (float)(voxelsZ * Vs));
@@ -116,13 +117,32 @@ public class ResidencyManagerTests
     [Fact]
     public void DisplayBudget_TinyAndTight_NoHolesOrOverlap_AndEveryUpdateStaysWithinBudgetPlusOneUnit() => FlyAndTeleport(1.5f, displayBudget: 4000);
 
+    /// <summary>The display budget with the time slices of the Update ending at scripted points (a wall clock made these failures flaky): seeds 11 and 29 once showed a parent over children whose swap the budget had deferred.</summary>
+    [Theory]
+    [InlineData(11)] [InlineData(29)] [InlineData(3)] [InlineData(57)]
+    public void DisplayBudget_WithScriptedClock_NoHolesOrOverlap(int seed) => FlyAndTeleport(1.5f, displayBudget: 4000, clockSeed: seed);
+
     [Fact]
     public void DisplayBudget_WithClosedChunksAndAdaptiveLevel() => FlyAndTeleport(1.5f, adaptive: true, closed: true, displayBudget: 6000);
 
     [Fact]
     public void ClosedChunks_AndAdaptiveFinestLevel_Together() => FlyAndTeleport(1.5f, adaptive: true, closed: true);
 
-    private static void FlyAndTeleport(float budgetMs, bool adaptive = false, bool closed = false, int displayBudget = int.MaxValue)
+    /// <summary>A clock that advances by a random amount per reading (in bursts of fast and slow phases), so the time slices of an Update end at reproducible, arbitrary points.</summary>
+    private static Func<long> ScriptedClock(int seed)
+    {
+        var r = new System.Random(seed);
+        long now = 0; int left = 0; long max = 1;
+        long perMicro = System.Diagnostics.Stopwatch.Frequency / 1_000_000;
+        return () =>
+        {
+            if (--left <= 0) { left = r.Next(1, 80); max = new long[] { 0, 2, 20, 200, 2000 }[r.Next(5)] * perMicro + 1; }
+            now += r.NextInt64(0, max);
+            return now;
+        };
+    }
+
+    private static void FlyAndTeleport(float budgetMs, bool adaptive = false, bool closed = false, int displayBudget = int.MaxValue, int? clockSeed = null)
     {
         var ex = new ManualExecutor();
         var rng = new System.Random(11);
@@ -135,8 +155,8 @@ public class ResidencyManagerTests
             held.Remove((lod, c));
             return true;
         }
-        var o = Opts(ex, hook: Hook, budgetMs: budgetMs);
-        if (adaptive || closed) o = new ResidencyOptions { Clipmap = o.Clipmap, VoxelSize = o.VoxelSize, MeshWorkers = o.MeshWorkers, Executor = ex, AcceptMeshHook = Hook, MaxGeneratorJobs = 64, UpdateBudgetMs = budgetMs, MeshNeighbourWaitSeconds = o.MeshNeighbourWaitSeconds, FinestLevelSeconds = adaptive ? 1.5f : 0f, FinestLevelRelaxSeconds = 0.2f, LodSeams = closed, ClosedChunks = closed };
+        var o = Opts(ex, hook: Hook, budgetMs: budgetMs, clock: clockSeed is int cs ? ScriptedClock(cs) : null);
+        if (adaptive || closed) o = new ResidencyOptions { Clipmap = o.Clipmap, VoxelSize = o.VoxelSize, MeshWorkers = o.MeshWorkers, Executor = ex, AcceptMeshHook = Hook, MaxGeneratorJobs = 64, UpdateBudgetMs = budgetMs, Clock = o.Clock, MeshNeighbourWaitSeconds = o.MeshNeighbourWaitSeconds, FinestLevelSeconds = adaptive ? 1.5f : 0f, FinestLevelRelaxSeconds = 0.2f, LodSeams = closed, ClosedChunks = closed };
         using var m = new ResidencyManager(Gen(), Pal, o);
         int minSeen = 0, maxSeen = 0, switches = 0, lastMin = 0;
 
@@ -166,10 +186,12 @@ public class ResidencyManagerTests
             frames++;
             if (displayBudget != int.MaxValue)
             {
-                // the Shows of one Update beyond the budget are at most one unit (a swap of up to 8 children, a chunk or a replacement)
+                // the Shows of one Update beyond the budget are at most one unit (a swap of up to 8 children, a chunk or a replacement); chunks that fill space
+                // nothing displays are exempt by contract (a hole is worse than a late detail) and are counted apart
                 long verts = 0; int shows = 0, maxOne = 0;
                 foreach (var e in m.Events) if (e.Show && e.Mesh != null) { verts += e.Mesh.VertexCount; shows++; maxOne = Math.Max(maxOne, e.Mesh.VertexCount); }
-                Assert.True(verts <= displayBudget + 8L * Math.Max(maxOne, 1) + 4096 || shows <= 9, $"step {step}: {verts} vertices in {shows} shows against a budget of {displayBudget}");
+                long budgeted = verts - m.ExemptCost;
+                Assert.True(budgeted <= displayBudget + 8L * Math.Max(maxOne, 1) + 4096 || shows <= 9, $"step {step}: {budgeted} budgeted vertices ({verts} with {m.ExemptCost} exempt) in {shows} shows against a budget of {displayBudget}, maxOne={maxOne}");
             }
             if (m.Layout.MinLevel != lastMin) { switches++; lastMin = m.Layout.MinLevel; }
             minSeen = Math.Min(minSeen, m.Layout.MinLevel); maxSeen = Math.Max(maxSeen, m.Layout.MinLevel);
@@ -182,7 +204,7 @@ public class ResidencyManagerTests
             {
                 var (x, y, z) = pts[i];
                 int covering = DisplayedCovering(m, 4, x, y, z);
-                Assert.True(covering <= 1, $"overlap at step {step}");
+                Assert.True(covering <= 1, $"overlap at step {step} pt {x},{y},{z} levels {string.Join(",", Enumerable.Range(0,4).Where(n => m.IsDisplayed(n, ClipmapLayout.ChunkOfVoxel(x, y, z, n))))} events: {string.Join(" ", m.Events.Select(e => (e.Show?"+":"-")+e.Lod+":"+e.Chunk))} budget-left waiting={m.WaitingUnits} min={m.Layout.MinLevel}");
                 bool now = covering == 1;
                 if (prev[i] && !now && m.Layout.LevelAt(x, y, z) >= 0 && step != 300 && step != 600)
                     Assert.Fail($"hole at step {step}, point {x},{y},{z}");
@@ -321,7 +343,7 @@ public class ResidencyManagerTests
     public void UniformSky_IsInstalledWithoutAGeneratorJob()
     {
         var ex = new ManualExecutor();
-        using var m = new ResidencyManager(Gen(), Pal, Opts(ex));
+        using var m = new ResidencyManager(Gen(), Pal, Opts(ex, clock: () => 0));
         m.Update(At(500, 70, 500), default, 0.016f);
         // a chunk far above the terrain is air, installed immediately, displayed once the manager sees it
         var sky = new Int3(ClipmapLayout.ChunkOfVoxel(500, 0, 500, 0).X, m.Layout.Centre(0).Y + 3, ClipmapLayout.ChunkOfVoxel(500, 0, 500, 0).Z);

@@ -10,6 +10,7 @@ default.
 ### Fixed
 - `VoxelWorld` now honours `Visible` (its own or a parent's): hiding the node hides the world's chunks. Before, they stayed
   drawn because they are RenderingServer instances, not child nodes. New `VoxelWorld.Layers` sets their render layers.
+- `ResidencyManager.DisplayBudget`: when a parent-to-children swap was held back by the budget, the parent was still shown as a "chunk over nothing", overlapping its children for a frame and bypassing the budget in bulk. The parent now waits for its swap.
 
 ### Faster, same output (phase 1)
 - Render meshes are packed on the mesh worker threads instead of the main thread (chunk copy about 0.26 to 0.02 ms per
