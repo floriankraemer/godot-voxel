@@ -13,6 +13,7 @@ Read the pages in this order if you are new to the library. Each page can also b
 | [building-worlds.md](building-worlds.md) | Writing voxels, stamps (every primitive), detail passes, noise, prefabs with grids and `Blit`, generating terrain, caching with `VolumeCache`, `.vox` files with `VoxFile`. |
 | [voxel-world.md](voxel-world.md) | The `VoxelWorld` node in depth: scene contract, loading, every property, queries, carving, events, collision, edit timing, threading. |
 | [streaming.md](streaming.md) | Opt-in streaming worlds: generator contract, sparse chunk store, persistence, residency and LOD, editing far from the origin, the `VoxelTerrain` node's internals and harness. |
+| [streaming-rootcause.md](streaming-rootcause.md) | Why `VoxelTerrain` misses its main-thread targets: measured baseline, per-frame cost model, ranked root causes with experiments, and the plan that follows from them. |
 | [voxel-terrain.md](voxel-terrain.md) | The `VoxelTerrain` node (streaming, level of detail, edits that persist): setup, settings, queries, carving, differences from `VoxelWorld`. |
 | [destruction-and-debris.md](destruction-and-debris.md) | `VoxelEdit`, island detachment, `DebrisSystem` (crumbs and bodies, caps, layers), `VoxelBody`, `BoxDecomposer`. |
 | [rendering.md](rendering.md) | Greedy meshing, baked and shader ambient occlusion, render regions, the shared material and its uniforms, standalone meshes with `Conversions`, the `MeshData` layout. |

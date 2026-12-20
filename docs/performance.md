@@ -95,6 +95,9 @@ Helpers:
 | `Reset()` | Clears every counter. Leaves `Enabled` alone. |
 | `Now()` | Stopwatch ticks now, or 0 when disabled. |
 | `Since(long start)` | Ticks since `start`, or 0 when `start` is 0. |
+| `SrvMeshAddTicks`, `SrvMeshClearTicks`, `SrvMeshMiscTicks`, `SrvTexTicks`, `SrvInstTicks`, `SrvFreeTicks` | Streaming diagnostics: ticks inside the region renderer's `RenderingServer` calls (add surface, clear, create and material, occupancy texture, instance create, frees). `SrvMeshAdds`, `SrvSlowPathAdds` (uploads through the array path, should be 0), `SrvTexUpdates`, `SrvCreates`, `SrvFrees` count them. |
+| `SurfaceVariantTicks`, `AoFillTicks`, `ColliderAddTicks` | Ticks making the native arrays of a surface, filling the occupancy buffer, adding the shape of a new collision body. |
+| `TerrainShows`, `TerrainShowsNew`, `TerrainHides`, `TerrainShowVerts`, `TerrainRebuiltChunks` | Chunk copies into the renderers (all, first shows), hides, their vertices, chunks in rebuilt regions. See [streaming-rootcause.md](streaming-rootcause.md). |
 
 Reading the numbers:
 
