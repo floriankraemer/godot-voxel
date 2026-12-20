@@ -21,8 +21,14 @@ public partial class PerfHarness : Node3D
     private bool _hot = true, _compact;
     private float _liveVariation = -1f; // --variation=v: set on Conversions.SharedMaterial after the load (tests live uniform changes)
     private string? _raysPath, _shotPath;
+    private string _scene = "bench";
+    private bool _occlusion, _poses, _cullHide;
+    private int _gpuFrames = 120;
+    private readonly List<(Vector3 Pos, Vector3 Look)> _poseList = new();
+    private int _poseIndex, _poseFrame;
+    private readonly List<double> _gpuMs = new(), _cpuMs = new();
 
-    private enum Phase { Loading, Settle, Carving, Drain, Merge, Done }
+    private enum Phase { Loading, Settle, Carving, Drain, Merge, Poses, Done }
     private Phase _phase = Phase.Loading;
     private readonly List<Vector3> _points = new();
     private int _next, _quiet, _frame;
@@ -45,6 +51,11 @@ public partial class PerfHarness : Node3D
             else if (a.StartsWith("--radius=")) _radius = float.Parse(a[9..], System.Globalization.CultureInfo.InvariantCulture);
             else if (a == "--hash") _hash = 1;
             else if (a == "--hot=0") _hot = false;
+            else if (a.StartsWith("--scene=")) _scene = a[8..];
+            else if (a.StartsWith("--occlusion=")) _occlusion = a[12..] == "1";
+            else if (a == "--poses") _poses = true;
+            else if (a.StartsWith("--gpu-frames=")) _gpuFrames = int.Parse(a[13..]);
+            else if (a == "--cullmode=hide") _cullHide = true;
             else if (a == "--compact=1") _compact = true;
             else if (a.StartsWith("--variation=")) _liveVariation = float.Parse(a[12..], CultureInfo.InvariantCulture);
             else if (a.StartsWith("--screenshot=")) _shotPath = a[13..];
@@ -56,7 +67,7 @@ public partial class PerfHarness : Node3D
         }
         VoxelKitStats.Enabled = true;
         if (_hash != 0) ChunkRenderer.DebugHashes = new();
-        _world = new VoxelWorld { Name = "VoxelWorld", ShaderAo = _shaderAo != 0, CollisionSubdivision = _sub, HotChunks = _hot, CompactVertices = _compact };
+        _world = new VoxelWorld { Name = "VoxelWorld", ShaderAo = _shaderAo != 0, CollisionSubdivision = _sub, HotChunks = _hot, CompactVertices = _compact, OcclusionCulling = _occlusion };
         _compactMode = _compact;
         AddChild(_world);
         AddChild(new DirectionalLight3D { RotationDegrees = new Vector3(-55, -35, 0), ShadowEnabled = true });
@@ -64,8 +75,34 @@ public partial class PerfHarness : Node3D
         AddChild(_camera);
         _camera.LookAt(new Vector3(15, 3, 15) + new Vector3(0.01f, 0, 0.01f));
 
-        var volume = VoxelKit.Bench.BenchScene.CreateVolume();
-        VoxelKit.Bench.BenchScene.Build(volume);
+        var volume = _scene == "cave" ? new VoxelVolume(new Int3(24, 5, 24)) : VoxelKit.Bench.BenchScene.CreateVolume();
+        if (_scene == "cave") BuildCave(volume);
+        else
+        {
+            VoxelKit.Bench.BenchScene.Build(volume);
+            _poseList.Add((new Vector3(15, 14, 15), new Vector3(15.01f, 3, 15.01f)));
+            _poseList.Add((new Vector3(4, 6, 26), new Vector3(20, 3, 10)));
+            _poseList.Add((new Vector3(27, 5, 5), new Vector3(10, 4, 22)));
+            _poseList.Add((new Vector3(15, 4.5f, 15), new Vector3(2, 4, 28)));
+            _poseList.Add((new Vector3(2, 9, 2), new Vector3(28, 2, 28)));
+            _poseList.Add((new Vector3(20, 3.5f, 25), new Vector3(20, 4, 5)));
+        }
+        if (_cullHide) ChunkRenderer.DebugCullHide = true;
+        if (_scene == "cave")
+        {
+            AddChild(new WorldEnvironment
+            {
+                Environment = new Godot.Environment
+                {
+                    BackgroundMode = Godot.Environment.BGMode.Color,
+                    BackgroundColor = new Color(0.05f, 0.05f, 0.08f),
+                    AmbientLightSource = Godot.Environment.AmbientSource.Color,
+                    AmbientLightColor = new Color(0.8f, 0.85f, 1f),
+                    AmbientLightEnergy = 0.5f,
+                },
+            });
+            _camera.AddChild(new OmniLight3D { OmniRange = 9f, LightEnergy = 2f, ShadowEnabled = true });
+        }
         _loadStartTs = Stopwatch.GetTimestamp();
         _world.Load(volume, VoxelKit.Bench.BenchScene.CreatePalette(), VoxelKit.Bench.BenchScene.VoxelSize);
         GD.Print($"PERF | scene built, {volume.NonEmptyChunks().Count()} chunks, shaderAo={_shaderAo} compact={_compact}");
@@ -87,7 +124,8 @@ public partial class PerfHarness : Node3D
                 }
                 break;
             case Phase.Settle:
-                if (++_settleFrames >= 60) { CastRays("before"); Shot("before"); if (_liveVariation >= 0) Conversions.SharedMaterial.SetShaderParameter("variation", _liveVariation); BeginCarving(); }
+                if (++_settleFrames >= 60 && _poses) BeginPoses();
+                else if (_settleFrames >= 60) { CastRays("before"); Shot("before"); if (_liveVariation >= 0) Conversions.SharedMaterial.SetShaderParameter("variation", _liveVariation); BeginCarving(); }
                 break;
             case Phase.Carving:
                 RecordFrame(frameMs);
@@ -100,6 +138,9 @@ public partial class PerfHarness : Node3D
                 if (_world.PendingChunks == 0) _quiet++; else _quiet = 0;
                 if (_quiet >= 20) Finish();
                 break;
+            case Phase.Poses:
+                StepPoses();
+                break;
             case Phase.Merge:
                 // Settled: the scheduler has no pending or in-flight job, the renderer has nothing dirty and every hot chunk
                 // is merged back, for 30 frames in a row (and at least 120 frames since the carves ended).
@@ -108,6 +149,125 @@ public partial class PerfHarness : Node3D
                 if (_quiet >= 30 && _mergeFrames >= 120) FinishHash();
                 break;
         }
+    }
+
+    // ------------------------------------------------------------------ cave scene and camera poses (P1.11 cave culling)
+
+    /// <summary>Deterministic cave system: solid rock up to 32 voxels below the top of a 24 x 5 x 24 chunk volume (61 x 13 x 61 m) with 24 winding tunnels (radius 4.5 to 6 voxels, about 0.4 m),
+    /// chambers along them, and a vertical shaft from the first tunnel to the open surface so the sun reaches in. Fills the
+    /// camera poses with spots inside the first tunnel.</summary>
+    private void BuildCave(VoxelVolume v)
+    {
+        var size = v.Size;
+        const float vs = VoxelKit.Bench.BenchScene.VoxelSize;
+        const int Rock = VoxelKit.Bench.BenchScene.Rock, Bedrock = VoxelKit.Bench.BenchScene.Bedrock;
+        int top = size.Y - 32;
+        v.FillBox(Int3.Zero, new Int3(size.X, VoxelKit.Bench.BenchScene.BedrockLayers, size.Z), (byte)Bedrock);
+        v.FillBox(new Int3(0, VoxelKit.Bench.BenchScene.BedrockLayers, 0), new Int3(size.X, top, size.Z), (byte)Rock);
+        var rng = new Random(31337);
+        for (int w = 0; w < 24; w++)
+        {
+            var p = new System.Numerics.Vector3(rng.Next(60, size.X - 60), rng.Next(25, top - 20), rng.Next(60, size.Z - 60));
+            var heading = Norm(new System.Numerics.Vector3((float)rng.NextDouble() - 0.5f, 0f, (float)rng.NextDouble() - 0.5f));
+            if (w == 0)
+                for (float y = p.Y; y < top + 4; y += 2f) Stamps.Sphere(v, new System.Numerics.Vector3(p.X, y, p.Z), 6f, 0);
+            for (int s = 0; s < 170; s++)
+            {
+                Stamps.Sphere(v, p, 4.5f + (float)rng.NextDouble() * 1.5f, 0);
+                if (s % 40 == 20) Stamps.Sphere(v, p, 12f + rng.Next(5), 0);
+                if (w == 0) _poseCandidates.Add(p);
+                heading += new System.Numerics.Vector3((float)rng.NextDouble() - 0.5f, ((float)rng.NextDouble() - 0.5f) * 0.4f, (float)rng.NextDouble() - 0.5f) * 0.7f;
+                heading.Y = Math.Clamp(heading.Y, -0.35f, 0.35f);
+                heading = Norm(heading);
+                p += heading * 2.5f;
+                if (p.X < 24 || p.X > size.X - 24) { heading.X = -heading.X; p.X = Math.Clamp(p.X, 24, size.X - 24); }
+                if (p.Z < 24 || p.Z > size.Z - 24) { heading.Z = -heading.Z; p.Z = Math.Clamp(p.Z, 24, size.Z - 24); }
+                if (p.Y < 16 || p.Y > top - 16) { heading.Y = -heading.Y; p.Y = Math.Clamp(p.Y, 16, top - 16); }
+            }
+        }
+        foreach (int s in new[] { 4, 30, 60, 85, 105, 125, 140, 160 })
+        {
+            var a = _poseCandidates[s] * vs;
+            var b = _poseCandidates[s + 8] * vs;
+            _poseList.Add((new Vector3(a.X, a.Y, a.Z), new Vector3(b.X, b.Y, b.Z)));
+        }
+        // camera starts in the first tunnel
+        var c0 = _poseList[0];
+        _camera.Position = c0.Pos;
+        _camera.LookAt(c0.Look);
+    }
+
+    private readonly List<System.Numerics.Vector3> _poseCandidates = new();
+
+    private static System.Numerics.Vector3 Norm(System.Numerics.Vector3 v) => v.LengthSquared() < 1e-9f ? System.Numerics.Vector3.UnitX : System.Numerics.Vector3.Normalize(v);
+
+    private void BeginPoses()
+    {
+        RenderingServer.ViewportSetMeasureRenderTime(GetViewport().GetViewportRid(), true);
+        VoxelKitStats.Reset();
+        _poseIndex = 0;
+        _poseFrame = 0;
+        _gpuMs.Clear();
+        _cpuMs.Clear();
+        GD.Print($"PERF | poses: scene={_scene} occlusion={_occlusion} cullmode={(_cullHide ? "hide" : "shadows-only")} {_poseList.Count} poses, {_gpuFrames} frames each");
+        SetPose(0);
+        _phase = Phase.Poses;
+    }
+
+    private void SetPose(int i)
+    {
+        _camera.Position = _poseList[i].Pos;
+        _camera.LookAt(_poseList[i].Look);
+        _poseFrame = 0;
+        _gpuMs.Clear();
+        _cpuMs.Clear();
+    }
+
+    private void StepPoses()
+    {
+        const int Warm = 30;
+        if (++_poseFrame <= Warm) return;
+        var rid = GetViewport().GetViewportRid();
+        _gpuMs.Add(RenderingServer.ViewportGetMeasuredRenderTimeGpu(rid));
+        _cpuMs.Add(RenderingServer.ViewportGetMeasuredRenderTimeCpu(rid));
+        if (_gpuMs.Count < _gpuFrames) return;
+
+        CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+        var (drawn, total) = _world.DebugCullCounts();
+        var vp = GetViewport();
+        long objs = vp.GetRenderInfo(Viewport.RenderInfoType.Visible, Viewport.RenderInfo.ObjectsInFrame);
+        long prims = vp.GetRenderInfo(Viewport.RenderInfoType.Visible, Viewport.RenderInfo.PrimitivesInFrame);
+        long draws = vp.GetRenderInfo(Viewport.RenderInfoType.Visible, Viewport.RenderInfo.DrawCallsInFrame);
+        long sObjs = vp.GetRenderInfo(Viewport.RenderInfoType.Shadow, Viewport.RenderInfo.ObjectsInFrame);
+        long sDraws = vp.GetRenderInfo(Viewport.RenderInfoType.Shadow, Viewport.RenderInfo.DrawCallsInFrame);
+        string chunks = _world.DebugCuller is { } cu ? $"{cu.VisibleCount}/{cu.ChunkCount}" : "off";
+        GD.Print($"PERF | pose {_poseIndex}: gpu {_gpuMs.Average():0.000} ms (p50 {Percentile(_gpuMs, 0.5):0.000}) cpu {_cpuMs.Average():0.000} ms | instances drawn {drawn}/{total} | main pass objects {objs} prims {prims} draws {draws} | shadow objects {sObjs} draws {sDraws} | chunks visible {chunks}");
+        Shot($"pose{_poseIndex}");
+        if (++_poseIndex < _poseList.Count) { SetPose(_poseIndex); return; }
+
+        double cullMs = VoxelKitStats.Ms(VoxelKitStats.CullTicks);
+        GD.Print($"PERF | cull searches during poses: {VoxelKitStats.CullRuns}, {cullMs:0.000} ms total ({cullMs / Math.Max(1, VoxelKitStats.CullRuns):0.000} ms each, search + instance update)");
+        CullSearchBench();
+        _phase = Phase.Done;
+        GetTree().Quit();
+    }
+
+    /// <summary>Times the chunk search alone on this world's grid, from the first pose.</summary>
+    private void CullSearchBench()
+    {
+        var vol = _world.Volume!;
+        var culler = new CaveCuller(vol.SizeInChunks);
+        var n = vol.SizeInChunks;
+        for (int z = 0; z < n.Z; z++) for (int y = 0; y < n.Y; y++) for (int x = 0; x < n.X; x++)
+            culler.SetConnectivity(new Int3(x, y, z), ChunkConnectivity.Compute(vol, new Int3(x, y, z)));
+        var p = _poseList[0].Pos / (VoxelVolume.ChunkSize * _world.VoxelSize);
+        var cell = new Int3((int)MathF.Floor(p.X), (int)MathF.Floor(p.Y), (int)MathF.Floor(p.Z));
+        for (int i = 0; i < 200; i++) culler.Run(cell);
+        long t0 = Stopwatch.GetTimestamp();
+        const int Reps = 5000;
+        for (int i = 0; i < Reps; i++) culler.Run(cell);
+        double ms = Stopwatch.GetElapsedTime(t0).TotalMilliseconds / Reps;
+        GD.Print($"PERF | search alone on {culler.ChunkCount} chunks: {ms * 1000:0.0} us per run, {culler.VisibleCount} chunks reached from {cell}");
     }
 
     private static bool _compactMode;
@@ -226,6 +386,7 @@ public partial class PerfHarness : Node3D
         GD.Print($"PERF | main-thread managed alloc {alloc / 1024.0:0} KiB ({alloc / 1024.0 / n:0.0} KiB/carve), gen0 GCs {gc0}");
         CastRays("after");
         GD.Print($"PERF | frame time avg {_frameMs.Average():0.00} ms, p99 {Percentile(_frameMs, 0.99):0.00} ms, max {_frameMs.Max():0.00} ms; apply-per-frame p99 {Percentile(_applyMs, 0.99):0.000} ms");
+        if (VoxelKitStats.CullRuns > 0) GD.Print($"PERF | cave culling: {VoxelKitStats.CullRuns} searches, {VoxelKitStats.Ms(VoxelKitStats.CullTicks):0.00} ms total");
         GD.Print($"PERF | AO array growths {ChunkRenderer.DebugAoGrowths} ({ChunkRenderer.DebugAoGrowMs:0.00} ms)");
         GD.Print($"PERF | instances now {ChunkRenderer.DebugInstances}, max {ChunkRenderer.DebugMaxInstances}, hot chunks created {ChunkRenderer.DebugHotCreated}, merged back {ChunkRenderer.DebugMerged}");
         if (_hash != 0 || _shotPath != null) ChunkRenderer.DebugMergeAll = true;

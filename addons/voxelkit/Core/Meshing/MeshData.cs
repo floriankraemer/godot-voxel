@@ -108,6 +108,15 @@ public sealed class MeshData
     /// <summary>True when a vertex was not on the voxel grid (or outside 0..255) and was snapped.</summary>
     public bool PackedOffGrid;
 
+    /// <summary>
+    /// Opt-in (see <see cref="MeshScheduler.Connectivity"/>): the chunk's face-to-face connectivity, 15 bits, see
+    /// <see cref="ChunkConnectivity"/>. Valid only when <see cref="HasConnectivity"/> is true; it is filled for empty results too
+    /// (a chunk with no visible faces can still be solid or open).
+    /// </summary>
+    public ushort Connectivity = ChunkConnectivity.AllConnected;
+    /// <summary>True when <see cref="Connectivity"/> belongs to this result.</summary>
+    public bool HasConnectivity;
+
     /// <summary>Valid entries in the per-vertex arrays.</summary>
     public int VertexCount;
     /// <summary>Valid entries in <see cref="Indices"/> (a multiple of 3).</summary>
@@ -130,6 +139,8 @@ public sealed class MeshData
         CollisionSplit = 1;
         HasOccupancy = false;
         HasPacked = false;
+        HasConnectivity = false;
+        Connectivity = ChunkConnectivity.AllConnected;
     }
 
     /// <summary>Grows the per-vertex arrays to hold at least <paramref name="vertices"/> entries, keeping contents.</summary>

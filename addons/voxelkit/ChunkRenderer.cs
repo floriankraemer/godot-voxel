@@ -50,6 +50,8 @@ internal sealed class ChunkRenderer
         /// <summary>Shader-AO mode only: the page (texture array + material) and layer holding the region's occupancy; -1 until the first upload.</summary>
         public int AoPage = -1, AoLayer = -1;
         public bool Queued;
+        /// <summary>Cave culling: the region instance is switched to shadows-only (<see cref="ChunkRenderer.Culler"/> says no member chunk is visible).</summary>
+        public bool Culled;
         /// <summary>The region surface (cold chunks) must be re-encoded.</summary>
         public bool ColdDirty;
         /// <summary>The occupancy texture must be rewritten (a hot chunk changed or went away).</summary>
@@ -66,6 +68,8 @@ internal sealed class ChunkRenderer
     {
         public Rid Mesh, Instance;
         public bool Dirty;
+        /// <summary>Cave culling: switched to shadows-only.</summary>
+        public bool Culled;
         public long LastEdit;
     }
 
@@ -293,6 +297,66 @@ internal sealed class ChunkRenderer
         return worldXf * new Transform3D(Basis.Identity, new Vector3(chunk.X * edge, chunk.Y * edge, chunk.Z * edge));
     }
 
+    // ------------------------------------------------------------------ cave culling
+
+    /// <summary>Cave culling state (<see cref="VoxelWorld.OcclusionCulling"/>); null = off, every instance drawn as before.
+    /// Set by the world right after construction.</summary>
+    internal CaveCuller? Culler { get; set; }
+
+    /// <summary>Measurement hook: hide culled instances outright (<c>InstanceSetVisible</c>) instead of switching them to
+    /// shadows-only. Culled chunks then stop casting shadows, so the picture can differ; only for measuring the cost of
+    /// the shadow passes.</summary>
+    internal static bool DebugCullHide;
+
+    /// <summary>Instances drawn by the camera pass now, and instances alive (regions plus hot chunks), after cave culling.</summary>
+    internal (int Drawn, int Total) CullCounts()
+    {
+        int drawn = 0, total = 0;
+        foreach (var r in _regions.Values)
+        {
+            if (r.Instance.IsValid) { total++; if (!r.Culled) drawn++; }
+            if (r.Hot != null)
+                foreach (var h in r.Hot.Values)
+                    if (h.Instance.IsValid) { total++; if (!h.Culled) drawn++; }
+        }
+        return (drawn, total);
+    }
+
+    /// <summary>Applies the culler's current visible set to every instance. Only instances whose state changes cost a server call.</summary>
+    internal void ApplyCulling()
+    {
+        if (Culler == null) return;
+        foreach (var r in _regions.Values) SyncCull(r);
+    }
+
+    private bool ChunkVisible(Region r, ChunkMeshCopy c) =>
+        Culler!.IsVisible(new Int3((r.Key.X << RegionShift) + c.Ox / VoxelVolume.ChunkSize,
+                                   (r.Key.Y << RegionShift) + c.Oy / VoxelVolume.ChunkSize,
+                                   (r.Key.Z << RegionShift) + c.Oz / VoxelVolume.ChunkSize));
+
+    /// <summary>A region is drawn when any of its surface's chunks is visible; a hot chunk by its own flag.</summary>
+    private void SyncCull(Region r)
+    {
+        if (r.Instance.IsValid)
+        {
+            bool visible = false;
+            foreach (var c in r.Chunks)
+                if (ChunkVisible(r, c)) { visible = true; break; }
+            SetCulled(r.Instance, ref r.Culled, !visible);
+        }
+        if (r.Hot != null)
+            foreach (var kv in r.Hot)
+                if (kv.Value.Instance.IsValid) SetCulled(kv.Value.Instance, ref kv.Value.Culled, !ChunkVisible(r, kv.Key));
+    }
+
+    private static void SetCulled(Rid instance, ref bool flag, bool culled)
+    {
+        if (flag == culled) return;
+        flag = culled;
+        if (DebugCullHide) RenderingServer.InstanceSetVisible(instance, !culled);
+        else RenderingServer.InstanceGeometrySetCastShadowsSetting(instance, culled ? RenderingServer.ShadowCastingSetting.ShadowsOnly : RenderingServer.ShadowCastingSetting.On);
+    }
+
     // ------------------------------------------------------------------ regions
 
     private Int3 RegionOf(Int3 chunk) => new(chunk.X >> RegionShift, chunk.Y >> RegionShift, chunk.Z >> RegionShift);
@@ -397,6 +461,12 @@ internal sealed class ChunkRenderer
 
     private void Process(Region r)
     {
+        ProcessCore(r);
+        if (Culler != null && _regions.ContainsKey(r.Key)) SyncCull(r);
+    }
+
+    private void ProcessCore(Region r)
+    {
         bool aoDone = false;
         if (r.ColdDirty)
         {
@@ -424,6 +494,7 @@ internal sealed class ChunkRenderer
             if (fresh)
             {
                 h.Instance = RenderingServer.InstanceCreate2(h.Mesh, _scenario);
+                h.Culled = false;
                 if (_shaderAo) RenderingServer.InstanceGeometrySetShaderParameter(h.Instance, LayerParam, r.AoLayer);
                 RenderingServer.InstanceSetTransform(h.Instance, RegionTransform(r));
                 InstanceDelta(1);
@@ -508,6 +579,7 @@ internal sealed class ChunkRenderer
         if (fresh)
         {
             r.Instance = RenderingServer.InstanceCreate2(r.Mesh, _scenario);
+            r.Culled = false;
             if (_shaderAo) RenderingServer.InstanceGeometrySetShaderParameter(r.Instance, LayerParam, r.AoLayer);
             RenderingServer.InstanceSetTransform(r.Instance, RegionTransform(r));
             InstanceDelta(1);

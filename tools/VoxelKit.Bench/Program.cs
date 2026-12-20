@@ -263,6 +263,51 @@ internal static class Program
         rows.Add(BenchRow.Info("Alloc per mesh result", "B", allocPerResult,
             "all threads, first throughput pass incl. scheduler setup / chunk count"));
 
+        // Opt-in connectivity for cave culling: the same pass with the flag on, interleaved with the plain one.
+        var plain = new List<double>();
+        var withConn = new List<double>();
+        for (int i = 0; i < reps + 4; i++)
+        {
+            { double a = _chunks.Length / MeshPass(vol, _chunks, workers, out _, out _); if (i > 0) plain.Add(a); }
+            { double b = _chunks.Length / MeshPass(vol, _chunks, workers, out _, out _, connectivity: true); if (i > 0) withConn.Add(b); }
+        }
+        double mp = Median(plain), mc = Median(withConn);
+        rows.Add(BenchRow.Info("Mesh throughput, connectivity on", "chunks/s", mc,
+            $"{(mp / mc - 1) * 100:+0.0;-0.0}% mesher cost vs {mp:0} chunks/s with it off (same run, {reps + 3} interleaved passes each after one warm-up pair)"));
+        var plain1 = new List<double>();
+        var conn1 = new List<double>();
+        for (int i = 0; i < reps + 4; i++)
+        {
+            { double a = MeshPass(vol, _chunks, 1, out _, out _) / _chunks.Length * 1000; if (i > 0) plain1.Add(a); }
+            { double b = MeshPass(vol, _chunks, 1, out _, out _, connectivity: true) / _chunks.Length * 1000; if (i > 0) conn1.Add(b); }
+        }
+        rows.Add(BenchRow.Info("Mesh per chunk, 1 worker, connectivity on", "ms/chunk", Median(conn1),
+            $"+{Median(conn1) - Median(plain1):0.000} ms/chunk over {Median(plain1):0.000} ms/chunk with it off ({(Median(conn1) / Median(plain1) - 1) * 100:+0.0;-0.0}%)"));
+        var conn = new double[_chunks.Length];
+        ushort sink = 0;
+        for (int i = 0; i < _chunks.Length; i++) sink ^= ChunkConnectivity.Compute(vol, _chunks[i]); // warm-up
+        for (int i = 0; i < _chunks.Length; i++)
+        {
+            long t0 = Stopwatch.GetTimestamp();
+            sink ^= ChunkConnectivity.Compute(vol, _chunks[i]);
+            conn[i] = Ms(Stopwatch.GetTimestamp() - t0);
+        }
+        Array.Sort(conn);
+        rows.Add(BenchRow.Info("Connectivity alone, median", "ms/chunk", Percentile(conn, 0.5),
+            $"p95 {Percentile(conn, 0.95):0.000} ms, max {conn[^1]:0.000} ms; includes the 32 KB chunk copy of the standalone API ({sink & 1})"));
+
+        // Cave search (CaveCuller.Run) over the scene's chunk grid, from a chunk in the middle, and over a big open grid.
+        var culler = new CaveCuller(vol.SizeInChunks);
+        var grid = vol.SizeInChunks;
+        for (int z = 0; z < grid.Z; z++) for (int y = 0; y < grid.Y; y++) for (int x = 0; x < grid.X; x++)
+            culler.SetConnectivity(new Int3(x, y, z), ChunkConnectivity.Compute(vol, new Int3(x, y, z)));
+        var mid = new Int3(grid.X / 2, grid.Y / 2, grid.Z / 2);
+        rows.Add(BenchRow.Info("Cave search, scene grid", "us/run", TimeRuns(() => culler.Run(mid)),
+            $"{culler.ChunkCount} chunks, {culler.VisibleCount} reached from the middle"));
+        var big = new CaveCuller(new Int3(32, 8, 32)); // 8192 chunks, every chunk open: the worst case for the search
+        rows.Add(BenchRow.Info("Cave search, 8192 open chunks", "us/run", TimeRuns(() => big.Run(new Int3(16, 4, 16))),
+            $"{big.VisibleCount} reached"));
+
         // Single thread: GreedyMesher.Build per chunk on an even sample of the non-empty chunks.
         int cap = _quick ? 300 : 1500;
         int stride = Math.Max(1, _chunks.Length / cap);
@@ -293,11 +338,26 @@ internal static class Program
         rows.Add(BenchRow.Info("Mesh single-thread p95", "ms/chunk", Percentile(per, 0.95), n2));
     }
 
+    /// <summary>Median microseconds of one call of <paramref name="run"/> (after warm-up).</summary>
+    private static double TimeRuns(Action run)
+    {
+        for (int i = 0; i < 100; i++) run();
+        var t = new double[11];
+        for (int k = 0; k < t.Length; k++)
+        {
+            long t0 = Stopwatch.GetTimestamp();
+            for (int i = 0; i < 200; i++) run();
+            t[k] = Ms(Stopwatch.GetTimestamp() - t0) * 1000 / 200;
+        }
+        Array.Sort(t);
+        return t[t.Length / 2];
+    }
+
     /// <summary>Meshes every given chunk through a fresh <see cref="MeshScheduler"/> and returns the wall time in seconds.</summary>
-    private static double MeshPass(VoxelVolume vol, Int3[] chunks, int workers, out long vertices, out long triangles)
+    private static double MeshPass(VoxelVolume vol, Int3[] chunks, int workers, out long vertices, out long triangles, bool connectivity = false)
     {
         long verts = 0, tris = 0;
-        using var sched = new MeshScheduler(vol, _pal, BenchScene.VoxelSize, workers);
+        using var sched = new MeshScheduler(vol, _pal, BenchScene.VoxelSize, workers) { Connectivity = connectivity };
         var guard = Stopwatch.StartNew();
         var sw = Stopwatch.StartNew();
         foreach (var c in chunks) sched.Request(c, 0);

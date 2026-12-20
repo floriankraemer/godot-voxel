@@ -139,6 +139,9 @@ internal sealed unsafe class MesherContext
     private readonly byte* _aoLut;
 
     private int _sx, _sy, _sz;
+
+    /// <summary>Solid voxel count of the centre chunk as <see cref="LoadChunk"/> saw it (for <see cref="ComputeConnectivity"/>).</summary>
+    internal int LastCentreSolid;
     private uint _layers0, _layers1, _layers2, _layers3, _layers4, _layers5; // layers with faces, per direction
     private bool _facesDirty;
 
@@ -173,6 +176,27 @@ internal sealed unsafe class MesherContext
         }
     }
 
+    // ================================================================ connectivity
+
+    /// <summary>
+    /// Face-to-face connectivity (see <see cref="ChunkConnectivity"/>) of the chunk last loaded with
+    /// <see cref="LoadChunk"/>, from the same private copy the mesh is built from. Valid whatever LoadChunk returned.
+    /// </summary>
+    internal ushort ComputeConnectivity()
+    {
+        if (LastCentreSolid == 0) return ChunkConnectivity.AllConnected;
+        if (LastCentreSolid == VoxelVolume.ChunkVolume) return ChunkConnectivity.None;
+        var sc = ChunkConnectivity.RentScratch();
+        var open = sc.Open;
+        for (int z = 0; z < Tile; z++)
+        {
+            ulong* row = _solid + (z + 1) * Pad + 1;
+            for (int y = 0; y < Tile; y++)
+                open[y | (z << 5)] = ~(uint)(row[y] >> 1);
+        }
+        return sc.Run();
+    }
+
     // ================================================================ load
 
     /// <summary>
@@ -191,6 +215,7 @@ internal sealed unsafe class MesherContext
     {
         _sx = _sy = _sz = Tile;
         byte[]? centre = vol.ChunkRaw(cx, cy, cz, out byte centreId, out int centreSolid);
+        LastCentreSolid = centreSolid;
         if (centreSolid == 0) return false;
         if (centreSolid == VoxelVolume.ChunkVolume &&
             FacingLayerSolid(vol, cx - 1, cy, cz, 0, Tile - 1) && FacingLayerSolid(vol, cx + 1, cy, cz, 0, 0) &&

@@ -38,6 +38,9 @@ public static class VoxelKitStats
     /// <summary>Frames in which the scheduler had no finished mesh to give although the initial pass was running.</summary>
     public static long StarvedFrames;
 
+    /// <summary>Cave culling searches run (see VoxelWorld.OcclusionCulling) and the ticks they took, the visibility update of the render instances included.</summary>
+    public static long CullRuns, CullTicks;
+
     /// <summary>Clears every counter (leaves <see cref="Enabled"/> alone).</summary>
     public static void Reset()
     {
@@ -46,6 +49,7 @@ public static class VoxelKitStats
         Colliders = ColliderTicks = ColliderPickTicks = 0;
         ColliderVariantTicks = ColliderShapeTicks = ColliderBodyTicks = ColliderSkipped = 0;
         WorldProcessTicks = WorldFrames = BudgetHits = StarvedFrames = 0;
+        CullRuns = CullTicks = 0;
     }
 
     /// <summary>Stopwatch ticks to milliseconds.</summary>

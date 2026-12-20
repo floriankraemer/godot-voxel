@@ -52,6 +52,8 @@ public partial class VoxelWorld : Node3D
     private MeshScheduler? _scheduler;
     private Int3 _lastCamCell = new(int.MinValue, 0, 0);
     private ChunkRenderer? _renderer;
+    private CaveCuller? _culler;
+    private Int3 _lastCullCell = new(int.MinValue, 0, 0);
     private ChunkColliders? _colliders;
     private bool _active;
     private bool _loaded;
@@ -92,6 +94,19 @@ public partial class VoxelWorld : Node3D
     /// starts, like <see cref="ShaderAo"/>.
     /// </summary>
     public bool CompactVertices { get; set; }
+
+    /// <summary>
+    /// Opt-in cave / visibility culling (default false). The world finds, from the camera's chunk, which chunks a view ray can
+    /// reach through the empty space between chunks (face-to-face connectivity per chunk, a breadth-first search; see
+    /// docs/rendering.md) and stops drawing the rest in the camera's pass: a cave system behind a hillside, the rooms of a
+    /// building the camera is not in. The picture is identical; only hidden chunks are skipped. Chunks that are culled still
+    /// cast shadows (their instances switch to shadows-only), so a light shining into a cave from outside keeps its shadows.
+    /// Costs one flood fill per meshed chunk on the mesh workers and one search of the chunk grid (well under a millisecond) when
+    /// the camera enters another chunk or a chunk's openness changes. Assumes one camera: the instances are shared by every
+    /// viewport of the world, so a second camera (split screen, a mirror, a minimap viewport) would see the culling meant for the
+    /// first; leave this off in such a game. Read when a pass starts, like <see cref="ShaderAo"/>.
+    /// </summary>
+    public bool OcclusionCulling { get; set; }
 
     /// <summary>Main-thread milliseconds per frame for applying finished meshes (and re-uploading render regions)
     /// once the initial pass is done. At least one mesh is applied per frame whatever the budget. Default 4.</summary>
@@ -195,8 +210,11 @@ public partial class VoxelWorld : Node3D
         vol.ClearDirty();
         bool shaderAo = ShaderAo;
         _renderer = new ChunkRenderer(world.Scenario, _voxelSize, shaderAo, RenderRegionShift, CompactVertices ? _palette : null) { HotChunks = HotChunks };
+        _culler = OcclusionCulling ? new CaveCuller(vol.SizeInChunks) : null;
+        _lastCullCell = new Int3(int.MinValue, 0, 0);
+        _renderer.Culler = _culler;
         _colliders = new ChunkColliders(world.Space, CollisionLayer, GetInstanceId(), _voxelSize);
-        _scheduler = new MeshScheduler(vol, _palette!, _voxelSize, MeshWorkers > 0 ? MeshWorkers : Math.Max(1, System.Environment.ProcessorCount - 2), shaderAo) { PackRender = true, CollisionSplit = CollisionSubdivision };
+        _scheduler = new MeshScheduler(vol, _palette!, _voxelSize, MeshWorkers > 0 ? MeshWorkers : Math.Max(1, System.Environment.ProcessorCount - 2), shaderAo) { PackRender = true, CollisionSplit = CollisionSubdivision, Connectivity = OcclusionCulling };
         _initial.Clear();
         var camChunk = CameraInChunkUnits();
         foreach (var c in vol.NonEmptyChunks())
@@ -215,6 +233,7 @@ public partial class VoxelWorld : Node3D
         _scheduler = null;
         _renderer?.Dispose();
         _renderer = null;
+        _culler = null;
         _colliders?.Dispose();
         _colliders = null;
         _initial.Clear();
@@ -256,6 +275,7 @@ public partial class VoxelWorld : Node3D
         while (sched.TryTakeResult(out var chunk, out var data))
         {
             renderer.Apply(chunk, data, xf);
+            if (_culler != null) _culler.SetConnectivity(chunk, data.HasConnectivity ? data.Connectivity : ChunkConnectivity.AllConnected);
             long statF = VoxelKitStats.Now();
             int faceCount = data.CollisionVertexCount;
             var faces = colliders.Rent(faceCount);
@@ -283,6 +303,9 @@ public partial class VoxelWorld : Node3D
         }
         for (int i = 0; i < _doneScratch.Count; i++) _initial.Remove(_doneScratch[i]);
 
+        // 4. cave culling: search again when the camera entered another chunk or a chunk's openness changed.
+        if (_culler != null) UpdateCulling(_culler, renderer);
+
         if (statT0 != 0)
         {
             VoxelKitStats.WorldProcessTicks += VoxelKitStats.Since(statT0);
@@ -307,6 +330,32 @@ public partial class VoxelWorld : Node3D
 
     private static int PriorityOf(Int3 c, Vector3 camChunk) =>
         MeshScheduler.PriorityOf(c, new System.Numerics.Vector3(camChunk.X, camChunk.Y, camChunk.Z));
+
+    /// <summary>Runs the cave search when needed and hands the result to the renderer. Counted in <see cref="VoxelKitStats"/>
+    /// (CullRuns, CullTicks).</summary>
+    private void UpdateCulling(CaveCuller culler, ChunkRenderer renderer)
+    {
+        var cam = GetViewport()?.GetCamera3D();
+        Int3 cell;
+        if (cam == null)
+            cell = new Int3(int.MinValue, 1, 1); // no camera: nothing is culled
+        else
+        {
+            // The interpolated transform is what is drawn when physics interpolation is on.
+            var p = (Xf.AffineInverse() * cam.GetGlobalTransformInterpolated().Origin) / (VoxelVolume.ChunkSize * _voxelSize);
+            cell = new Int3((int)MathF.Floor(p.X), (int)MathF.Floor(p.Y), (int)MathF.Floor(p.Z));
+        }
+        if (cell == _lastCullCell && !culler.Dirty) return;
+        long t0 = VoxelKitStats.Now();
+        if (cam == null) culler.SetAllVisible(); else culler.Run(cell);
+        _lastCullCell = cell;
+        renderer.ApplyCulling();
+        if (t0 != 0)
+        {
+            VoxelKitStats.CullRuns++;
+            VoxelKitStats.CullTicks += VoxelKitStats.Since(t0);
+        }
+    }
 
     /// <summary>The node's world transform; usable before the node is in the tree.</summary>
     private Transform3D Xf => IsInsideTree() ? GlobalTransform : Transform;
@@ -609,6 +658,10 @@ public partial class VoxelWorld : Node3D
 
     /// <summary>Test hook (perf harness): the renderer has nothing left to upload or merge.</summary>
     internal bool RenderIdle => _renderer == null || _renderer.IsIdle;
+
+    /// <summary>Perf harness hooks for cave culling: the culler, and instances drawn / alive after culling.</summary>
+    internal CaveCuller? DebugCuller => _culler;
+    internal (int Drawn, int Total) DebugCullCounts() => _renderer?.CullCounts() ?? (0, 0);
 
     /// <summary>Chunks waiting for a mesh or a collider. 0 means picture and physics match the voxel data.</summary>
     public int PendingChunks =>

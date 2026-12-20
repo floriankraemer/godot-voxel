@@ -107,6 +107,16 @@ public sealed class MeshScheduler : IDisposable
     /// </summary>
     public bool PackRender { get => _packRender; set => _packRender = value; }
 
+    private volatile bool _connectivity;
+
+    /// <summary>
+    /// Opt-in. When true, workers also compute the face-to-face connectivity of every chunk they mesh
+    /// (<see cref="MeshData.Connectivity"/>, <see cref="MeshData.HasConnectivity"/>), for <see cref="CaveCuller"/>. Costs one flood fill
+    /// over the chunk's empty voxels per mesh; the mesh itself is unchanged. Set it before the first <see cref="Request"/>.
+    /// Default false: no extra work.
+    /// </summary>
+    public bool Connectivity { get => _connectivity; set => _connectivity = value; }
+
     /// <summary>Starts <paramref name="workers"/> background threads (at least 1).</summary>
     /// <param name="shaderAo">Shader-AO mode: results carry no baked ambient occlusion (faces merge by material alone,
     /// see <see cref="GreedyMesher.Build"/>'s <c>bakeAo</c>) and every non-empty result carries
@@ -353,7 +363,12 @@ public sealed class MeshScheduler : IDisposable
 
         try
         {
-            return anySolid && ctx.BuildFaces() ? EmitAndCopy(ctx, ref scratch) : RentEmpty();
+            bool withConn = _connectivity;
+            ushort conn = withConn ? ctx.ComputeConnectivity() : ChunkConnectivity.AllConnected;
+            MeshData result = anySolid && ctx.BuildFaces() ? EmitAndCopy(ctx, ref scratch) : RentEmpty();
+            result.HasConnectivity = withConn;
+            result.Connectivity = conn;
+            return result;
         }
         catch (Exception e)
         {

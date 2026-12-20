@@ -123,6 +123,7 @@ byte alpha = GreedyMesher.AoLevelToByte(2);  // 204; levels 0..3 map to 102, 153
 | `Occupancy`, `HasOccupancy` | — | Shader-AO data. Filled only by the scheduler in shader-AO mode. |
 
 | `HasPacked`, `PackedPosNrm`, `PackedMat`, `PackedMatTable`, `PackedMin*`/`PackedMax*` | `VertexCount` | Opt-in packed render form (see below). Not filled unless asked for. |
+| `Connectivity`, `HasConnectivity` | none | Opt-in (`MeshScheduler.Connectivity = true`, default false): 15-bit face-to-face connectivity of the chunk's empty voxels, also on empty results. See `ChunkConnectivity` and `CaveCuller`, and [rendering.md](rendering.md#cave-culling-opt-in). |
 
 Reuse a `MeshData` to avoid allocation. `Clear()` sets the counts to zero and keeps the arrays.
 

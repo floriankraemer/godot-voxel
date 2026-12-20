@@ -152,7 +152,7 @@ Details belong in the implementation plan. This is the shape.
 - Zero-allocation work on the hot paths: `CarveSphere` (see the `Alloc per carve` baseline) and the mesh result
   pipeline (`Alloc per mesh result`).
 - Compact 8-byte vertices, **opt-in**.
-- Face-direction buckets and cave culling, **opt-in**.
+- Face-direction buckets, **opt-in**. (Cave culling shipped as `VoxelWorld.OcclusionCulling`, P1.11; see rendering.md.)
 
 **Tier 2: opt-in streaming and LOD.** For worlds larger than comfortably fit in memory.
 
