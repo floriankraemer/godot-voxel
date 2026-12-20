@@ -1,4 +1,6 @@
+using System.Collections;
 using System.Diagnostics;
+using System.Reflection;
 using System.Globalization;
 using Godot;
 using VoxelKit;
@@ -205,6 +207,7 @@ public partial class StreamTest : Node3D
     {
         foreach (var a in OS.GetCmdlineUserArgs())
         {
+            if (a.StartsWith("--seconds=")) _secondsGiven = true;
             if (a.StartsWith("--speed=")) _speed = float.Parse(a[8..], CultureInfo.InvariantCulture);
             else if (a.StartsWith("--seconds=")) _seconds = float.Parse(a[10..], CultureInfo.InvariantCulture);
             else if (a.StartsWith("--adaptive=")) { _adaptive = a[11..] != "0"; if (_adaptive && float.TryParse(a[11..], NumberStyles.Float, CultureInfo.InvariantCulture, out var T) && T > 1) _adaptiveSeconds = T; }
@@ -224,10 +227,16 @@ public partial class StreamTest : Node3D
             else if (a == "--selftest") _self = true;
             else if (a.StartsWith("--rebase=")) _rebase = float.Parse(a[9..], CultureInfo.InvariantCulture);
             else if (a == "--rebasetest") _rtest = true;
+            else if (a == "--teleport") _teleport = true;
+            else if (a == "--drawcalls") _drawcalls = true;
+            else if (a == "--soak") _soak = true;
+            else if (a == "--soak-gc") _soakGc = true;
+            else if (a.StartsWith("--loop=")) _loopR = float.Parse(a[7..], CultureInfo.InvariantCulture);
             else if (a.StartsWith("--rebasepos=")) _rtPos = float.Parse(a[12..], CultureInfo.InvariantCulture);
             else if (a.StartsWith("--screenshot=")) _shot = a[13..];
             else if (a.StartsWith("--csv=")) _csv = a[6..];
         }
+        if (_soak && !_secondsGiven) _seconds = 180f;
         VoxelKitStats.Enabled = true;
         if (_profile) { VoxelTerrain.DebugProfilePhases = true; StreamingAllocProbe.Enabled = true; }
         if (_allocTypes) _typeListener = new StreamAllocListener();
@@ -281,6 +290,8 @@ public partial class StreamTest : Node3D
         if (!_loaded) { if (Stopwatch.GetElapsedTime(_startTs).TotalSeconds > 120) { GD.Print("PERF | stream: initial detail not reached in 120 s"); Finish(); } return; }
         if (_self) { SelfTest(); return; }
         if (_rtest) { RebaseTest(); return; }
+        if (_teleport) { TeleportTest(); return; }
+        if (_drawcalls) { DrawCallTest(); return; }
         if (_settling) { SettleStep(); return; }
         if (!_flying)
         {
@@ -293,6 +304,7 @@ public partial class StreamTest : Node3D
             }
             _flying = true;
             _flightStartTs = now;
+            if (_soak) { _soakLive0 = LiveHeap(); _loopC = _pos - new Vector3(_loopR, 0, 0); SoakSample(0); _nextSample = SoakEvery; }
             _gc0 = GC.CollectionCount(0); _gc1 = GC.CollectionCount(1); _gc2 = GC.CollectionCount(2);
             _alloc0 = GC.GetTotalAllocatedBytes();
             _gcPause0 = GC.GetTotalPauseDuration().TotalMilliseconds;
@@ -311,10 +323,17 @@ public partial class StreamTest : Node3D
 
         // fly (after this node's _Process the terrain, with a later priority, reads the camera)
         float dt = (float)delta;
-        _pos += new Vector3(_speed, 0, _speed * 0.3f) * dt;
+        if (_soak && _loopR > 0)
+        {
+            _ang += _speed / _loopR * dt;
+            _pos = new Vector3(_loopC.X + MathF.Cos(_ang) * _loopR, 0, _loopC.Z + MathF.Sin(_ang) * _loopR);
+        }
+        else _pos += new Vector3(_speed, 0, _speed * 0.3f) * dt;
         _pos.Y = TerrainWorld.GroundY(_gen, _pos.X, _pos.Z) + 6f;
         _cam.Position = _pos - _terrain.OriginOffset;
+        if (_soak && _loopR > 0) _cam.LookAt(_cam.Position + new Vector3(-MathF.Sin(_ang), -0.1f, MathF.Cos(_ang)));
         _flown += dt;
+        if (_soak && _flown >= _nextSample) { SoakSample(_flown); _nextSample += SoakEvery; }
 
         if (_warmGc0 < 0 && _flown >= 10.0) { _warmGc0 = GC.CollectionCount(0); _warmGc2 = GC.CollectionCount(2); _warmAlloc = GC.GetTotalAllocatedBytes(); }
         if (_terrain.FinestLevel != _lastFinest) { _lastFinest = _terrain.FinestLevel; _levelSwitches++; }
@@ -432,6 +451,231 @@ public partial class StreamTest : Node3D
             sum += e; max = Math.Max(max, e); n++;
         }
         return (n > 0 ? sum / n : 0, max, n);
+    }
+
+    // ---- --teleport: jump the focus and time the catch-up (docs/streaming.md "Teleport") ----
+    private bool _teleport, _drawcalls, _soak, _soakGc, _secondsGiven;
+    private double _liveLast;
+    private float _loopR = 700f, _ang, _nextSample;
+    private Vector3 _loopC;
+    private const float SoakEvery = 3f;
+    private int _tpStep, _tpJump, _tpFrames, _tpBaseFinest, _tpMaxFinest, _tpProbeSets, _tpHoleSets, _tpMaxHoles, _tpGc0, _tpGc2;
+    private long _tpStepTs, _tpT0, _tpPTot, _tpPPre, _tpLastTs;
+    private double _tpGround, _tpDetail, _tpFirstHole, _tpLastHole, _tpPause0;
+    private int[] _tpBase = [];
+    private readonly List<double> _tpFrameMs = new(), _tpNodeMs = new();
+    // 199 m and 5 029 m: the first stays inside the clipmap's coarse levels' cells partly, the second leaves every level's box
+    private readonly (float X, float Z)[] _tpJumps = [(190f, 60f), (4800f, 1500f)];
+
+    private void TeleportTest()
+    {
+        long now = Stopwatch.GetTimestamp();
+        switch (_tpStep)
+        {
+            case 0:   // settle where we are
+            {
+                if (_tpFrames == 0) _tpStepTs = now;
+                _tpFrames++;
+                bool timeout = Stopwatch.GetElapsedTime(_tpStepTs).TotalSeconds > 90;
+                if (!timeout && (_tpFrames < 90 || _terrain.PendingChunks != 0)) return;
+                var st = _terrain.GetStreamStats()!;
+                _tpBase = (int[])st.Displayed.Clone();
+                _tpBaseFinest = _terrain.FinestLevel;
+                GD.Print($"PERF | teleport settled at ({_pos.X:0}, {_pos.Z:0}) after {Stopwatch.GetElapsedTime(_tpStepTs).TotalSeconds:0.0} s{(timeout ? " (TIMEOUT)" : "")}: resident {string.Join("/", st.Resident)} displayed {string.Join("/", st.Displayed)} finest level {_tpBaseFinest}");
+                if (_tpJump >= _tpJumps.Length) { GD.Print("PERF | teleport done"); _terrain.Stop(); GetTree().Quit(); _done = true; return; }
+                var j = _tpJumps[_tpJump];
+                _pos += new Vector3(j.X, 0, j.Z);
+                _pos.Y = TerrainWorld.GroundY(_gen, _pos.X, _pos.Z) + 6f;
+                _cam.Position = _pos - _terrain.OriginOffset;
+                VoxelKitStats.Reset();
+                _tpPTot = _tpPPre = 0;
+                _tpT0 = now; _tpLastTs = now; _tpFrames = 0; _tpStep = 1;
+                _tpGround = _tpDetail = _tpFirstHole = _tpLastHole = -1;
+                _tpProbeSets = _tpHoleSets = _tpMaxHoles = 0; _tpMaxFinest = 0;
+                _tpFrameMs.Clear(); _tpNodeMs.Clear();
+                _tpGc0 = GC.CollectionCount(0); _tpGc2 = GC.CollectionCount(2); _tpPause0 = GC.GetTotalPauseDuration().TotalMilliseconds;
+                return;
+            }
+            case 1:   // catch-up
+            {
+                _tpFrames++;
+                double t = (now - _tpT0) * 1000.0 / Stopwatch.Frequency;
+                _tpFrameMs.Add((now - _tpLastTs) * 1000.0 / Stopwatch.Frequency); _tpLastTs = now;
+                _tpNodeMs.Add(VoxelKitStats.Ms(VoxelKitStats.TerrainTicks - _tpPTot) + VoxelKitStats.Ms(VoxelKitStats.TerrainPreDrawTicks - _tpPPre));
+                _tpPTot = VoxelKitStats.TerrainTicks; _tpPPre = VoxelKitStats.TerrainPreDrawTicks;
+                _tpMaxFinest = Math.Max(_tpMaxFinest, _terrain.FinestLevel);
+                bool timeout = t > 90_000;
+                if (_tpFrames >= 3 && _tpFrames % 2 == 0 || timeout)
+                {
+                    var (wanted, holes, near) = ProbeSet(false);
+                    if (near > 0)   // the layout is centred on the new position
+                    {
+                        _tpProbeSets++;
+                        if (holes > 0) { _tpHoleSets++; _tpMaxHoles = Math.Max(_tpMaxHoles, holes); if (_tpFirstHole < 0) _tpFirstHole = t; _tpLastHole = t; }
+                        else if (_tpGround < 0) _tpGround = t;
+                        if (_tpDetail < 0 && _terrain.PendingChunks == 0 && _terrain.FinestLevel == _tpBaseFinest && holes == 0) _tpDetail = t;
+                    }
+                }
+                if (_tpDetail >= 0 || timeout)
+                {
+                    var st = _terrain.GetStreamStats()!;
+                    var (fa, f99, fm) = Stat(_tpFrameMs);
+                    var (na, n99, nm) = Stat(_tpNodeMs);
+                    double d = Math.Sqrt(_tpJumps[_tpJump].X * _tpJumps[_tpJump].X + _tpJumps[_tpJump].Z * _tpJumps[_tpJump].Z);
+                    GD.Print($"PERF | teleport {d:0} m adaptive={_adaptive}: first hole-free ground {(_tpGround < 0 ? "never" : _tpGround.ToString("0") + " ms")}, full detail (finest level {_tpBaseFinest} shown, residency settled) {(_tpDetail < 0 ? "NOT REACHED in 90 s" : _tpDetail.ToString("0") + " ms")}");
+                    GD.Print($"PERF | teleport {d:0} m catch-up window ({_tpFrameMs.Count} frames): node main-thread ms avg/p99/max {na:0.00}/{n99:0.00}/{nm:0.00}; frame ms avg/p99/max {fa:0.0}/{f99:0.0}/{fm:0.0}; max finest level {_tpMaxFinest}");
+                    GD.Print($"PERF | teleport {d:0} m holes: {_tpHoleSets} of {_tpProbeSets} probe sets had holes (max {_tpMaxHoles} samples), from {(_tpFirstHole < 0 ? "-" : _tpFirstHole.ToString("0"))} to {(_tpLastHole < 0 ? "-" : _tpLastHole.ToString("0"))} ms");
+                    GD.Print($"PERF | teleport {d:0} m GC during catch-up: gen0 {GC.CollectionCount(0) - _tpGc0} gen2 {GC.CollectionCount(2) - _tpGc2}, pause {GC.GetTotalPauseDuration().TotalMilliseconds - _tpPause0:0} ms; resident {string.Join("/", st.Resident)} displayed {string.Join("/", st.Displayed)} (before the jump {string.Join("/", _tpBase)})");
+                    _tpJump++; _tpStep = 0; _tpFrames = 0;
+                }
+                return;
+            }
+        }
+    }
+
+    // ---- --drawcalls: render cost per level of a settled view (docs/research.md "Phase 3 gate") ----
+    private int _dcStep, _dcFrame, _dcConfig, _dcYaw;
+    private readonly List<(double Calls, double Prims, double Objects, double GpuMs, double CpuMs)>[] _dcRes = new List<(double, double, double, double, double)>[12];
+    private int _dcSettle;
+
+    private ChunkLodRenderer? Renderer() => typeof(VoxelTerrain).GetField("_render", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(_terrain) as ChunkLodRenderer;
+
+    private void DrawCallTest()
+    {
+        var r = Renderer();
+        if (r == null) { GD.Print("PERF | drawcalls: renderer not found"); GetTree().Quit(); _done = true; return; }
+        int levels = _terrain.Levels;
+        switch (_dcStep)
+        {
+            case 0:
+                if (++_dcSettle < 90 || _terrain.PendingChunks != 0) return;
+                RenderingServer.ViewportSetMeasureRenderTime(GetViewport().GetViewportRid(), true);
+                for (int i = 0; i < _dcRes.Length; i++) _dcRes[i] = new();
+                _dcConfig = 0; _dcYaw = 0; _dcFrame = 0; _dcStep = 1;
+                GD.Print($"PERF | drawcalls: view of a settled terrain, {levels} levels; chunk and region counts per level: " + string.Join(" ", Enumerable.Range(0, levels).Select(n => $"L{n} {r.Level(n)?.Count ?? 0}/{r.Level(n)?.RegionCount ?? 0}")) + $"; camera far {_cam.Far} m");
+                return;
+            case 1:
+            {
+                // config 0: everything; config k (1..levels): level k-1 hidden. Four yaws each, 4 frames to settle after every change, read on the 4th.
+                if (_dcFrame == 0)
+                {
+                    for (int n = 0; n < levels; n++) r.Level(n)?.SetVisible(_dcConfig == 0 || n != _dcConfig - 1);
+                    _cam.Rotation = new Vector3(-0.1f, _dcYaw * MathF.PI / 2, 0);
+                }
+                if (++_dcFrame < 4) return;
+                var vp = GetViewport().GetViewportRid();
+                _dcRes[_dcConfig].Add((RenderingServer.GetRenderingInfo(RenderingServer.RenderingInfo.TotalDrawCallsInFrame), RenderingServer.GetRenderingInfo(RenderingServer.RenderingInfo.TotalPrimitivesInFrame),
+                    RenderingServer.GetRenderingInfo(RenderingServer.RenderingInfo.TotalObjectsInFrame), RenderingServer.ViewportGetMeasuredRenderTimeGpu(vp), RenderingServer.ViewportGetMeasuredRenderTimeCpu(vp)));
+                _dcFrame = 0;
+                if (++_dcYaw < 4) return;
+                _dcYaw = 0;
+                if (++_dcConfig <= levels) return;
+                for (int n = 0; n < levels; n++) r.Level(n)?.SetVisible(true);
+                var all = _dcRes[0];
+                double A(List<(double Calls, double Prims, double Objects, double GpuMs, double CpuMs)> l, Func<(double Calls, double Prims, double Objects, double GpuMs, double CpuMs), double> f) => l.Average(f);
+                GD.Print($"PERF | drawcalls all levels (mean over 4 yaws): draw calls {A(all, x => x.Calls):0}, primitives {A(all, x => x.Prims) / 1000:0} k, objects {A(all, x => x.Objects):0}, GPU render {A(all, x => x.GpuMs):0.00} ms, CPU render {A(all, x => x.CpuMs):0.00} ms (min GPU over yaws {all.Min(x => x.GpuMs):0.00}, max {all.Max(x => x.GpuMs):0.00})");
+                for (int n = 0; n < levels; n++)
+                {
+                    var h = _dcRes[n + 1];
+                    GD.Print($"PERF | drawcalls level {n} (cost = all minus level hidden): draw calls {A(all, x => x.Calls) - A(h, x => x.Calls):0}, primitives {(A(all, x => x.Prims) - A(h, x => x.Prims)) / 1000:0} k, objects {A(all, x => x.Objects) - A(h, x => x.Objects):0}, GPU {A(all, x => x.GpuMs) - A(h, x => x.GpuMs):0.00} ms");
+                }
+                _terrain.Stop(); GetTree().Quit(); _done = true;
+                return;
+            }
+        }
+    }
+
+    // ---- --soak: memory plateau over a long loop flight ----
+    private sealed class SoakRow
+    {
+        public double T;
+        public int[] Resident = [], Displayed = [];
+        public Dictionary<string, double> V = new();
+    }
+    private readonly List<SoakRow> _soakRows = new();
+    private double _soakLive0, _soakLive1;
+
+    private static double LiveHeap() { GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect(); return GC.GetTotalMemory(true) / 1048576.0; }
+
+    private static object? Fld(object o, string name) => o.GetType().GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(o);
+
+    private static long CountOf(object? o) => o switch { null => 0, ICollection c => c.Count, _ => 0 };
+
+    private void SoakSample(double t)
+    {
+        var row = new SoakRow { T = t };
+        var st = _terrain.GetStreamStats()!;
+        row.Resident = (int[])st.Resident.Clone(); row.Displayed = (int[])st.Displayed.Clone();
+        var v = row.V;
+        v["resident_total"] = st.Resident.Sum();
+        v["displayed_total"] = st.Displayed.Sum();
+        v["records"] = st.Records;
+        v["payload_MB"] = st.PayloadBytes / 1048576.0;
+        var res = _terrain.Residency!;
+        if (Fld(res, "_vols") is SparseVolume[] vols)
+        {
+            int uni = 0, packed = 0, dec = 0;
+            foreach (var vol in vols) { var s = vol.GetStats(); uni += s.Uniform; packed += s.PackedOnly; dec += s.Decoded; }
+            v["chunks_uniform"] = uni; v["chunks_packed_only"] = packed; v["chunks_decoded"] = dec;
+        }
+        if (Fld(res, "_pool") is ChunkBufferPool pool)
+        {
+            var c = pool.Counters;
+            v["pool_created_32K"] = c.Created32K; v["pool_created_packed"] = c.CreatedPacked;
+            v["pool_reused"] = c.Reused32K + c.ReusedPacked;
+            v["pool_retired_pending"] = pool.RetiredCount;
+            long free32 = CountOf(Fld(pool, "_free32"));
+            v["pool_free_32K_buffers"] = free32;
+            v["pool_free_32K_MB"] = free32 * 32.0 / 1024;
+            long freePacked = 0;
+            if (Fld(pool, "_freePacked") is Array fp) foreach (var o in fp) freePacked += CountOf(o);
+            v["pool_free_packed_buffers"] = freePacked;
+            v["pool_free_payloads"] = CountOf(Fld(pool, "_freePayloads"));
+            v["pool_free_prepared"] = CountOf(Fld(pool, "_freePrepared"));
+        }
+        var rc = _terrain.RenderCounts;
+        v["render_chunks"] = rc.Chunks; v["render_regions"] = rc.Regions;
+        v["colliders"] = _terrain.ColliderCount;
+        v["sizeclass_allocs_Vector3"] = SizeClassPool<Vector3>.Allocations;
+        v["sizeclass_allocs_uint"] = SizeClassPool<uint>.Allocations;
+        v["sizeclass_allocs_ushort"] = SizeClassPool<ushort>.Allocations;
+        v["sizeclass_allocs_byte"] = SizeClassPool<byte>.Allocations;
+        v["sizeclass_allocs_int"] = SizeClassPool<int>.Allocations;
+        v["heap_MB"] = GC.GetTotalMemory(false) / 1048576.0;
+        var gi = GC.GetGCMemoryInfo();
+        v["gc_heap_size_MB"] = gi.HeapSizeBytes / 1048576.0;
+        v["gc_committed_MB"] = gi.TotalCommittedBytes / 1048576.0;
+        v["gen2_count"] = GC.CollectionCount(2);
+        // --soak-gc: live managed heap (full collection) every fifth sample, carried over in between; the pause is part of the soak, not of a measured frame
+        if (_soakGc && (_soakRows.Count % 5 == 0)) _liveLast = LiveHeap();
+        if (_soakGc) v["live_heap_MB"] = _liveLast;
+        using (var p = Process.GetCurrentProcess()) { v["working_set_MB"] = p.WorkingSet64 / 1048576.0; v["private_MB"] = p.PrivateMemorySize64 / 1048576.0; }
+        v["rs_video_MB"] = RenderingServer.GetRenderingInfo(RenderingServer.RenderingInfo.VideoMemUsed) / 1048576.0;
+        v["rs_buffer_MB"] = RenderingServer.GetRenderingInfo(RenderingServer.RenderingInfo.BufferMemUsed) / 1048576.0;
+        v["rs_texture_MB"] = RenderingServer.GetRenderingInfo(RenderingServer.RenderingInfo.TextureMemUsed) / 1048576.0;
+        _soakRows.Add(row);
+    }
+
+    private void SoakReport()
+    {
+        if (_soakRows.Count < 4) return;
+        double T = _soakRows[^1].T;
+        var first = _soakRows.Where(r => r.T <= 30.5).ToList();
+        var last = _soakRows.Where(r => r.T >= T - 30.5).ToList();
+        GD.Print($"PERF | soak {_speed} m/s, loop radius {_loopR} m, {T:0} s, {_soakRows.Count} samples every {SoakEvery:0} s; first 30 s = {first.Count} samples, last 30 s = {last.Count}");
+        GD.Print($"PERF | soak live managed heap after a full collection: before flight {_soakLive0:0.0} MB, after {_soakLive1:0.0} MB");
+        foreach (var key in _soakRows[0].V.Keys)
+        {
+            double a = first.Average(r => r.V[key]), b = last.Average(r => r.V[key]), mx = _soakRows.Max(r => r.V[key]);
+            GD.Print($"PERF | soak {key,-26} first30 {a,10:0.0} last30 {b,10:0.0} max {mx,10:0.0} ratio {(a > 0 ? b / a : 0):0.00}");
+        }
+        for (int n = 0; n < _soakRows[0].Resident.Length; n++)
+        {
+            double a = first.Average(r => r.Resident[n]), b = last.Average(r => r.Resident[n]), mx = _soakRows.Max(r => r.Resident[n]);
+            double da = first.Average(r => r.Displayed[n]), db = last.Average(r => r.Displayed[n]);
+            GD.Print($"PERF | soak level {n} resident chunks first30 {a,8:0} last30 {b,8:0} max {mx,8:0}; displayed first30 {da,8:0} last30 {db,8:0}");
+        }
+        GD.Print("PERF | soak series (every 5th sample: t, resident, payload MB, heap MB, live heap MB (--soak-gc), working set MB): " + string.Join("; ", _soakRows.Where((_, i) => i % 5 == 0).Select(r => $"{r.T:0}s {r.V["resident_total"]:0} {r.V["payload_MB"]:0.0} {r.V["heap_MB"]:0} {r.V.GetValueOrDefault("live_heap_MB"):0} {r.V["working_set_MB"]:0}")));
     }
 
     private static double XfMs(long t) => t * 1000.0 / Stopwatch.Frequency;
@@ -568,6 +812,7 @@ public partial class StreamTest : Node3D
         if (_typeListener != null) lock (_typeListener.Bytes) GD.Print("PERF | stream GCs (since flight start): " + string.Join(", ", _typeListener.GcLog));
         if (_typeListener != null) lock (_typeListener.Bytes) foreach (var kv in _typeListener.Bytes.OrderByDescending(k => k.Value).Take(14)) GD.Print($"PERF | stream alloc type {kv.Key,-60} {kv.Value / 1048576.0,8:0.0} MB (sampled, all threads)");
         _stEnd = _terrain.GetStreamStats();
+        if (_soak) { SoakSample(_flown); _soakLive1 = LiveHeap(); }
         _whyLine = RemeshWhyLine();
         _fastLine = $"PERF | stream flight end: direct encoding fast path {RegionSurface.FastPath} (compact {RegionSurfaceCompact.FastPath}); surface uploads {VoxelKitStats.SrvMeshAdds}, of them through the array path {VoxelKitStats.SrvSlowPathAdds}";
         _serverLine = $"PERF | stream pre-draw split, ms per 30 s flight: encode loop {VoxelKitStats.Ms(VoxelKitStats.TerrainEncodeTicks - VoxelKitStats.SurfaceVariantTicks):0}, native arrays {VoxelKitStats.Ms(VoxelKitStats.SurfaceVariantTicks):0}, MeshAddSurface {VoxelKitStats.Ms(VoxelKitStats.SrvMeshAddTicks):0}, MeshClear {VoxelKitStats.Ms(VoxelKitStats.SrvMeshClearTicks):0}, mesh create+material {VoxelKitStats.Ms(VoxelKitStats.SrvMeshMiscTicks):0}, instance create {VoxelKitStats.Ms(VoxelKitStats.SrvInstTicks):0} ({VoxelKitStats.SrvCreates}), frees {VoxelKitStats.Ms(VoxelKitStats.SrvFreeTicks):0} ({VoxelKitStats.SrvFrees}), AO fill {VoxelKitStats.Ms(VoxelKitStats.AoFillTicks):0}, AO texture update {VoxelKitStats.Ms(VoxelKitStats.SrvTexTicks):0} ({VoxelKitStats.SrvTexUpdates}); chunks in rebuilt regions {VoxelKitStats.TerrainRebuiltChunks}, chunk shows {VoxelKitStats.TerrainShows} ({VoxelKitStats.TerrainShowVerts / 1000} k vertices; first shows {VoxelKitStats.TerrainShowsNew} with {VoxelKitStats.TerrainShowNewVerts / 1000} k), hides {VoxelKitStats.TerrainHides}; draw (pre-draw end to post-draw) {VoxelKitStats.Ms(_drawTicks):0} ms; colliders built {VoxelKitStats.Colliders} in {VoxelKitStats.Ms(VoxelKitStats.ColliderTicks):0} ms (ShapeSetData {VoxelKitStats.Ms(VoxelKitStats.ColliderShapeTicks):0}, face array {VoxelKitStats.Ms(VoxelKitStats.ColliderVariantTicks):0}, body calls {VoxelKitStats.Ms(VoxelKitStats.ColliderBodyTicks):0} of which add shape of a new body {VoxelKitStats.Ms(VoxelKitStats.ColliderAddTicks):0}, pick {VoxelKitStats.Ms(VoxelKitStats.ColliderPickTicks):0}), skipped {VoxelKitStats.ColliderSkipped}; GC pause {GC.GetTotalPauseDuration().TotalMilliseconds - _gcPause0:0} ms";
@@ -593,12 +838,21 @@ public partial class StreamTest : Node3D
 
     private void ProbeHoles()
     {
+        _probeSets++;
+        var (wanted, holes, _) = ProbeSet(true);
+        _probes += wanted; _holes += holes;
+    }
+
+    /// <summary>One probe set: ground points on 24 rays at 10 m to 4 km around the camera; counts those some level wants (and those within 60 m)
+    /// and those of them no level shows (holes). <paramref name="record"/>: also tally the hole kinds.</summary>
+    private (int Wanted, int Holes, int Near) ProbeSet(bool record)
+    {
+        int nWanted = 0, nHoles = 0, nNear = 0;
         var res = _terrain.Residency;
-        if (res == null) return;
+        if (res == null) return (0, 0, 0);
         var lay = res.Layout;
         const int dirs = 24;
         float[] dist = { 10, 30, 60, 120, 250, 500, 1000, 2000, 4000 };
-        _probeSets++;
         foreach (float d in dist)
             for (int k = 0; k < dirs; k++)
             {
@@ -615,10 +869,12 @@ public partial class StreamTest : Node3D
                     if (res.IsDisplayed(n, c)) shown = true;
                 }
                 if (!wanted) continue;
-                _probes++;
+                nWanted++;
+                if (d <= 60) nNear++;
                 if (!shown)
                 {
-                    _holes++;
+                    nHoles++;
+                    if (!record) continue;
                     for (int n = 0; n < lay.Levels; n++)
                     {
                         var c = new Int3(wx >> (5 + n), lo >> (5 + n), wz >> (5 + n));
@@ -628,6 +884,7 @@ public partial class StreamTest : Node3D
                     }
                 }
             }
+        return (nWanted, nHoles, nNear);
     }
 
     private static (double Avg, double P99, double Max) Stat(List<double> v)
@@ -705,6 +962,7 @@ public partial class StreamTest : Node3D
             GD.Print($"PERF | stream GC after 10 s warm-up (last {_flown - 10:0} s): gen0 {_warmEnd0} gen2 {_warmEnd2}, allocated {_warmAllocEnd / 1048576.0:0.0} MB");
             GD.Print($"PERF | stream memory at end of flight: managed heap {GC.GetTotalMemory(false) / 1048576.0:0} MB, working set {System.Diagnostics.Process.GetCurrentProcess().WorkingSet64 / 1048576.0:0} MB");
             GD.Print($"PERF | stream GC during flight gen0 {_gcE0} gen1 {_gcE1} gen2 {_gcE2}, allocated {_allocE / 1048576.0:0.0} MB (main thread {_mainAllocE / 1048576.0:0.0} MB)");
+        if (_soak) SoakReport();
         _terrain.Stop();
         GetTree().Quit();
     }
